@@ -462,31 +462,6 @@ __global__ __launch_bounds__(512) void r3dh_gemm_i8v_kernel(
     if constexpr (CH::on) r3dh_chain_done();
 }
 
-constexpr uint32_t kR3dhI8MultiMax = 5;
-struct R3dhI8MultiSlices {
-    const uint8_t*  a[kR3dhI8MultiMax];
-    const float*    as[kR3dhI8MultiMax];
-    const uint8_t*  w[kR3dhI8MultiMax];
-    const uint16_t* ws[kR3dhI8MultiMax];
-    __hip_bfloat16* c[kR3dhI8MultiMax];
-    int             rows[kR3dhI8MultiMax], a_ld[kR3dhI8MultiMax], sa_ld[kR3dhI8MultiMax],
-                    c_ld[kR3dhI8MultiMax], end[kR3dhI8MultiMax];
-    uint32_t        n;
-};
-
-template <int BW, class CH>
-__global__ __launch_bounds__(BW * 32) void r3dh_gemm_i8a8_multi_kernel(
-        R3dhI8MultiSlices S, int M, int K) {
-    if constexpr (CH::on) r3dh_chain_wait();
-    const int b = (int)blockIdx.x;
-    uint32_t s = 0;
-    int beg = 0;
-    while (s + 1u < S.n && b >= S.end[s]) beg = S.end[s++];
-    r3dh_gemm_i8a8_body<1, BW, 128>(S.a[s], S.as[s], S.w[s], S.ws[s], S.c[s],
-                                    M, K, S.rows[s], S.a_ld[s], S.sa_ld[s], S.c_ld[s], BW, b - beg);
-    if constexpr (CH::on) r3dh_chain_done();
-}
-
 /* Whether the GEMV serves a launch: a few rows, the activation small enough to stage (eight waves
  * of STG loads cover it), 16-byte rows. */
 static bool i8v_takes(int M, int K, int a_ld, const void* A) {

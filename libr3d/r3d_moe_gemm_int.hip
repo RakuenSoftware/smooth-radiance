@@ -531,9 +531,9 @@ int r3d_rad_moe_gemm_i8a8_gated(const RadArgs* a, RadStream s)
     if (r3d_numel(sorted) < T || r3d_numel(off) < n_expert + 1) return R3D_NO(RAD_E_SHAPE);
 
     R3dMoeCall c{};
-    c.a = Aq; c.a_scale = As; c.w[0] = w0; c.w[1] = w1; c.ws[0] = ws0; c.ws[1] = ws1;
+    c.a = Aq; c.a_scale = As; c.w = w0; c.w_scale = ws0; c.w_odd = w1; c.w_odd_scale = ws1;
     c.sorted = sorted; c.off = off; c.y = Q;
-    c.T = T; c.N = N; c.K = K; c.n_expert = n_expert; c.top_k = top_k; c.parts = 2;
+    c.T = T; c.N = N; c.K = K; c.n_expert = n_expert; c.top_k = top_k;
     R3dMoeTabs tw;
     int rc = r3d_moe_q_tabs(c, RAD_I8, 8, RAD_BF16, 16, N, K / kGroup, &tw);
     if (rc != RAD_OK) return rc;
