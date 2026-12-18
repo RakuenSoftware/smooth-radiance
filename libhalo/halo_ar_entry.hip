@@ -11,7 +11,8 @@
 #define RAD_AR_TAG      "halo"
 #define RAD_AR_LINK_T   HaloArLink
 #define RAD_AR_AR8SET_T HaloAr8Settings
-#define RAD_AR_CFG_T    HaloArCfg
-#define RAD_AR_EXTENDED 0
+#define RAD_AR_CFG_T      HaloArCfg
+#define RAD_AR_EXTENDED   0
+#define RAD_AR_2RANK_FAST 1
 
 #include "rad_ar_entry.h"

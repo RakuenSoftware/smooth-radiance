@@ -436,9 +436,6 @@ __device__ __forceinline__ void arq_wht(float* v, int lig) {
 __device__ __forceinline__ void arq_store_rel(unsigned int* p, unsigned int v) {
     __hip_atomic_store(p, v, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
 }
-__device__ __forceinline__ unsigned int arq_load_acq(const unsigned int* p) {
-    return __hip_atomic_load(p, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
-}
 
 // POST: a sandwich-norm junction (Gemma 3): the reduced sum is post-normed against `wp` before the
 // residual add, `v = bf16(sum * s1 * (wp + wadd))` with s1 the sum's own rms, as rmsnorm_quant_i8's
@@ -572,7 +569,7 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_quant_fp8_kernel(
     halo_archk_put(hck, peer_flags, nbw, s_slot, (unsigned)b, sq);
     /* The drain modes are halo_ar_oneshot_2rank_exact's, selected by the same variant table. */
     if (drain == 1) __threadfence_system();
-    else if (drain == 3) asm volatile("s_waitcnt vmcnt(0)" ::: "memory");  // pre-gfx12 store wait
+    else if (drain == 3) halo_ar_wait_stores();
     __syncthreads();
     if (tid == 0) {
         if (drain == 2) __threadfence_system();
@@ -580,7 +577,8 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_quant_fp8_kernel(
         unsigned long long z = 0;
         /* A handshake that cannot complete is a lockstep violation; trap rather than sum a slot the
          * peer never filled. */
-        while (halo_ar_seq_behind(arq_load_acq(&my_flags[b]), sq)) {
+        while (halo_ar_seq_behind(__hip_atomic_load(&my_flags[b], __ATOMIC_RELAXED,
+                                                    __HIP_MEMORY_SCOPE_SYSTEM), sq)) {
             if (++z > HALO_ARQ_SPIN_MAX) __builtin_trap();
         }
     }

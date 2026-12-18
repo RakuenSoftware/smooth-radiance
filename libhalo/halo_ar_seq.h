@@ -205,3 +205,105 @@ __device__ __forceinline__ void halo_archk_wait(unsigned int* my_flags, unsigned
     __builtin_amdgcn_s_sleep(2);
   }
 }
+
+// Drain outstanding vector stores without waiting on unrelated vector loads: on gfx10/gfx11
+// s_waitcnt_vscnt waits on the vector store counter alone, letting preloaded operands (e.g. h and
+// inj in halo_ar_hc_write_reg_kernel) stay in flight across the PCIe flag round trip.
+__device__ __forceinline__ void halo_ar_wait_stores() {
+#if defined(__GFX12__)
+  asm volatile("s_wait_storecnt 0x0" ::: "memory");
+#elif defined(__GFX10__) || defined(__GFX11__)
+  asm volatile("s_waitcnt_vscnt null, 0" ::: "memory");
+#else
+  asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+#endif
+}
+
+// A barrier that orders LDS only (no vector load/store drain or vector cache invalidate).
+__device__ __forceinline__ void halo_lds_barrier() {
+  __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+#if defined(__GFX12__)
+  asm volatile("s_wait_dscnt 0" ::: "memory");
+#endif
+  __builtin_amdgcn_s_barrier();
+  __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+}
+
+// Wake the idle PCIe P2P path between two cards before waiting for counters or pushing: stores a
+// relaxed word into the wake slot behind the flags and check words (nothing reads it).
+__device__ __forceinline__ void halo_ar_link_wake(unsigned int* peer_flags, unsigned int nbw) {
+  if (threadIdx.x == 0)
+    __hip_atomic_store(&peer_flags[3u * nbw], blockIdx.x, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+}
+
+// Fast 2-rank handshake for decode/verify kernels where each thread owns at most one 16B word:
+//  * LDS-only barriers (halo_lds_barrier) instead of full __syncthreads.
+//  * Relaxed system-scope flag poll (no system-scope cache invalidate on every poll iteration).
+//  * `push` stores the thread's word and `rehash` loads the peer's word into caller registers so
+//    the reduce never reads fine-grained memory a second time.
+#define HALO_ARW_SPIN_MAX 4000000000ULL
+template <typename P, typename F>
+__device__ __forceinline__ void halo_ar_word_handshake(unsigned int* peer_flags,
+                                                       unsigned int* my_flags, unsigned int nbw,
+                                                       unsigned int slot, unsigned int b,
+                                                       unsigned int seq, int drain, const P& push,
+                                                       const F& rehash) {
+  __shared__ unsigned int s_wput[32];
+  __shared__ unsigned int s_wchk[32];
+  __shared__ unsigned int s_wok;
+  const unsigned int tid = threadIdx.x, nt = blockDim.x, nw = (nt + 31u) / 32u;
+  const bool late = drain == 4;
+  if (late) {
+    if (tid == 0)
+      __hip_atomic_store(&peer_flags[b], seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    const unsigned long long t0 = wall_clock64();
+    while (wall_clock64() - t0 < 2000ull) __builtin_amdgcn_s_sleep(8);   // 100 MHz: 20 us
+  }
+  unsigned int hck = 0u;
+  push(hck);
+  hck = halo_archk_wave_sum(hck);
+  if ((tid & 31u) == 0u) s_wput[tid >> 5] = hck;
+  if (drain == 1) __threadfence_system();
+  else if (drain == 3) halo_ar_wait_stores();
+  halo_lds_barrier();
+  if (tid == 0) {
+    unsigned int t = 0u;
+    for (unsigned int w = 0; w < nw; ++w) t += s_wput[w];
+    unsigned int* const cw = halo_archk_word(peer_flags, nbw, slot, b);
+    if (late) {
+      __hip_atomic_store(cw, t + seq * HALO_ARCHK_SALT, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    } else {
+      __hip_atomic_store(cw, t + seq * HALO_ARCHK_SALT, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+      if (drain == 2) __threadfence_system();
+      __hip_atomic_store(&peer_flags[b], seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
+    unsigned long long z = 0;
+    while (halo_ar_seq_behind(__hip_atomic_load(&my_flags[b], __ATOMIC_RELAXED,
+                                                __HIP_MEMORY_SCOPE_SYSTEM), seq))
+      if (++z > HALO_ARW_SPIN_MAX) __builtin_trap();
+  }
+  halo_lds_barrier();
+  const unsigned long long t0 = tid == 0 ? wall_clock64() : 0ull;
+  for (;;) {
+    const unsigned int want = tid == 0 ? __hip_atomic_load(halo_archk_word(my_flags, nbw, slot, b),
+                                                           __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM)
+                                       : 0u;
+    unsigned int h = 0u;
+    rehash(h);
+    h = halo_archk_wave_sum(h);
+    if ((tid & 31u) == 0u) s_wchk[tid >> 5] = h;
+    halo_lds_barrier();
+    if (tid == 0) {
+      unsigned int t = 0u;
+      for (unsigned int w = 0; w < nw; ++w) t += s_wchk[w];
+      const bool ok = t + seq * HALO_ARCHK_SALT == want;
+      if (!ok && wall_clock64() - t0 > HALO_ARCHK_DEADLINE) __builtin_trap();
+      s_wok = ok ? 1u : 0u;
+    }
+    halo_lds_barrier();
+    if (s_wok) return;
+    halo_lds_barrier();   // s_wchk and s_wok are rewritten by the next try
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
+    __builtin_amdgcn_s_sleep(2);
+  }
+}

@@ -20,6 +20,7 @@
 #include "r3d_codecs.h"
 #include "r3d_launch.h"
 #include "r3d_moe_tab.h"
+#include "r3dh_chain.h"
 
 namespace {
 
@@ -86,6 +87,7 @@ __device__ __forceinline__ float r3d_moe_acc_read(const typename R3dMoeAcc<ACC>:
 }
 
 #define R3D_MBE_BODY                                                                          \
+template <class CH>                                                                           \
 __global__ __launch_bounds__(kThreads) R3D_WAVES(kWaves)                                      \
 __attribute__((amdgpu_num_vgpr(MBE_VGPR))) void MBE_KNAME(                                   \
     const uint16_t* __restrict__ a,                                                           \
@@ -93,6 +95,7 @@ __attribute__((amdgpu_num_vgpr(MBE_VGPR))) void MBE_KNAME(                      
     uint16_t* __restrict__ y, int T, int N, int K, int a_ld, int y_ld,                        \
     int n_expert, int top_k, int a_sorted)                                                    \
 {                                                                                             \
+    if (CH::on) r3dh_chain_wait();                                                            \
     const int w_ld = tw.ld;                  /* elements between an expert's rows */         \
     constexpr int kMBlock = MBE_MR;          /* a block is MBE_MR rows x 128 cols */              \
     constexpr int kRB     = MBE_MR / 16;     /* row-blocks a wave accumulates */              \
@@ -234,6 +237,7 @@ _Pragma("unroll")                                                               
                     y[(size_t)m * y_ld + nc] = f32_to_bf16(acc[rb][g]);           \
             }                                                                     \
     }                                                                             \
+    if (CH::on) r3dh_chain_done();                                                \
 }
 #define MBE_KNAME moe_bf16_kernel16
 #define MBE_MR 16
@@ -306,13 +310,19 @@ int r3d_rad_moe_gemm_bf16(const RadArgs* a, RadStream s)
     const RadTensor *at = mc.a, *st = mc.sorted, *ot = mc.off, *yt = mc.y;
 
     R3dMoeCfg c; r3d_cfg_moe(a, &c);   // the tune's row count (16, 32 or 64), 64 untuned
+    const bool ch = r3d_geti_or(a, "chain", 0) != 0 && T <= 512;
 #define R3D_LM(MR, KERN)                                                                            \
     do {                                                                                            \
         dim3 grid((unsigned)((N + kNBlock - 1) / kNBlock), (unsigned)((T + MR - 1) / MR)),          \
              blk(kThreads);                                                                         \
-        KERN<<<grid, blk, 0, (hipStream_t)s>>>(                                                     \
-            (const uint16_t*)r3d_p(at), (const int32_t*)r3d_p(st), (const int32_t*)r3d_p(ot), tw,   \
-            (uint16_t*)r3d_wp(yt), (int)T, (int)N, (int)K, a_ld, y_ld, n_expert, top_k, a_sorted);  \
+        if (ch)                                                                                     \
+            KERN<r4dchain><<<grid, blk, 0, (hipStream_t)s>>>(                                       \
+                (const uint16_t*)r3d_p(at), (const int32_t*)r3d_p(st), (const int32_t*)r3d_p(ot), tw,\
+                (uint16_t*)r3d_wp(yt), (int)T, (int)N, (int)K, a_ld, y_ld, n_expert, top_k, a_sorted);\
+        else                                                                                        \
+            KERN<HaloUnchained><<<grid, blk, 0, (hipStream_t)s>>>(                                  \
+                (const uint16_t*)r3d_p(at), (const int32_t*)r3d_p(st), (const int32_t*)r3d_p(ot), tw,\
+                (uint16_t*)r3d_wp(yt), (int)T, (int)N, (int)K, a_ld, y_ld, n_expert, top_k, a_sorted);\
     } while (0)
     if (c.mrows <= 16) {
         if (c.acc) R3D_LM(16, moe_bf16_kernel16_a1);

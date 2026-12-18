@@ -15,6 +15,10 @@
 #ifndef RAD_AR_ENTRY_H
 #define RAD_AR_ENTRY_H
 
+#ifndef RAD_AR_2RANK_FAST
+#define RAD_AR_2RANK_FAST RAD_AR_EXTENDED
+#endif
+
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -518,10 +522,9 @@ int build(ArInst* in, int rank, int world, long long max_numel, int dtype_code, 
      * two-rank coded form, the weighted two-shot's shard pair), and a window read back from the
      * grown slot would carry a shard pair wider than the slot it grew to. */
     in->window = (long)cap_numel;
-#if RAD_AR_EXTENDED
+#if RAD_AR_2RANK_FAST
     /* A two-rank bf16 slot over P2P also holds the coded form of its largest message (the fused
-     * writes' coded push, r4d_ar_oneshot_2rank_exact.hip): 16.125 bytes a 16-byte word, 1/128
-     * more than the message. */
+     * writes' coded push): 16.125 bytes a 16-byte word, 1/128 more than the message. */
     if (world == 2 && dtype_code == 0 && !host) {
         const long coded = align16(RAD_AR_FN(ar_coded2_bytes)(in->slot_bytes / 16));
         if (coded > in->slot_bytes) in->slot_bytes = coded;
@@ -1434,6 +1437,17 @@ extern "C" int RAD_AR_FN(rad_ar_gather_8rank)(const RadArgs* a, RadStream s) {
  * the cap for a windowed one. */
 static inline long ar_window_elems(const ArInst* in) { return in->window; }
 
+#if RAD_AR_2RANK_FAST
+static inline long ar_stage_of(const ArInst* in) {
+#if RAD_AR_EXTENDED
+    return in->my_stage;
+#else
+    (void)in;
+    return 0L;
+#endif
+}
+#endif
+
 extern "C" int RAD_AR_FN(rad_ar_oneshot_2rank_exact)(const RadArgs* a, RadStream s) {
     ArCall c;
     int rc = ar_setup(a, &c, 0);
@@ -1452,9 +1466,9 @@ extern "C" int RAD_AR_FN(rad_ar_oneshot_2rank_exact)(const RadArgs* a, RadStream
                                        c.in->peer_flags[0], c.in->my_flags, c.in->my_seq,
                                        c.in->slot16, c.inp + off * e, c.out + off * e, n,
                                        c.in->dtype,
-#if RAD_AR_EXTENDED
+#if RAD_AR_2RANK_FAST
                                        (long)(uintptr_t)s, c.nblocks, c.nthreads, c.drain, c.acq,
-                                       c.in->my_stage, ar_chain(a, n));
+                                       ar_stage_of(c.in), ar_chain(a, n));
 #else
                                        (long)(uintptr_t)s, c.nblocks, c.nthreads, c.drain, c.acq);
 #endif
@@ -1478,7 +1492,7 @@ enum { RAD_AR_SYM(AR_WHT6_NB_CAP) = 48 };
  * many resident blocks of half the size is 5-9% faster per call, while 96 or 192 blocks of 1024
  * do not help. */
 enum { RAD_AR_SYM(AR_WHT6_FUSED_THREADS) = 512 };
-#if RAD_AR_EXTENDED
+#if RAD_AR_2RANK_FAST
 
 /* The two-rank fused writes' coded push (r4d_ar_hc_write_coded_kernel: ~12.1 bits a bf16 value
  * instead of 16, the same bytes out) from this message size. Coding costs each block its encode and
@@ -1519,7 +1533,7 @@ static long long ar_coded_min_bytes() { return (long long)RAD_AR_SYM(AR_CODED_MI
  * the launch's `coded`) and fitting the form (r4d_ar_coded2_ok; the gather's launcher adds its
  * table's bound). Both ranks decide from the same M and n. */
 static long ar_coded(const RadArgs* a, const ArInst* in, long words16) {
-    if (in->host || !RAD_AR_FN(ar_coded2_ok)(words16, in->slot16, in->my_stage)) return 0;
+    if (in->host || !RAD_AR_FN(ar_coded2_ok)(words16, in->slot16, ar_stage_of(in))) return 0;
     const long long pin = RAD_AR_FN(geti_or)(a, "coded", -1);
     if (pin >= 0) return pin != 0;
     return (long long)words16 * 16 >= ar_coded_min_bytes();
@@ -2895,7 +2909,7 @@ static int ar_gather_hc_write_args(const RadArgs* a, const ArInst* in, GatherHcW
     return RAD_OK;
 }
 
-#if RAD_AR_EXTENDED
+#if RAD_AR_2RANK_FAST
 /* On a 2-rank P2P chained decode/verify launch, widening nblocks up to 8 keeps every thread at
  * one word (words16 <= nb * nt) so the fused writes take their register form (e.g. M=32, n=2048:
  * 5 -> 8 blocks). Respects explicit cfgv.nblocks and the instance's block caps. */
@@ -2955,7 +2969,7 @@ extern "C" int RAD_AR_FN(rad_ar_gather_hc_write)(const RadArgs* a, RadStream s) 
         if (rc != 0) return RAD_E_SHAPE;
         return early ? RAD_LINK_ENDED : RAD_OK;
     }
-#if RAD_AR_EXTENDED
+#if RAD_AR_2RANK_FAST
     const long coded = ar_coded(a, in, words16);
     const long chain = (long)RAD_AR_FN(geti_or)(a, "chain", 0);
     int nblocks = cfgv.nblocks > 0 ? cfgv.nblocks
@@ -2973,15 +2987,15 @@ extern "C" int RAD_AR_FN(rad_ar_gather_hc_write)(const RadArgs* a, RadStream s) 
         in->slot16, RAD_AR_FN(addr)(y), RAD_AR_FN(addr)(inj), RAD_AR_FN(addr)(h), (long)M, (long)n, (long)hc,
         (long)irow, (long)hrow, RAD_AR_FN(addr)(ye), RAD_AR_FN(addr)(ew), RAD_AR_FN(addr)(so),
         sh ? RAD_AR_FN(addr)(sh) : 0L, sh ? RAD_AR_FN(addr)(sg) : 0L, (long)ye_ld, (long)ew_ld, (long)sh_ld,
-#if RAD_AR_EXTENDED
+#if RAD_AR_2RANK_FAST
         (long)sg_ld, (long)top_k, (long)sig, (long)(uintptr_t)s, nblocks,
         coded ? RAD_AR_SYM(AR_CODED_THREADS) : cfgv.nthreads,
 #else
         (long)sg_ld, (long)top_k, (long)sig, (long)(uintptr_t)s, nblocks, cfgv.nthreads,
 #endif
         cfgv.drain, cfgv.acq, has_inv ? (long)(uintptr_t)a->scratch : 0L, early,
-#if RAD_AR_EXTENDED
-        early ? in->gate_ctr : 0L, in->my_stage, chain, coded);
+#if RAD_AR_2RANK_FAST
+        early ? in->gate_ctr : 0L, ar_stage_of(in), chain, coded);
 #else
         early ? in->gate_ctr : 0L);
 #endif
@@ -3123,7 +3137,7 @@ extern "C" int RAD_AR_FN(rad_ar_hc_write)(const RadArgs* a, RadStream s) {
         if (rc != 0) return RAD_E_SHAPE;
         return early ? RAD_LINK_ENDED : RAD_OK;
     }
-#if RAD_AR_EXTENDED
+#if RAD_AR_2RANK_FAST
     const long coded = ar_coded(a, in, words16);
     const long chain = (long)RAD_AR_FN(geti_or)(a, "chain", 0);
     int nblocks = cfgv.nblocks > 0 ? cfgv.nblocks
@@ -3143,9 +3157,9 @@ extern "C" int RAD_AR_FN(rad_ar_hc_write)(const RadArgs* a, RadStream s) {
         RAD_AR_FN(ar_hc_write)(in->peer_scratch[0], in->my_scratch, in->peer_flags[0], in->my_flags,
                         in->my_seq, in->slot16, RAD_AR_FN(addr)(y), RAD_AR_FN(addr)(inj), RAD_AR_FN(addr)(h),
                         (long)M, (long)n, (long)hc, (long)irow, (long)hrow, (long)(uintptr_t)s,
-#if RAD_AR_EXTENDED
+#if RAD_AR_2RANK_FAST
                         nblocks, coded ? RAD_AR_SYM(AR_CODED_THREADS) : cfgv.nthreads, cfgv.drain,
-                        cfgv.acq, early, early ? in->gate_ctr : 0L, in->my_stage,
+                        cfgv.acq, early, early ? in->gate_ctr : 0L, ar_stage_of(in),
                         chain, coded);
 #else
                         nblocks, cfgv.nthreads, cfgv.drain, cfgv.acq, early,

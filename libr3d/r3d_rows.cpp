@@ -3708,9 +3708,14 @@ extern "C" int rad_kernel_chain(int i) {
         /* the plain rmsnorm and the add/mul pair (r3d_model_bf16.hip) */ "rmsnorm_bf16", "add_bf16", "mul_bf16",
         /* the embedding and the row gather (r3d_model_bf16.hip) */ "embed_lookup_bf16", "gather_rows_bf16",
         /* fused QSA key-side pass (r3dh_qsa_work_bkey_tail_bf16.hip) */ "qsa_work_bkey_tail_bf16",
+        /* 2-rank exact all-reduce, fused HC writes, and cache prefetch beside collectives */
+        "ar_oneshot_2rank_exact", "ar_hc_write", "ar_gather_hc_write",
+        "ar_hc_write_host", "ar_gather_hc_write_host", "prefetch",
+        /* unquantised bf16 experts at decode heights (r3d_moe_gemm_bf16.hip) */
+        "moe_gemm_bf16",
     };
     for (const char* p : kChained)
-        if (std::strcmp(k->name, p) == 0) return 1;
+        if (std::strcmp(k->name, p) == 0) return 2;
     return 0;
 }
 

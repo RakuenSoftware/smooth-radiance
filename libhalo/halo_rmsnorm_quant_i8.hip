@@ -277,9 +277,6 @@ __device__ __forceinline__ void junction_reg_row(
 __device__ __forceinline__ void arq8_store_rel(unsigned int* p, unsigned int v) {
     __hip_atomic_store(p, v, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
 }
-__device__ __forceinline__ unsigned int arq8_load_acq(const unsigned int* p) {
-    return __hip_atomic_load(p, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
-}
 
 template <bool WF32, bool RES, bool POST, bool SCL, uint32_t THR, bool GRP = false>
 __global__ __launch_bounds__(THR) void ar_rmsnorm_quant_i8_kernel(
@@ -312,13 +309,14 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_quant_i8_kernel(
     }
     halo_archk_put(hck, peer_flags, nbw, s_slot, (unsigned)b, sq);
     if (drain == 1) __threadfence_system();
-    else if (drain == 3) asm volatile("s_waitcnt vmcnt(0)" ::: "memory");  // pre-gfx12 store wait
+    else if (drain == 3) halo_ar_wait_stores();
     __syncthreads();
     if (tid == 0) {
         if (drain == 2) __threadfence_system();
         arq8_store_rel(&peer_flags[b], sq);
         unsigned long long z = 0;
-        while (halo_ar_seq_behind(arq8_load_acq(&my_flags[b]), sq)) {
+        while (halo_ar_seq_behind(__hip_atomic_load(&my_flags[b], __ATOMIC_RELAXED,
+                                                    __HIP_MEMORY_SCOPE_SYSTEM), sq)) {
             if (++z > HALO_ARQ8_SPIN_MAX) __builtin_trap();
         }
     }

@@ -115,3 +115,76 @@ __device__ __forceinline__ void halo_ar_hc_write_word(const unsigned short* __re
     *hp = hv;
   }
 }
+
+// The write's operands read ahead of the handshake, for a kernel whose threads each own one word
+// (halo_ar_hc_write_reg_kernel): a row's gains and the word's hc stream words depend on nothing the
+// peer sends, so their loads ride under the push and the flag round trip instead of following the
+// reduce.
+#define HALO_ARHC_MAX 8
+struct HaloArI4 {
+  int x, y, z, w;
+  __host__ __device__ HaloArI4() = default;
+  __host__ __device__ constexpr HaloArI4(int a, int b, int c, int d) : x(a), y(b), z(c), w(d) {}
+  __host__ __device__ __forceinline__ explicit HaloArI4(const int4& u) : x(u.x), y(u.y), z(u.z), w(u.w) {}
+  __host__ __device__ __forceinline__ HaloArI4& operator=(const int4& u) {
+    x = u.x; y = u.y; z = u.z; w = u.w;
+    return *this;
+  }
+  __host__ __device__ __forceinline__ operator int4() const { return make_int4(x, y, z, w); }
+};
+struct HaloArHcPre {
+  float    g[HALO_ARHC_MAX];
+  HaloArI4 hv[HALO_ARHC_MAX];
+};
+__device__ __forceinline__ void halo_ar_hc_write_load(const unsigned short* __restrict__ inj,
+                                                      const unsigned short* __restrict__ h, int row,
+                                                      int i0, int n, int hc, long irow, long hrow,
+                                                      HaloArHcPre& p) {
+#pragma unroll
+  for (int c = 0; c < HALO_ARHC_MAX; ++c) {
+    if (c < hc) {
+      p.g[c] = bf2f(inj[(long)row * irow + c]);
+      p.hv[c] = HaloArI4(*reinterpret_cast<const int4*>(h + (long)row * hrow + (long)c * n + i0));
+    } else {
+      p.g[c] = 0.0f;
+      p.hv[c] = HaloArI4(0, 0, 0, 0);
+    }
+  }
+}
+__device__ __forceinline__ void halo_ar_hc_write_apply_i4(unsigned short* __restrict__ h, int row,
+                                                          int i0, int n, int hc, long hrow,
+                                                          const int4& yw, HaloArHcPre& p) {
+  const unsigned int yu[4] = {(unsigned int)yw.x, (unsigned int)yw.y,
+                              (unsigned int)yw.z, (unsigned int)yw.w};
+  float v[8];
+#pragma unroll
+  for (int q = 0; q < 4; ++q) {
+    v[2 * q + 0] = bf2f((unsigned short)(yu[q] & 0xFFFFu));
+    v[2 * q + 1] = bf2f((unsigned short)(yu[q] >> 16));
+  }
+#pragma unroll
+  for (int c = 0; c < HALO_ARHC_MAX; ++c) {
+    if (c >= hc) break;
+    const HaloArI4 hw = p.hv[c];
+    const unsigned int hu[4] = {(unsigned int)hw.x, (unsigned int)hw.y,
+                                (unsigned int)hw.z, (unsigned int)hw.w};
+    unsigned int ou[4];
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+      const unsigned short lo = f2bf(bf2f((unsigned short)(hu[q] & 0xFFFFu)) + p.g[c] * v[2 * q + 0]);
+      const unsigned short hi = f2bf(bf2f((unsigned short)(hu[q] >> 16))     + p.g[c] * v[2 * q + 1]);
+      ou[q] = (unsigned int)lo | ((unsigned int)hi << 16);
+    }
+    *reinterpret_cast<int4*>(h + (long)row * hrow + (long)c * n + i0) =
+        make_int4((int)ou[0], (int)ou[1], (int)ou[2], (int)ou[3]);
+  }
+}
+__device__ __forceinline__ void halo_ar_hc_write_apply(unsigned short* __restrict__ h, int row,
+                                                       int i0, int n, int hc, long hrow,
+                                                       const unsigned short* yv, HaloArHcPre& p) {
+  const int4 yw = make_int4((int)((unsigned int)yv[0] | ((unsigned int)yv[1] << 16)),
+                            (int)((unsigned int)yv[2] | ((unsigned int)yv[3] << 16)),
+                            (int)((unsigned int)yv[4] | ((unsigned int)yv[5] << 16)),
+                            (int)((unsigned int)yv[6] | ((unsigned int)yv[7] << 16)));
+  halo_ar_hc_write_apply_i4(h, row, i0, n, hc, hrow, yw, p);
+}

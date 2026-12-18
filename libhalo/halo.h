@@ -276,7 +276,7 @@ void halo_ar_host_free(long p);
 void halo_ar_oneshot_2rank_exact(long peer_scratch, long my_scratch, long peer_flags, long my_flags,
                                 long seq_ctrs, long slot_stride16, long inp, long out, long n_elem,
                                 long dtype, long stream, long nblocks, long nthreads, long drain,
-                                long acq);
+                                long acq, long stage = 0, long chain = 0);
 // Same topology, with the wire payload Walsh-Hadamard rotated and quantised to 6 bits per element
 // in groups of 64 (plus a bf16 scale per group). Lossy; bf16 / fp16 payload only. loc_pack is this
 // rank's own packed copy, so the reduce folds exactly the bytes it sent.
@@ -292,7 +292,10 @@ void halo_ar_oneshot_2rank_wht6(long peer_scratch, long my_scratch, long peer_fl
 void halo_ar_hc_write(long peer_scratch, long my_scratch, long peer_flags, long my_flags,
                      long seq_ctrs, long slot_stride16, long y, long inj, long h, long M, long n,
                      long hc, long irow, long hrow, long stream, long nblocks, long nthreads,
-                     long drain, long acq, long gate, long gate_ctr);
+                     long drain, long acq, long gate, long gate_ctr, long stage = 0, long chain = 0,
+                     long coded = 0);
+int  halo_ar_coded2_ok(long n16, long slot_stride16, long stage);
+long halo_ar_coded2_bytes(long n16);
 // The same with the MoE gather as its prologue: y is produced, not read, from the routed experts'
 // rows `ye` [M*top_k][ye_ld] summed to token order by weights `ew` [M][ew_ld] and `sorted`
 // [M*top_k], with the shared arm `sh` [M][sh_ld] and its gate `sg` folded when both are non-zero.
@@ -304,7 +307,8 @@ int  halo_ar_gather_hc_write(long peer_scratch, long my_scratch, long peer_flags
                             long n, long hc, long irow, long hrow, long ye, long ew, long sorted,
                             long sh, long sg, long ye_ld, long ew_ld, long sh_ld, long sg_ld,
                             long top_k, long sig, long stream, long nblocks, long nthreads,
-                            long drain, long acq, long inv, long gate, long gate_ctr);
+                            long drain, long acq, long inv, long gate, long gate_ctr,
+                            long stage = 0, long chain = 0, long coded = 0);
 // halo_ar_hc_write and halo_ar_gather_hc_write on the rotated 6-bit wire (halo_ar_oneshot_2rank_wht6's
 // format, loc_pack and scratch split): byte-identical to all_reduce on that wire then hc_write,
 // with `ye` non-zero preceded by moe_gather. Gather operands as halo_ar_gather_hc_write; its slot
