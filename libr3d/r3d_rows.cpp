@@ -1705,6 +1705,12 @@ static const RadConstraint cQsaScore[] = {
     C_GE("blocks", 1), C_IN("dtype", "bf16"),
 };
 
+static const RadConstraint cQsaWorkBkeyTail[] = {
+    C_DIV("n", 128), C_GE("n", 128), C_LE("n", 256), C_EQ("ratio", 4), C_GE("ring", 4),
+    C_GE("work", 1), C_DIV("rotary_dim", 2), C_GE("rotary_dim", 0), C_LE("rotary_dim", 256),
+    C_IN("dtype", "bf16"),
+};
+
 /* hc_read and mtp_enter: libhalo's constraints (r3dh_hc_fp8.h sets the E4M3 row geometry). */
 static const RadConstraint cHcRead[] = {
     C_GE("M", 1), C_DIV("n", 128), C_LE("n", 7552), C_GE("hc", 2), C_LE("hc", 4),
@@ -2316,12 +2322,24 @@ ROW_DEV_NOTUNE("moe_scatter_small", "moe_scatter", "moe",
     "i32 expert_ids, sorted_tok, expert_offset, expert_count; n_expert <= 512",
     R3D_PRIO_ONLY, cMoeScatter, r3d_rad_moe_scatter, r3d_rad_moe_scatter_scratch, nullptr, nullptr, nullptr, nullptr),
 
+ROW_DEV_NOTUNE("moe_scatter_inv_i32", "moe_scatter_inv", "moe",
+    "The routed slots' stable counting sort with the inverse slot table beside it",
+    "same counting sort as moe_scatter_small, also emitting inv[slot] = sorted_row (-1 when dropped) so moe_gather_inv reads it directly",
+    "i32 expert_ids, sorted_tok, expert_offset, expert_count, inv; n_expert <= 512",
+    R3D_PRIO_ONLY, cMoeScatter, r3d_rad_moe_scatter_inv, r3d_rad_moe_scatter_scratch, nullptr, nullptr, nullptr, nullptr),
+
   /* ------------------------------------------------------------------ r3d_moe_gather.hip */
  ROW_DEV_NOTUNE("moe_gather", "moe_gather", "moe",
     "Fold the expert outputs back to the token: y[t,c] = sum_j expert_w[t,j] * y_expert[slot(t,j),c]",
     "one block per token, the slot table (the inverse of sorted_tok, scanned in LDS) and the expert weights hoisted so the per-column loads pipeline; the optional shared arm adds shared*act(gate)",
     "bf16 y_expert [Te,n], expert_w [Mw,top_k] (bf16 or f32), sorted_tok [T], optional shared/gate, bf16 y [M,n]; top_k <= 64",
     R3D_PRIO_ONLY, cMoeGather, r3d_rad_moe_gather, nullptr, nullptr, nullptr, nullptr, nullptr),
+
+ ROW_DEV_NOTUNE("moe_gather_inv_bf16", "moe_gather_inv", "moe",
+    "moe_gather over the slot table moe_scatter_inv wrote: no prepass and no scan of the sort",
+    "one block per token, reading the precomputed inverse slot table directly; optional shared arm adds shared*act(gate)",
+    "bf16 y_expert [Te,n], expert_w [Mw,top_k] (bf16 or f32), inv [T], optional shared/gate, bf16 y [M,n]",
+    R3D_PRIO_ONLY, cMoeGather, r3d_rad_moe_gather_inv, nullptr, nullptr, nullptr, nullptr, nullptr),
 
 ROW_DEV_NOTUNE("moe_scatter_halo", "moe_scatter", "moe",
     "a stable counting sort of the routing slots by expert, with the offsets and the histogram",
@@ -3025,6 +3043,13 @@ ROW_DEV_NOTUNE("qsa_score_bf16", "qsa_score", "attn",
     "bf16 queries and block keys, an i32 page-id table, f32 scores; a negative table entry scores -inf and not zero",
     R3D_PRIO_ONLY, cQsaScore, halo_rad_qsa_score, nullptr, nullptr, nullptr, r3d_shape_qsa_score),
 
+ROW_DEV_NOTUNE("qsa_work_bkey_tail_bf16", "qsa_work_bkey_tail", "attn",
+    "fused QSA indexer key side: work list, mean/RMSNorm/RoPE block key, and bounded tail store",
+    "n 128 or 256, ratio 4, ring >= 4, even rotary_dim <= n, mode neox/mrope/imrope, optional YaRN",
+    "bf16 raw keys and tail state, f32 or bf16 gain, i32 tables, bf16 block-key cache",
+    R3D_PRIO_ONLY, cQsaWorkBkeyTail, r3d_rad_qsa_work_bkey_tail, nullptr, nullptr, nullptr,
+    r3d_shape_qsa_work_bkey_tail),
+
 ROW_DEV_NOTUNE("mla_project_bf16", "mla_project", "attn",
     "per-head absorbed MLA projections",
     "head_dim 128 or 256, latent_dim=512; pitched tensors",
@@ -3658,6 +3683,7 @@ extern "C" int rad_kernel_chain(int i) {
         /* the norm and gate quantisers (r3d_rmsnorm_had_quant_i8g.hip, r3d_gate_had_quant_i8g.hip) */ "rmsnorm_had_quant_i8g_bf16", "rmsnorm_had_quant_iq8r", "gate_had_quant_i8g_bf16", "gate_had_quant_iq8r",
         /* the plain rmsnorm and the add/mul pair (r3d_model_bf16.hip) */ "rmsnorm_bf16", "add_bf16", "mul_bf16",
         /* the embedding and the row gather (r3d_model_bf16.hip) */ "embed_lookup_bf16", "gather_rows_bf16",
+        /* fused QSA key-side pass (r3dh_qsa_work_bkey_tail_bf16.hip) */ "qsa_work_bkey_tail_bf16",
     };
     for (const char* p : kChained)
         if (std::strcmp(k->name, p) == 0) return 1;

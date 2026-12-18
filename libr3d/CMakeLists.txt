@@ -121,6 +121,7 @@ set(R3D_UNITS
   "r3dh_gemm_w2a8_nt|"
   "r3dh_hc_bf16|"
   "r3dh_hc_read|"
+  "r3dh_qsa_work_bkey_tail_bf16|"
   "r3dh_logits_gemm_bf16|"
   "r3d_gdn_conv_recurrent_update_had|"
   # The conv+recurrent fold over a tree verify (libr4d's TREE kernel): anchor form, the state in
