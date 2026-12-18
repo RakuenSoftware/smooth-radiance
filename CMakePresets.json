@@ -21,12 +21,36 @@
       "inherits": "default",
       "binaryDir": "${sourceDir}/build-tsan",
       "cacheVariables": { "RAD_TSAN": "ON", "RAD_ASAN": "OFF", "RAD_WITH_HIP": "OFF" }
+    },
+    {
+      "name": "smoothllm-gfx1100",
+      "displayName": "SmoothLLM Release build for dual RX 7900 XTX (gfx1100)",
+      "inherits": "default",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "RAD_GPU_TARGETS": "gfx1100",
+        "RAD_WITH_FFMPEG": "ON",
+        "CMAKE_INSTALL_PREFIX": "/opt/radiance"
+      }
+    },
+    {
+      "name": "smoothllm-gfx1100-gfx906",
+      "displayName": "SmoothLLM Release build for RX 7900 XTX (gfx1100) + MI50 (gfx906)",
+      "inherits": "default",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "RAD_GPU_TARGETS": "gfx1100;gfx906",
+        "RAD_WITH_FFMPEG": "ON",
+        "CMAKE_INSTALL_PREFIX": "/opt/radiance"
+      }
     }
   ],
   "buildPresets": [
     { "name": "default", "configurePreset": "default" },
     { "name": "asan", "configurePreset": "asan" },
-    { "name": "tsan", "configurePreset": "tsan" }
+    { "name": "tsan", "configurePreset": "tsan" },
+    { "name": "smoothllm-gfx1100", "configurePreset": "smoothllm-gfx1100" },
+    { "name": "smoothllm-gfx1100-gfx906", "configurePreset": "smoothllm-gfx1100-gfx906" }
   ],
   "testPresets": [
     {

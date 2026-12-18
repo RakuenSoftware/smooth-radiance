@@ -5849,6 +5849,7 @@ TEST(every_request_key_is_served_refused_or_ignored_as_its_list_says) {
         { "no_repeat_ngram_size", { 35, none } },
         { "no_repeat_ngram_window_size", { 128, none } },
         { "images_config", { "gundam", none } },
+        { "native_bank_id", { nullptr, none } },
         { "messages", { json::parse(R"([{"role":"user","content":"yo"}])"), none } },
         { "tools", { json::parse(R"([{"type":"function","function":{"name":"f"}}])"), none } },
         { "tool_choice", { "auto", none } },
@@ -8324,6 +8325,80 @@ TEST(assistant_message_accepts_null_or_omitted_content) {
             }) },
         };
         CHECK_EQ(f.post("/v1/chat/completions", body.dump()).status, 400);
+    }
+}
+
+TEST(native_bank_prepare_list_chat_merge_and_delete) {
+    Fixture f;
+    /* Initially empty. */
+    {
+        HttpResponse r = f.get("/v1/native/banks");
+        CHECK_EQ(r.status, 200);
+        json j = json::parse(r.body);
+        CHECK(j["banks"].is_array() && j["banks"].empty());
+    }
+    /* Unknown bank returns 404 on chat. */
+    {
+        json chat = {
+            { "messages", json::array({ { { "role", "user" }, { "content", "hi" } } }) },
+            { "native_bank_id", "missing-bank" },
+        };
+        CHECK_EQ(f.post("/v1/chat/completions", chat.dump()).status, 404);
+    }
+    /* Baseline prompt token count without bank. */
+    int64_t base_prompt_tokens = 0;
+    {
+        json chat = {
+            { "messages", json::array({ { { "role", "user" }, { "content", "hi" } } }) },
+        };
+        HttpResponse r = f.post("/v1/chat/completions", chat.dump());
+        CHECK_EQ(r.status, 200);
+        base_prompt_tokens = json::parse(r.body)["usage"]["prompt_tokens"].get<int64_t>();
+    }
+    /* Prepare bank. */
+    int64_t bank_tokens = 0;
+    {
+        json req = {
+            { "id", "proj-mem" },
+            { "revision", "r1" },
+            { "text", "Remember that the sky is blue." },
+        };
+        HttpResponse r = f.post("/v1/native/banks", req.dump());
+        CHECK_EQ(r.status, 200);
+        json j = json::parse(r.body);
+        CHECK_EQ(j["id"].get<std::string>(), std::string("proj-mem"));
+        CHECK_EQ(j["revision"].get<std::string>(), std::string("r1"));
+        CHECK_EQ(j["warmed"].get<bool>(), true);
+        bank_tokens = j["n_tokens"].get<int64_t>();
+        CHECK(bank_tokens > 0);
+    }
+    /* List reflects prepared bank. */
+    {
+        HttpResponse r = f.get("/v1/native/banks");
+        CHECK_EQ(r.status, 200);
+        json j = json::parse(r.body);
+        CHECK_EQ(j["banks"].size(), (size_t)1);
+        CHECK_EQ(j["banks"][0]["id"].get<std::string>(), std::string("proj-mem"));
+        CHECK_EQ(j["banks"][0]["n_tokens"].get<int64_t>(), bank_tokens);
+    }
+    /* Chat with native_bank_id prepends bank tokens (with BOS dedup at most 1). */
+    {
+        json chat = {
+            { "messages", json::array({ { { "role", "user" }, { "content", "hi" } } }) },
+            { "native_bank_id", "proj-mem" },
+        };
+        HttpResponse r = f.post("/v1/chat/completions", chat.dump());
+        CHECK_EQ(r.status, 200);
+        const int64_t merged_tokens = json::parse(r.body)["usage"]["prompt_tokens"].get<int64_t>();
+        CHECK(merged_tokens >= base_prompt_tokens + bank_tokens - 1);
+        CHECK(merged_tokens <= base_prompt_tokens + bank_tokens);
+    }
+    /* Delete via POST /v1/native/banks/delete, then 404 on repeat. */
+    {
+        HttpResponse r = f.post("/v1/native/banks/delete", json({ { "id", "proj-mem" } }).dump());
+        CHECK_EQ(r.status, 200);
+        CHECK_EQ(json::parse(r.body)["deleted"].get<std::string>(), std::string("proj-mem"));
+        CHECK_EQ(f.post("/v1/native/banks/delete", json({ { "id", "proj-mem" } }).dump()).status, 404);
     }
 }
 

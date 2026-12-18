@@ -105,20 +105,20 @@ __global__ __launch_bounds__(kGatherThr) void gather_kernel(
 
 extern "C" {
 
-int r3d_rad_moe_gather(const RadArgs* a, RadStream s)
+static int gather_body(const RadArgs* a, RadStream s, bool with_inv)
 {
     if (!a || a->n_t < 3) return R3D_NO(RAD_E_INVAL);
-    const RadTensor* ye = r3d_opt(a, 0), *ew = r3d_opt(a, 1), *sorted = r3d_opt(a, 2),
+    const RadTensor* ye = r3d_opt(a, 0), *ew = r3d_opt(a, 1), *slot = r3d_opt(a, 2),
                     *y = r3d_opt(a, 5);
-    if (!r3d_p(ye) || !r3d_p(ew) || !r3d_p(sorted) || !r3d_wp(y)) return R3D_NO(RAD_E_INVAL);
+    if (!r3d_p(ye) || !r3d_p(ew) || !r3d_p(slot) || !r3d_wp(y)) return R3D_NO(RAD_E_INVAL);
     if (ye->dtype != RAD_BF16 || y->dtype != RAD_BF16) return R3D_NO(RAD_E_DTYPE);
     if (ew->dtype != RAD_BF16 && ew->dtype != RAD_F32) return R3D_NO(RAD_E_DTYPE);
-    if (sorted->dtype != RAD_I32) return R3D_NO(RAD_E_DTYPE);
+    if (slot->dtype != RAD_I32) return R3D_NO(RAD_E_DTYPE);
 
     const long long M_band = r3d_geti_or(a, "M", 0), n = r3d_geti_or(a, "n", 0),
                     top_k = r3d_geti_or(a, "top_k", 0);
     if (n <= 0 || top_k <= 0) return R3D_NO(RAD_E_SHAPE);
-    if (top_k > kGatherSlots) return R3D_NO(RAD_E_SHAPE);   // the LDS-cached form only
+    if (!with_inv && top_k > kGatherSlots) return R3D_NO(RAD_E_SHAPE);   // the LDS-cached form only
 
     /* M is the runtime row count of y; the "M" parameter is only the declared band upper bound. */
     long long M = 0;
@@ -131,16 +131,20 @@ int r3d_rad_moe_gather(const RadArgs* a, RadStream s)
     long long Mw = 0;
     const long long ew_ld_ll = r3d_rows_pitch(ew, top_k, &Mw);
     if (ew_ld_ll < top_k || Mw < M) return R3D_NO(RAD_E_STRIDE);
-    if (!r3d_contig(sorted)) return R3D_NO(RAD_E_STRIDE);
+    if (!r3d_contig(slot)) return R3D_NO(RAD_E_STRIDE);
 
     const uint32_t ye_ld = (uint32_t)ye_ld_ll;
     const uint32_t ew_ld = (uint32_t)ew_ld_ll;
     const uint32_t y_ld = (uint32_t)y_ld_ll;
-    const uint32_t T = (uint32_t)r3d_numel(sorted);
+    const uint32_t T = (uint32_t)r3d_numel(slot);
     /* M is the batch capacity, not the token count: the engine pads the batch, and the slot
      * table covers only the tokens present, so it may be shorter than M * top_k (the kernel
      * zeroes the padding rows). It may never be longer. */
-    if (T > (uint64_t)M * top_k || (long long)T > Te) return R3D_NO(RAD_E_SHAPE);
+    if (with_inv) {
+        if ((uint64_t)T < (uint64_t)M * top_k) return R3D_NO(RAD_E_SHAPE);
+    } else {
+        if (T > (uint64_t)M * top_k || (long long)T > Te) return R3D_NO(RAD_E_SHAPE);
+    }
 
     // The optional shared arm (operands 3 and 4, present together).
     const RadTensor* sh = r3d_opt(a, 3), *sg = r3d_opt(a, 4);
@@ -158,17 +162,40 @@ int r3d_rad_moe_gather(const RadArgs* a, RadStream s)
 
     const bool f32w = (ew->dtype == RAD_F32);
     dim3 grid((unsigned)M, (unsigned)((n + kGatherThr - 1) / kGatherThr)), blk(kGatherThr);
-    if (f32w)
+    const int32_t* sp = (const int32_t*)r3d_p(slot);
+    if (with_inv) {
+        if (f32w)
+            R3D_KLAUNCH(gather_kernel<Gk::f32_inv>, grid, blk, (hipStream_t)s,
+                        (const uint16_t*)r3d_p(ye), r3d_p(ew), sp,
+                        (uint16_t*)r3d_wp(y), (uint32_t)M, (uint32_t)n, (uint32_t)top_k, ye_ld, ew_ld,
+                        y_ld, sp, T, shp, sgp, sh_ld, sg_ld, sig);
+        else
+            R3D_KLAUNCH(gather_kernel<Gk::bf16_inv>, grid, blk, (hipStream_t)s,
+                        (const uint16_t*)r3d_p(ye), r3d_p(ew), sp,
+                        (uint16_t*)r3d_wp(y), (uint32_t)M, (uint32_t)n, (uint32_t)top_k, ye_ld, ew_ld,
+                        y_ld, sp, T, shp, sgp, sh_ld, sg_ld, sig);
+    } else if (f32w) {
         R3D_KLAUNCH(gather_kernel<Gk::f32_sorted>, grid, blk, (hipStream_t)s,
-                    (const uint16_t*)r3d_p(ye), r3d_p(ew), (const int32_t*)r3d_p(sorted),
+                    (const uint16_t*)r3d_p(ye), r3d_p(ew), sp,
                     (uint16_t*)r3d_wp(y), (uint32_t)M, (uint32_t)n, (uint32_t)top_k, ye_ld, ew_ld,
-                    y_ld, (const int32_t*)r3d_p(sorted), T, shp, sgp, sh_ld, sg_ld, sig);
-    else
+                    y_ld, sp, T, shp, sgp, sh_ld, sg_ld, sig);
+    } else {
         R3D_KLAUNCH(gather_kernel<Gk::bf16_sorted>, grid, blk, (hipStream_t)s,
-                    (const uint16_t*)r3d_p(ye), r3d_p(ew), (const int32_t*)r3d_p(sorted),
+                    (const uint16_t*)r3d_p(ye), r3d_p(ew), sp,
                     (uint16_t*)r3d_wp(y), (uint32_t)M, (uint32_t)n, (uint32_t)top_k, ye_ld, ew_ld,
-                    y_ld, (const int32_t*)r3d_p(sorted), T, shp, sgp, sh_ld, sg_ld, sig);
+                    y_ld, sp, T, shp, sgp, sh_ld, sg_ld, sig);
+    }
     return hipGetLastError() == hipSuccess ? RAD_OK : R3D_NO(RAD_E_DEVICE);
+}
+
+int r3d_rad_moe_gather(const RadArgs* a, RadStream s)
+{
+    return gather_body(a, s, false);
+}
+
+int r3d_rad_moe_gather_inv(const RadArgs* a, RadStream s)
+{
+    return gather_body(a, s, true);
 }
 
 }  // extern "C"

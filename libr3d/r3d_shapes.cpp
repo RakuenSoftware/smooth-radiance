@@ -160,6 +160,40 @@ int r3d_shape_qsa_score(const RadParam* p, int n_p, int operand, RadOpdDesc* out
     R3D_PICK(list);
 }
 
+/* Fused QSA key-side pass: k [M, n], pos [M], cu [seqs+1], state [seqs, 1, ring, n],
+ * sidx [seqs, 1], bt [seqs, blocks], w [n] f32, rope [3, M] (optional), page [work],
+ * bpos [work] or [work, 3], nc [seqs], cache [blocks, n]. */
+int r3d_shape_qsa_work_bkey_tail(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M     = gi(p, n_p, "M", 0);
+    const int64_t n     = gi(p, n_p, "n", 0);
+    const int64_t ratio = gi(p, n_p, "ratio", 4);
+    const int64_t ring  = gi(p, n_p, "ring", ratio);
+    const int64_t seqs  = gi(p, n_p, "seqs", 1);
+    int64_t       work  = gi(p, n_p, "work", 0);
+    if (M <= 0 || n <= 0 || ratio <= 0 || ring < ratio || seqs <= 0) return RAD_E_UNSUPPORTED;
+    if (work < seqs) work = (M + ratio - 1) / ratio + seqs;
+    const int64_t blocks = work > M ? work : M;
+    const char* mode = gs(p, n_p, "mode");
+    const bool mc = mode && (std::strcmp(mode, "mrope") == 0 || std::strcmp(mode, "imrope") == 0 ||
+                             std::strcmp(mode, "imrope_gptj") == 0);
+    const uint32_t D = act_dt(p, n_p);
+    const RadOpdDesc list[] = {
+        opd(D, M, n),
+        opd_idx(M, 0, blocks * ratio),
+        opd_idx(seqs + 1, 0, M + 1, -1, RAD_OPD_F_IDX_CU),
+        opd(D, seqs, 1, ring, n),
+        opd_idx(seqs, 1, seqs),
+        opd_idx(seqs, blocks, blocks),
+        opd((uint32_t)RAD_F32, n),
+        mc ? opd_idx(3, M, blocks * ratio) : opd_none(),
+        opd((uint32_t)RAD_I32, work),
+        mc ? opd((uint32_t)RAD_I32, work, 3) : opd((uint32_t)RAD_I32, work),
+        opd((uint32_t)RAD_I32, seqs),
+        opd(D, blocks, n),
+    };
+    R3D_PICK(list);
+}
+
 /* hc_read's eleven operands (kernelcommon/rad_gpu_shapes.h's shape_hc_read): `inject` defaults on
  * and `group` off; with `group` the fp8 twin of the block input and its scales, and with `rotate`
  * as well the rotated twin. */

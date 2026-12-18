@@ -211,10 +211,12 @@ int r3d_rad_moe_router_topk_bf16(const RadArgs* a, RadStream s);
 
 /* --- r3d_moe_scatter.hip: the routed slots' stable counting sort (small form). */
 int r3d_rad_moe_scatter(const RadArgs* a, RadStream s);
+int r3d_rad_moe_scatter_inv(const RadArgs* a, RadStream s);
 int64_t r3d_rad_moe_scatter_scratch(const RadArgs* a);
 
 /* --- r3d_moe_gather.hip: fold the expert outputs back to the token. */
 int r3d_rad_moe_gather(const RadArgs* a, RadStream s);
+int r3d_rad_moe_gather_inv(const RadArgs* a, RadStream s);
 int r3d_rad_router_topk_scatter(const RadArgs* a, RadStream s);
 int r3d_rad_router_gemm_topk_scatter(const RadArgs* a, RadStream s);      /* the fused launch */
 int r3d_rad_router_gemm_topk_scatter_composed(const RadArgs* a, RadStream s);   /* the oracle */
@@ -241,6 +243,7 @@ int r3d_rad_moe_gemm_w4a8(const RadArgs* a, RadStream s);
 
 /* --- r3d_moe_gemm_i8a8.hip: the grouped GEMM with int8 experts / int8 activation. */
 int r3d_rad_moe_gemm_i8a8(const RadArgs* a, RadStream s);
+int r3d_rad_moe_gemm_i8a8_gated(const RadArgs* a, RadStream s);
 /* --- r3dh_moe_gemm_q.hip + r3dh_moe_gemv.hip, r3dh_moe_w4_layout.cpp: libhalo's moe_gemm_w4a8i8, renamed. */
 int r3dh_rad_moe_gemm_w4a8i8(const RadArgs* a, RadStream s);
 int64_t r3dh_rad_moe_gemm_w4a8_scratch(const RadArgs* a);
@@ -333,6 +336,8 @@ int r3d_rad_hc_write(const RadArgs* a, RadStream s);
 int r3d_rad_hc_project(const RadArgs* a, RadStream s);
 /* --- r3dh_qsa_score_bf16.hip (libhalo's kernel, r3dh_ renamed): the QSA indexer's block score. */
 int halo_rad_qsa_score(const RadArgs* a, RadStream s);
+/* --- r3dh_qsa_work_bkey_tail_bf16.hip: fused QSA key-side pass (work + block_key + tail_store). */
+int r3d_rad_qsa_work_bkey_tail(const RadArgs* a, RadStream s);
 
 /* --- r3d_shapes.cpp --- */
 int r3d_shape_rmsnorm         (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
@@ -340,6 +345,7 @@ int r3d_shape_hc_enter        (const RadParam* p, int n_p, int operand, RadOpdDe
 int r3d_shape_hc_write        (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_hc_project      (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_qsa_score       (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int r3d_shape_qsa_work_bkey_tail(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_hc_read         (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_hc_write_read   (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_mtp_enter       (const RadParam* p, int n_p, int operand, RadOpdDesc* out);

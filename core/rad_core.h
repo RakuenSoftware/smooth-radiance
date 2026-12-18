@@ -1140,6 +1140,8 @@ struct Config {
     /* --gpu-memory-mib: claim this much of every card; 0 uses gpu_headroom_mib. Inverse of
      * headroom: N + headroom = the card, in MiB. Not with --gpu-headroom-mib. */
     int64_t gpu_memory_mib = 0;
+    /* --load-workers N: worker threads for weight loading/relayout (0 = auto, or RADIANCE_LOAD_WORKERS). */
+    int64_t load_workers = 0;
     /* --kv-cache-dtype bf16|i8|i6r|i4r|fp8. i8 keeps K and V as int8 codes with one f16 scale each
      * per (token, head) (abi/rad_builder.h); it halves the per-token cost, most of the KV pool at
      * production context. i6r/i4r keep them rotated (a signed Hadamard) at 6 or 4 bits with one f16

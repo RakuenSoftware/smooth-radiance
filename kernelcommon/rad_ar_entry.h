@@ -2220,8 +2220,8 @@ extern "C" int RAD_AR_FN(rad_ar_rmsnorm_quant_fp8)(const RadArgs* a, RadStream s
 
 extern "C" int RAD_AR_FN(rad_ar_rmsnorm_had_quant_i8g)(const RadArgs* a, RadStream s) {
     return rad_ar_rmsnorm_quant(a, s, true);
-#if RAD_AR_EXTENDED
 }
+#if RAD_AR_EXTENDED
 
 /* Four-rank exact one-shot all-reduce + RMS norm + 128-wide Hadamard + IQ8R (256-group) int8
  * quantisation on the wide transport (r4d_fused_quant.hip's ar_rmsnorm_had_quant_i8g_wide_kernel). */
@@ -2303,6 +2303,7 @@ extern "C" int RAD_AR_FN(rad_ar_rmsnorm_had_quant_i8g_4rank)(const RadArgs* a, R
     }
     return RAD_OK;
 }
+#endif
 
 /* ar_rmsnorm: ar_rmsnorm_quant_fp8 without the quantiser, for a block whose linears read the bf16
  * norm output (arch/common's bf16 blocks). Its operands are that op's minus `q` and `scale`, with
@@ -2349,10 +2350,13 @@ extern "C" int RAD_AR_FN(rad_ar_rmsnorm)(const RadArgs* a, RadStream s) {
         in->peer_scratch[0], in->my_scratch, in->peer_flags[0], in->my_flags, in->my_seq,
         in->slot16, RAD_AR_FN(addr)(x), rs ? RAD_AR_FN(addr)(rs) : 0, RAD_AR_FN(addr)(w), RAD_AR_FN(addr)(y), (int)M, (int)K,
         (float)RAD_AR_FN(getf)(a, "eps", 1e-6), (float)RAD_AR_FN(getf)(a, "wadd", 0.0), w->dtype == RAD_F32,
+#if RAD_AR_EXTENDED
         (int)rp, (int)yp, (long)(uintptr_t)s, nblocks, 0, cfgv.drain, cfgv.acq, in->my_stage,
         RAD_AR_FN(geti_or)(a, "chain", 0) != 0 ? 1 : 0);
-    return e == 0 ? RAD_OK : RAD_E_SHAPE;
+#else
+        (int)rp, (int)yp, (long)(uintptr_t)s, nblocks, 0, cfgv.drain, cfgv.acq);
 #endif
+    return e == 0 ? RAD_OK : RAD_E_SHAPE;
 }
 
 /* The all-reduce and the sandwich-norm junction after it, int8 out: exact `all_reduce` of `x`, then

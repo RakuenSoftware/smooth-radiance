@@ -813,6 +813,10 @@ int  halo_ar_rmsnorm_quant_fp8(long peer_scratch, long my_scratch, long peer_fla
                               int nblocks, int nthreads, int drain, int acq, int wire,
                               long loc_pack, long loc_scale_off, long wp = 0);
 int  halo_ar_rmsnorm_quant_fp8_chunk_elems(void);
+int  halo_ar_rmsnorm_bf16(long peer_scratch, long my_scratch, long peer_flags, long my_flags,
+                          long seq_ctrs, long slot_stride16, long x, long res, long w, long y,
+                          int M, int n, float eps, float wadd, int w_f32, int r_ld, int y_ld,
+                          long stream, int nblocks, int nthreads, int drain, int acq);
 // Its rotated int8 form, as halo_rmsnorm_had_quant_i8g: the reduction and the norm unchanged, the
 // norm's pass quantised by had_quant_act_i8g's rule. No post-norm. `group` 128, or IQ8R's 256
 // (ar_rmsnorm_had_quant_iq8r: one scale per 256 columns, n a multiple of 256).
