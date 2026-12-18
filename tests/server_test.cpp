@@ -5849,6 +5849,7 @@ TEST(every_request_key_is_served_refused_or_ignored_as_its_list_says) {
         { "no_repeat_ngram_size", { 35, none } },
         { "no_repeat_ngram_window_size", { 128, none } },
         { "images_config", { "gundam", none } },
+        { "native_bank_id", { nullptr, none } },
         { "messages", { json::parse(R"([{"role":"user","content":"yo"}])"), none } },
         { "tools", { json::parse(R"([{"type":"function","function":{"name":"f"}}])"), none } },
         { "tool_choice", { "auto", none } },
