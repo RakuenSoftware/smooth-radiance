@@ -2220,8 +2220,8 @@ extern "C" int RAD_AR_FN(rad_ar_rmsnorm_quant_fp8)(const RadArgs* a, RadStream s
 
 extern "C" int RAD_AR_FN(rad_ar_rmsnorm_had_quant_i8g)(const RadArgs* a, RadStream s) {
     return rad_ar_rmsnorm_quant(a, s, true);
-#if RAD_AR_EXTENDED
 }
+#if RAD_AR_EXTENDED
 
 /* Four-rank exact one-shot all-reduce + RMS norm + 128-wide Hadamard + IQ8R (256-group) int8
  * quantisation on the wide transport (r4d_fused_quant.hip's ar_rmsnorm_had_quant_i8g_wide_kernel). */
