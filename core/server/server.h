@@ -420,6 +420,9 @@ private:
 
     /* ------------------------------------------------------------------ server.cpp */
     HttpResponse handle_chat(const HttpRequest& req);
+    HttpResponse handle_native_bank_prepare(const HttpRequest& req);
+    HttpResponse handle_native_bank_list(const HttpRequest& req);
+    HttpResponse handle_native_bank_delete(const HttpRequest& req);
     HttpResponse handle_completion(const HttpRequest& req);
     HttpResponse handle_messages(const HttpRequest& req);
     HttpResponse handle_responses(const HttpRequest& req);
@@ -701,6 +704,15 @@ private:
     /* The background shapes (/send), oldest first, and their threads (shapes.cpp). */
     std::mutex                              shapes_m_;
     std::vector<std::shared_ptr<ShapeJob>>  shapes_;
+
+    struct NativeBank {
+        std::string          id;
+        std::string          revision;
+        std::vector<int32_t> tokens;
+        int64_t              prepared_at = 0;
+    };
+    mutable std::mutex                          native_banks_mu_;
+    std::unordered_map<std::string, NativeBank> native_banks_;
 };
 
 }  /* namespace server */

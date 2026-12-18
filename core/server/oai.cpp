@@ -321,6 +321,7 @@ const char* kAcceptedChat[] = {
     "functions", "function_call",
     /* Unlimited-OCR's picture modes: which of the checkpoint's two a request's pictures get. */
     "images_config",
+    "native_bank_id",
 };
 
 /* `preserved_tokens` is llama-server's: control tokens a raw completion's text keeps. On chat the
@@ -2675,6 +2676,18 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
                            std::to_string(need) + " including a close and answer token");
             return RAD_E_INVAL;
         }
+    }
+    if (b.contains("native_bank_id") && !b["native_bank_id"].is_null()) {
+        if (!b["native_bank_id"].is_string()) {
+            *err = err_bad("native_bank_id", "expected a string");
+            return RAD_E_INVAL;
+        }
+        std::string bid = b["native_bank_id"].get<std::string>();
+        if (bid.empty() || bid.size() > 256) {
+            *err = err_bad("native_bank_id", "must be 1..256 bytes");
+            return RAD_E_INVAL;
+        }
+        out->native_bank_id = std::move(bid);
     }
     out->prompts.push_back(std::move(p));
     return RAD_OK;

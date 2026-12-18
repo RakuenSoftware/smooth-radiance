@@ -1714,6 +1714,17 @@ static int plan_container_weight(RadFile& file, const RadFileEntry& ent, const P
     return RAD_OK;
 }
 
+static int resolve_load_workers(int64_t configured) {
+    if (configured > 0) return (int)std::clamp<int64_t>(configured, 1, 128);
+    if (const char* env = std::getenv("RADIANCE_LOAD_WORKERS")) {
+        char* end = nullptr;
+        const long v = std::strtol(env, &end, 10);
+        if (end && end != env && *end == '\0' && v >= 1 && v <= 128) return (int)v;
+    }
+    const unsigned hw = std::thread::hardware_concurrency();
+    return (int)std::max(2u, std::min(16u, hw > 2 ? hw - 2 : 2u));
+}
+
 int Engine::load_weights() {
     int64_t total = 0, n_loaded = 0, n_missing = 0;
     /* Counted apart from `n_loaded`: mapped weights are published in place, not loaded. */
@@ -2054,9 +2065,8 @@ int Engine::load_weights() {
     int64_t staged_bytes = 0;
     for (const StagedWeight& sw : staged) staged_bytes += sw.in_bytes;
     RelayoutPool pool(staged);
-    const unsigned hw = std::thread::hardware_concurrency();
     /* Started even with nothing staged: the same workers fill host pool slots. */
-    const int workers = (int)std::max(2u, std::min(16u, hw > 2 ? hw - 2 : 2u));
+    const int workers = resolve_load_workers(cfg_.load_workers);
     pool.start(workers, 4ll << 30);
     const auto rt0 = std::chrono::steady_clock::now();
     int sw_st = RAD_OK;
@@ -2252,8 +2262,7 @@ int Engine::refill_weights(const std::vector<PageSpan>& spans, const char* what,
         if (before_writes) RAD_TRY(before_writes());
     }
     RelayoutPool pool(staged);
-    const unsigned hw = std::thread::hardware_concurrency();
-    const int workers = (int)std::max(2u, std::min(16u, hw > 2 ? hw - 2 : 2u));
+    const int workers = resolve_load_workers(cfg_.load_workers);
     pool.start(workers, kRefillStaging, host_only);
     int64_t read_bytes = 0;
     int sw_st = sweep_container(file_.get(), runs, devices, &pool, &read_bytes,

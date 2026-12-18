@@ -256,6 +256,10 @@ void Server::register_routes() {
     router_.post_guarded("/reset_prefix_cache",      [this](const HttpRequest& q) { return handle_reset_prefix_cache(q); });
     router_.post_guarded("/admin/max-in-flight",     [this](const HttpRequest& q) { return handle_max_in_flight(q); });
     router_.post_guarded("/admin/prefix-cache/save", [this](const HttpRequest& q) { return handle_prefix_cache_save(q); });
+    router_.post("/v1/native/banks", [this](const HttpRequest& q) { return handle_native_bank_prepare(q); });
+    router_.get ("/v1/native/banks", [this](const HttpRequest& q) { return handle_native_bank_list(q); });
+    router_.add ("DELETE", "/v1/native/banks/:id", [this](const HttpRequest& q) { return handle_native_bank_delete(q); });
+    router_.post("/v1/native/banks/delete", [this](const HttpRequest& q) { return handle_native_bank_delete(q); });
 
     /* The dashboard, also at `/`, since that is what a person with the host and port types. */
     router_.get ("/",                    [this](const HttpRequest& q) { return handle_dashboard(q); });
@@ -1838,7 +1842,147 @@ HttpResponse Server::handle_chat(const HttpRequest& req) {
     ApiError err;
     if (parse_chat_request(req.body, odeps_, lim_, &r, &err) < 0)
         return error_response(err, req.peer);
+    if (!r.native_bank_id.empty()) {
+        std::vector<int32_t> bank_toks;
+        {
+            std::lock_guard<std::mutex> lk(native_banks_mu_);
+            auto it = native_banks_.find(r.native_bank_id);
+            if (it == native_banks_.end()) {
+                return error_response(
+                    err_not_found("native_bank_id", "not prepared: " + r.native_bank_id),
+                    req.peer);
+            }
+            bank_toks = it->second.tokens;
+        }
+        if (!bank_toks.empty() && !r.prompts.empty()) {
+            auto& pt = r.prompts[0].tokens;
+            const int32_t bos = deps_.tok ? deps_.tok->bos() : -1;
+            size_t drop = 0;
+            if (bos >= 0 && !pt.empty() && pt[0] == bos && bank_toks[0] == bos) drop = 1;
+            std::vector<int32_t> merged;
+            merged.reserve(bank_toks.size() + pt.size() - drop);
+            merged.insert(merged.end(), bank_toks.begin(), bank_toks.end());
+            merged.insert(merged.end(), pt.begin() + drop, pt.end());
+            const int32_t shift = (int32_t)(bank_toks.size() - drop);
+            if (r.prompts[0].history_end > 0) r.prompts[0].history_end += shift;
+            pt = std::move(merged);
+        }
+    }
     return serve(req, r);
+}
+
+HttpResponse Server::handle_native_bank_prepare(const HttpRequest& req) {
+    if (auto no = refuse_text(req.peer)) return *no;
+    if (!deps_.tok)
+        return error_response(err_not_implemented("tokenizer not loaded"), req.peer);
+    bool over = false, deep = false;
+    json body = parse_json_bounded(req.body, 0, &over, &deep);
+    if (over || deep || !body.is_object())
+        return error_response(err_bad("body", "expected a JSON object"), req.peer);
+    if (!body.contains("id") || !body["id"].is_string() || body["id"].get<std::string>().empty())
+        return error_response(err_bad("id", "expected a non-empty string"), req.peer);
+    if (!body.contains("text") || !body["text"].is_string())
+        return error_response(err_bad("text", "expected a string"), req.peer);
+
+    const std::string id = body["id"].get<std::string>();
+    const std::string rev = (body.contains("revision") && body["revision"].is_string())
+                                ? body["revision"].get<std::string>() : "";
+    const std::string text = body["text"].get<std::string>();
+    if (id.size() > 256)
+        return error_response(err_bad("id", "max 256 bytes"), req.peer);
+    if (text.size() > 2 * 1024 * 1024)
+        return error_response(err_bad("text", "max 2 MiB"), req.peer);
+
+    std::vector<int32_t> toks;
+    if (!text.empty()) {
+        const std::string hdr = "<|im_start|>system\n[Aimee Native Memory]\n";
+        const std::string ftr = "\n<|im_end|>\n";
+        const std::string wrapped = hdr + text + ftr;
+        std::vector<std::pair<size_t, size_t>> no_sp = {{ hdr.size(), hdr.size() + text.size() }};
+        toks = deps_.tok->encode_no_special_spans(wrapped, true, no_sp);
+        if (toks.empty())
+            return error_response(err_bad("text", "tokenization produced no tokens"), req.peer);
+    }
+
+    int64_t prefill_ms = 0;
+    if (!toks.empty()) {
+        OaiRequest warm;
+        warm.endpoint = Endpoint::Completion;
+        warm.model = (body.contains("model") && body["model"].is_string()) ? body["model"].get<std::string>() : "native";
+        warm.id = "native-warm-" + id;
+        warm.created = (int64_t)std::time(nullptr);
+        warm.stream = false;
+        warm.max_tokens = 1;
+        PromptInput p;
+        p.tokens = toks;
+        warm.prompts.push_back(std::move(p));
+        const uint64_t t0 = rad_mono_ns();
+        HttpResponse wresp = blocking_completion(req, warm);
+        prefill_ms = (int64_t)((rad_mono_ns() - t0) / 1000000ULL);
+        if (wresp.status >= 400) return wresp;
+    }
+
+    NativeBank bank;
+    bank.id = id;
+    bank.revision = rev;
+    bank.tokens = std::move(toks);
+    bank.prepared_at = (int64_t)std::time(nullptr);
+    const int64_t n_toks = (int64_t)bank.tokens.size();
+    {
+        std::lock_guard<std::mutex> lk(native_banks_mu_);
+        native_banks_[id] = std::move(bank);
+    }
+
+    json out;
+    out["id"] = id;
+    out["revision"] = rev;
+    out["n_tokens"] = n_toks;
+    out["warmed"] = true;
+    out["prefill_ms"] = prefill_ms;
+    metrics_.observe_http(200);
+    return HttpResponse::json_body(200, json_dump(out));
+}
+
+HttpResponse Server::handle_native_bank_list(const HttpRequest& req) {
+    json arr = json::array();
+    {
+        std::lock_guard<std::mutex> lk(native_banks_mu_);
+        for (const auto& [k, b] : native_banks_) {
+            json item;
+            item["id"] = b.id;
+            item["revision"] = b.revision;
+            item["n_tokens"] = (int64_t)b.tokens.size();
+            item["prepared_at"] = b.prepared_at;
+            arr.push_back(std::move(item));
+        }
+    }
+    json out;
+    out["banks"] = std::move(arr);
+    metrics_.observe_http(200);
+    return HttpResponse::json_body(200, json_dump(out));
+}
+
+HttpResponse Server::handle_native_bank_delete(const HttpRequest& req) {
+    std::string id;
+    auto it = req.params.find("id");
+    if (it != req.params.end()) id = it->second;
+    if (id.empty() && !req.body.empty()) {
+        bool over = false, deep = false;
+        json body = parse_json_bounded(req.body, 0, &over, &deep);
+        if (!over && !deep && body.is_object() && body.contains("id") && body["id"].is_string())
+            id = body["id"].get<std::string>();
+    }
+    bool erased = false;
+    {
+        std::lock_guard<std::mutex> lk(native_banks_mu_);
+        erased = native_banks_.erase(id) > 0;
+    }
+    if (!erased)
+        return error_response(err_not_found("native_bank_id", "not found: " + id), req.peer);
+    json out;
+    out["deleted"] = id;
+    metrics_.observe_http(200);
+    return HttpResponse::json_body(200, json_dump(out));
 }
 
 /* llama-server's /apply-template and its token count. Both parse exactly as /v1/chat/completions

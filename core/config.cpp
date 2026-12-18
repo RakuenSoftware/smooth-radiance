@@ -793,6 +793,10 @@ const std::vector<ConfigOpt>& config_opts() {
         opt_int("--gpu-headroom-mib", "N",
                 "VRAM left unclaimed on every card (default 96).\n"
                 "Not with --gpu-memory-mib", &Config::gpu_headroom_mib, 0, INT64_MAX / ((int64_t)1 << 20), nullptr, "--gpu-headroom"),
+        opt_int_z("--load-workers", "N",
+                "Worker threads for weight loading and relayout\n"
+                "(default auto: min(16, max(2, nproc - 2)), or RADIANCE_LOAD_WORKERS)",
+                &Config::load_workers, 1, 128, "auto"),
         opt_custom("--kv-cache-dtype", "T",
                 "bf16 (default) | i8 | i6r | i4r | fp8 -- i8 halves what a\n"
                 "token of context costs: K and V as int8 with one scale each per\n"

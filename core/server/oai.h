@@ -95,6 +95,8 @@ struct OaiRequest {
     /* The client's conversation name (OpenRouter's `session_id`), "" if none; only a label on
      * /sessions. */
     std::string session_label;
+    /* Optional named native-memory bank ID (POST /v1/native/banks). */
+    std::string native_bank_id;
     /* The build, as OpenAI's and llama.cpp's `system_fingerprint`. */
     std::string system_fingerprint;
 
