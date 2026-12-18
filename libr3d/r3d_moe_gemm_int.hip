@@ -78,13 +78,14 @@ struct PolicyI8A8 {
     }
 };
 
-template <typename Policy, int MR, int WV>
+template <typename Policy, int MR, int WV, class CH = HaloUnchained>
 __global__ __launch_bounds__(WV * kWave) R3D_WAVES(WV) void moe_int_i8_kernel(
     typename Policy::APtr __restrict__ a, const float* __restrict__ a_scale,
     const int32_t* __restrict__ sorted, const int32_t* __restrict__ off, R3dMoeTabs tw,
     uint16_t* __restrict__ y, int T, int N, int K, int a_ld, int as_ld, int y_ld,
     int n_expert, int top_k, int a_sorted, int agsh)
 {
+    if (CH::on) r3dh_chain_wait();
     __shared__ __align__(16) uint32_t s_a[MR * kPitch];
     __shared__ int32_t s_tok[MR];
     __shared__ int32_t s_nruns;
@@ -146,6 +147,70 @@ __global__ __launch_bounds__(WV * kWave) R3D_WAVES(WV) void moe_int_i8_kernel(
         }
         r3d_moe::store_run(y, acc, r0, rs, re, nc, N, y_ld, lane);
     }
+    if (CH::on) r3dh_chain_done();
+}
+
+/* Decode path for moe_gemm_i8a8 (T <= 256): one workgroup per (64-col tile, sorted row),
+ * 4 waves x 16 cols. Fills all 96 CUs at M=1 (T=8, N=2048 -> 256 blocks) instead of
+ * serialising all 8 experts inside 16 MR=16 blocks. Reads the single activation row
+ * directly from L1 (zero LDS, zero barriers), preserving exact wmma_i8 / scale-fold order. */
+template <class CH>
+__global__ __launch_bounds__(4 * kWave) R3D_WAVES(4) void moe_int_i8_dec_kernel(
+    const int8_t* __restrict__ a, const float* __restrict__ a_scale,
+    const int32_t* __restrict__ sorted, const int32_t* __restrict__ off, R3dMoeTabs tw,
+    uint16_t* __restrict__ y, int T, int N, int K, int a_ld, int as_ld, int y_ld,
+    int n_expert, int top_k, int a_sorted, int agsh)
+{
+    if (CH::on) r3dh_chain_wait();
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t lane = tid & (kWave - 1);
+    const uint32_t wave = tid / kWave;
+    const uint32_t r    = lane & 15;
+
+    const int m = (int)blockIdx.y;
+    const uint32_t nc = ((uint32_t)blockIdx.x * 4u + wave) * 16u + r;
+
+    if (m >= off[0]) {
+        const int s = sorted[m];
+        const int tok = (s < 0) ? -1 : (a_sorted ? m : s / top_k);
+        int e = -1;
+        int lo = 0, hi = n_expert;
+        while (lo < hi) {
+            const int mid = (lo + hi) >> 1;
+            if (off[mid + 1] <= m) lo = mid + 1;
+            else hi = mid;
+        }
+        if (lo < n_expert && off[lo] <= m && m < off[lo + 1]) e = lo;
+
+        float acc = 0.0f;
+        if (e >= 0) {
+            const int n_real = (int)(nc < (uint32_t)N ? nc : (uint32_t)N - 1);
+            const int cls = e & 1, e2 = e >> 1;
+            const uint8_t* wrow = PolicyI8A8::wrow_at(tw.w[cls], e2, n_real);
+            const uint16_t* wsb = (const uint16_t*)r3d_tab_at(tw.s[cls], e2);
+            const int ws_ld = tw.s[cls].ld;
+            const int rr = (tok < 0) ? 0 : tok;
+            const int8_t* arow = a + (size_t)rr * a_ld;
+            const float* asrow = a_scale + (size_t)rr * as_ld;
+
+            for (int b = 0; b < K / kGroup; ++b) {
+                const int kt = b * kGroup;
+                v8int sub = v8int{ 0, 0, 0, 0, 0, 0, 0, 0 };
+#pragma unroll
+                for (int k = 0; k < kGroup; k += 16) {
+                    const r3d_u32x4 aq = *(const r3d_u32x4*)(arow + kt + k);
+                    const v4int af = v4int{ (int)aq.x, (int)aq.y, (int)aq.z, (int)aq.w };
+                    sub = wmma_i8(af, PolicyI8A8::load_b_frag(wrow, kt, k), sub);
+                }
+                const float sw = r3d_moe::bf16_f32(wsb[(size_t)n_real * ws_ld + b]);
+                const float sa = asrow[b >> agsh];
+                acc += ((float)sub[0] * sa) * sw;
+            }
+        }
+        if (lane < 16 && nc < (uint32_t)N)
+            y[(size_t)m * y_ld + nc] = f32_to_bf16(acc);
+    }
+    if (CH::on) r3dh_chain_done();
 }
 
 /* E4M3 activation x int4 weight arm (f16 wave-matrix). */
@@ -252,13 +317,10 @@ __global__ __launch_bounds__(WV * kWave) R3D_WAVES(WV) void moe_w4a8_e4m3_kernel
     }
 }
 
-template <typename Policy>
-int launch_int_i8(const RadArgs* a, const R3dMoeCall& c, const R3dMoeTabs& tw, int a_ld,
-                  RadStream s, int agsh = 0)
+template <typename Policy, class CH>
+void launch_int_i8_ch(const R3dMoeCall& c, const R3dMoeTabs& tw, int a_ld, int as_ld, int y_ld,
+                      int mrows, int wv, RadStream s, int agsh)
 {
-    const int as_ld = (int)c.a_scale->stride[0], y_ld = (int)c.y->stride[0];
-    const int mrows = (int)r3d_geti_or(a, "mrows", 16);
-    const int wv    = (int)r3d_geti_or(a, "wv", 8);
     const int ctile = wv * 16;
     dim3 grid((unsigned)((c.N + ctile - 1) / ctile), (unsigned)((c.T + mrows - 1) / mrows));
     dim3 blk(wv * kWave);
@@ -268,21 +330,53 @@ int launch_int_i8(const RadArgs* a, const R3dMoeCall& c, const R3dMoeTabs& tw, i
     const int32_t* po = (const int32_t*)r3d_p(c.off);
     uint16_t* py      = (uint16_t*)r3d_wp(c.y);
     if (mrows == 8 && wv == 4)
-        moe_int_i8_kernel<Policy, 8, 4><<<grid, blk, 0, (hipStream_t)s>>>(
+        moe_int_i8_kernel<Policy, 8, 4, CH><<<grid, blk, 0, (hipStream_t)s>>>(
             pa, psa, ps, po, tw, py, (int)c.T, (int)c.N, (int)c.K, a_ld, as_ld, y_ld,
             (int)c.n_expert, (int)c.top_k, c.a_sorted, agsh);
     else if (mrows == 8)
-        moe_int_i8_kernel<Policy, 8, 8><<<grid, blk, 0, (hipStream_t)s>>>(
+        moe_int_i8_kernel<Policy, 8, 8, CH><<<grid, blk, 0, (hipStream_t)s>>>(
             pa, psa, ps, po, tw, py, (int)c.T, (int)c.N, (int)c.K, a_ld, as_ld, y_ld,
             (int)c.n_expert, (int)c.top_k, c.a_sorted, agsh);
     else if (wv == 4)
-        moe_int_i8_kernel<Policy, 16, 4><<<grid, blk, 0, (hipStream_t)s>>>(
+        moe_int_i8_kernel<Policy, 16, 4, CH><<<grid, blk, 0, (hipStream_t)s>>>(
             pa, psa, ps, po, tw, py, (int)c.T, (int)c.N, (int)c.K, a_ld, as_ld, y_ld,
             (int)c.n_expert, (int)c.top_k, c.a_sorted, agsh);
     else
-        moe_int_i8_kernel<Policy, 16, 8><<<grid, blk, 0, (hipStream_t)s>>>(
+        moe_int_i8_kernel<Policy, 16, 8, CH><<<grid, blk, 0, (hipStream_t)s>>>(
             pa, psa, ps, po, tw, py, (int)c.T, (int)c.N, (int)c.K, a_ld, as_ld, y_ld,
             (int)c.n_expert, (int)c.top_k, c.a_sorted, agsh);
+}
+
+template <typename Policy>
+int launch_int_i8(const RadArgs* a, const R3dMoeCall& c, const R3dMoeTabs& tw, int a_ld,
+                  RadStream s, int agsh = 0)
+{
+    const int as_ld = (int)c.a_scale->stride[0], y_ld = (int)c.y->stride[0];
+    const bool ch   = r3d_geti_or(a, "chain", 0) != 0;
+    if constexpr (std::is_same<Policy, PolicyI8A8>::value) {
+        if (c.T <= 256 && (a_ld & 15) == 0) {
+            dim3 grid((unsigned)((c.N + 63) / 64), (unsigned)c.T);
+            dim3 blk(4 * kWave);
+            const int8_t* pa  = (const int8_t*)r3d_p(c.a);
+            const float* psa  = (const float*)r3d_p(c.a_scale);
+            const int32_t* ps = (const int32_t*)r3d_p(c.sorted);
+            const int32_t* po = (const int32_t*)r3d_p(c.off);
+            uint16_t* py      = (uint16_t*)r3d_wp(c.y);
+            if (ch)
+                moe_int_i8_dec_kernel<r4dchain><<<grid, blk, 0, (hipStream_t)s>>>(
+                    pa, psa, ps, po, tw, py, (int)c.T, (int)c.N, (int)c.K, a_ld, as_ld, y_ld,
+                    (int)c.n_expert, (int)c.top_k, c.a_sorted, agsh);
+            else
+                moe_int_i8_dec_kernel<HaloUnchained><<<grid, blk, 0, (hipStream_t)s>>>(
+                    pa, psa, ps, po, tw, py, (int)c.T, (int)c.N, (int)c.K, a_ld, as_ld, y_ld,
+                    (int)c.n_expert, (int)c.top_k, c.a_sorted, agsh);
+            return hipGetLastError() == hipSuccess ? RAD_OK : R3D_NO(RAD_E_DEVICE);
+        }
+    }
+    const int mrows = (int)r3d_geti_or(a, "mrows", 16);
+    const int wv    = (int)r3d_geti_or(a, "wv", 8);
+    if (ch) launch_int_i8_ch<Policy, r4dchain>(c, tw, a_ld, as_ld, y_ld, mrows, wv, s, agsh);
+    else    launch_int_i8_ch<Policy, HaloUnchained>(c, tw, a_ld, as_ld, y_ld, mrows, wv, s, agsh);
     return hipGetLastError() == hipSuccess ? RAD_OK : R3D_NO(RAD_E_DEVICE);
 }
 
@@ -602,9 +696,152 @@ __global__ __launch_bounds__(8 * kWave) R3D_WAVES(8) void moe_i8a8_gated_kernel(
     if (CH::on) r3dh_chain_done();
 }
 
+/* Split-K bit-exact decode path for very small T * (ff / 128) <= 32 (e.g. M=1 MTP draft:
+ * T=8, ff=256 -> only 16 non-split blocks on 96 CUs). Stage 1 launches (ff/128, T, K/128)
+ * workgroups (256 blocks at M=1, K=2048) with zero LDS and zero barriers, writing each
+ * 128-K-block's scaled float term into scratch. Stage 2 launches (ff/128, T) single-wave
+ * blocks (zero LDS, zero barriers) that sum b = 0..nb-1 in exact left-to-right order and
+ * apply SiLU + FWHT-128 + int8 quantisation in registers. */
+template <class CH>
+__global__ __launch_bounds__(8 * kWave) R3D_WAVES(8) void moe_i8a8_gated_sk_kernel(
+    const int8_t* __restrict__ a, const float* __restrict__ a_scale,
+    const int32_t* __restrict__ sorted, const int32_t* __restrict__ off, R3dMoeTabs tw,
+    float* __restrict__ partials, int T, int N, int K, int a_ld, int as_ld,
+    int n_expert, int top_k, int agsh)
+{
+    if (CH::on) r3dh_chain_wait();
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t lane = tid & (kWave - 1);
+    const uint32_t wave = tid / kWave;
+    const uint32_t r    = lane & 15;
+
+    const int grp = (int)blockIdx.x;
+    const int m   = (int)blockIdx.y;
+    const int b   = (int)blockIdx.z;
+    const int nb  = K / kGroup;
+    const int ff  = N >> 1;
+
+    const int s = sorted[m];
+    int e = -1;
+    int tok = -1;
+    if (s >= 0) {
+        tok = s / top_k;
+        int lo = 0, hi = n_expert;
+        while (lo < hi) {
+            const int mid = (lo + hi) >> 1;
+            if (off[mid + 1] <= m) lo = mid + 1;
+            else hi = mid;
+        }
+        if (lo < n_expert && off[lo] <= m && m < off[lo + 1]) e = lo;
+    }
+
+    const int ng_col = grp * 128 + (int)(wave * 16 + r);
+    const int nu_col = ng_col + ff;
+    float tg = 0.0f, tu = 0.0f;
+    if (e >= 0) {
+        const int cls = e & 1, e2 = e >> 1;
+        const uint8_t* wg = PolicyI8A8::wrow_at(tw.w[cls], e2, ng_col);
+        const uint8_t* wu = PolicyI8A8::wrow_at(tw.w[cls], e2, nu_col);
+        const uint16_t* wsb = (const uint16_t*)r3d_tab_at(tw.s[cls], e2);
+        const int ws_ld = tw.s[cls].ld;
+        const int rr = (tok < 0) ? 0 : tok;
+        const int8_t* arow = a + (size_t)rr * a_ld;
+        const float* asrow = a_scale + (size_t)rr * as_ld;
+        const int kt = b * kGroup;
+        v8int sub_g = v8int{ 0, 0, 0, 0, 0, 0, 0, 0 };
+        v8int sub_u = v8int{ 0, 0, 0, 0, 0, 0, 0, 0 };
+#pragma unroll
+        for (int k = 0; k < kGroup; k += 16) {
+            const r3d_u32x4 aq = *(const r3d_u32x4*)(arow + kt + k);
+            const v4int af = v4int{ (int)aq.x, (int)aq.y, (int)aq.z, (int)aq.w };
+            sub_g = wmma_i8(af, PolicyI8A8::load_b_frag(wg, kt, k), sub_g);
+            sub_u = wmma_i8(af, PolicyI8A8::load_b_frag(wu, kt, k), sub_u);
+        }
+        const float sw_g = r3d_moe::bf16_f32(wsb[(size_t)ng_col * ws_ld + b]);
+        const float sw_u = r3d_moe::bf16_f32(wsb[(size_t)nu_col * ws_ld + b]);
+        const float sa   = asrow[b >> agsh];
+        tg = ((float)sub_g[0] * sa) * sw_g;
+        tu = ((float)sub_u[0] * sa) * sw_u;
+    }
+    if (lane < 16) {
+        const size_t base = ((size_t)m * nb + b) * N;
+        partials[base + ng_col] = tg;
+        partials[base + nu_col] = tu;
+    }
+    if (CH::on) r3dh_chain_done();
+}
+
+template <class CH>
+__global__ __launch_bounds__(kWave) R3D_WAVES(1) void moe_i8a8_gated_sk_reduce_kernel(
+    const float* __restrict__ partials, int8_t* __restrict__ q_out, float* __restrict__ qs_out,
+    int N, int nb, int q_ld, int qs_ld)
+{
+    if (CH::on) r3dh_chain_wait();
+    const uint32_t lane = threadIdx.x;
+    const int grp = (int)blockIdx.x;
+    const int m   = (int)blockIdx.y;
+    const int ff  = N >> 1;
+
+    float ag[4] = { 0.f, 0.f, 0.f, 0.f };
+    float au[4] = { 0.f, 0.f, 0.f, 0.f };
+    const size_t col_off = (size_t)grp * 128 + lane * 4;
+    for (int b = 0; b < nb; ++b) {
+        const float* pg = partials + ((size_t)m * nb + b) * N + col_off;
+        const float4 vg = *(const float4*)pg;
+        const float4 vu = *(const float4*)(pg + ff);
+        ag[0] += vg.x; ag[1] += vg.y; ag[2] += vg.z; ag[3] += vg.w;
+        au[0] += vu.x; au[1] += vu.y; au[2] += vu.z; au[3] += vu.w;
+    }
+    float v[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float gv = r3d_moe::bf16_f32(f32_to_bf16(ag[j]));
+        const float uv = r3d_moe::bf16_f32(f32_to_bf16(au[j]));
+        const float sv = gv / (1.0f + __expf(-gv));
+        v[j] = r3d_moe::bf16_f32(f32_to_bf16(sv * uv));
+    }
+    r3d_fwht_wave<128>(v, (int)lane);
+    float amax = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) amax = fmaxf(amax, fabsf(v[j]));
+    amax = fmaxf(amax, r3d_xor_lane<1>(amax));
+    amax = fmaxf(amax, r3d_xor_lane<2>(amax));
+    amax = fmaxf(amax, r3d_xor_lane<4>(amax));
+    amax = fmaxf(amax, r3d_xor_lane<8>(amax));
+    amax = fmaxf(amax, r3d_xor_lane<16>(amax));
+    const float sc  = amax > 0.0f ? (amax / 127.0f) : 1.0f;
+    const float inv = amax > 0.0f ? (127.0f / amax) : 0.0f;
+    uint32_t packed = 0u;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        int qi = (int)rintf(v[j] * inv);
+        if (qi < -127) qi = -127;
+        if (qi >  127) qi =  127;
+        packed |= ((uint32_t)(qi & 0xFF)) << (8 * j);
+    }
+    *(uint32_t*)(q_out + (size_t)m * q_ld + grp * 128 + lane * 4) = packed;
+    if (lane == 0) qs_out[(size_t)m * qs_ld + grp] = sc;
+    if (CH::on) r3dh_chain_done();
+}
+
 }  // namespace
 
 extern "C" {
+
+int64_t r3d_rad_moe_gemm_i8a8_gated_scratch(const RadArgs* a)
+{
+    if (!a) return 0;
+    const long long N = r3d_geti_or(a, "N", 0), K = r3d_geti_or(a, "K", 0);
+    if (N <= 0 || (N % 256) || K <= 0 || (K % kGroup)) return 0;
+    const long long nb = K / kGroup;
+    if (nb < 4 || nb > 64) return 0;
+    /* Band planning passes max M (e.g. 28), while decode launches the same band at M=1 (T=8).
+     * Reserve enough scratch for any launch that takes the split-K path (T * (ff / 128) <= 32):
+     * T * N * nb * 4 <= 32 * 256 * nb * 4 (<= 2 MiB; 512 KiB at K=2048). */
+    const long long max_T = 32 / (N / 256);
+    if (max_T <= 0) return 0;
+    return (int64_t)((size_t)max_T * (size_t)N * (size_t)nb * sizeof(float));
+}
 
 int r3d_rad_moe_gemm_i8a8_gated(const RadArgs* a, RadStream s)
 {
@@ -664,7 +901,25 @@ int r3d_rad_moe_gemm_i8a8_gated(const RadArgs* a, RadStream s)
 
     const dim3 blk(8 * kWave);
     const bool ch = r3d_geti_or(a, "chain", 0) != 0;
-    if (T <= 512) {
+    const long long nb = K / kGroup;
+    const size_t sk_bytes = (size_t)T * (size_t)N * (size_t)nb * sizeof(float);
+    if (T * (ff / 128) <= 32 && nb >= 4 && nb <= 64 &&
+        a->scratch && (size_t)a->scratch_bytes >= sk_bytes) {
+        const dim3 grid1((unsigned)(ff / 128), (unsigned)T, (unsigned)nb);
+        const dim3 grid2((unsigned)(ff / 128), (unsigned)T);
+        auto launch_sk = [&](auto tag) {
+            using CH = decltype(tag);
+            moe_i8a8_gated_sk_kernel<CH><<<grid1, blk, 0, (hipStream_t)s>>>(
+                (const int8_t*)r3d_p(Aq), (const float*)r3d_p(As),
+                (const int32_t*)r3d_p(sorted), (const int32_t*)r3d_p(off), tw,
+                (float*)a->scratch, (int)T, (int)N, (int)K, (int)a_ld, (int)as_ld,
+                (int)n_expert, (int)top_k, a_group != kGroup ? 1 : 0);
+            moe_i8a8_gated_sk_reduce_kernel<CH><<<grid2, dim3(kWave), 0, (hipStream_t)s>>>(
+                (const float*)a->scratch, (int8_t*)r3d_wp(Q), (float*)r3d_wp(Qs),
+                (int)N, (int)nb, (int)q_ld, (int)qs_ld);
+        };
+        if (ch) launch_sk(r4dchain{}); else launch_sk(HaloUnchained{});
+    } else if (T <= 512) {
         const dim3 grid((unsigned)(ff / 128), (unsigned)T);
         if (ch) {
             moe_i8a8_gated_dec_kernel<r4dchain><<<grid, blk, 0, (hipStream_t)s>>>(

@@ -155,14 +155,70 @@ __global__ __launch_bounds__(256) void mtp_decode_f8_kernel(const uint8_t* __res
 }
 
 /* ---- x[r][k*n+i] = tmp[r][k*n+i] + fe[r][i] ---------------------------------------------- */
+template <class CH = HaloUnchained>
 __global__ __launch_bounds__(256) void mtp_add_kernel(const uint16_t* __restrict__ tmp,
                                                       const uint16_t* __restrict__ fe,
                                                       uint16_t* __restrict__ x,
                                                       long rows, long n, int hc, long xrow) {
+    if (CH::on) halo_chain_wait();
     const long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= rows * hc * n) return;
-    const long r = idx / (hc * n), rem = idx % (hc * n), i = rem % n;
-    x[r * xrow + rem] = f32_to_bf16(bf16_to_f32(tmp[idx]) + bf16_to_f32(fe[r * n + i]));
+    if (idx < rows * hc * n) {
+        const long r = idx / (hc * n), rem = idx % (hc * n), i = rem % n;
+        x[r * xrow + rem] = f32_to_bf16(bf16_to_f32(tmp[idx]) + bf16_to_f32(fe[r * n + i]));
+    }
+    if (CH::on) halo_chain_done();
+}
+
+/* ---- fused bf16 decode WMMA GEMV + add for small rows (rows * hc <= 16) ------------------- */
+/* 1 wave (32 threads) per 16-column output tile: runs the exact same 16x16x16 bf16 WMMA in the
+ * exact same k = 0, 16, ..., n-16 order as mtp_gemm_kernel (bit-for-bit identical), while
+ * eliminating LDS A/W staging, K-loop barriers, intermediate fe/tmp buffers, and mtp_add_kernel. */
+template <class CH = HaloUnchained>
+__global__ __launch_bounds__(32) void mtp_bf16_dec_kernel(
+    const uint16_t* __restrict__ ne, const uint16_t* __restrict__ nh,
+    const uint16_t* __restrict__ We, const uint16_t* __restrict__ Wh,
+    uint16_t* __restrict__ x, int rows, long n, int hc, long xrow) {
+    if (CH::on) halo_chain_wait();
+    __shared__ uint16_t s_fe[16 * 16];
+    const int lane = threadIdx.x;
+    const int r    = lane & 15;
+    const long col = (long)blockIdx.x * 16 + r;
+    const int nh_rows = rows * hc;
+
+    if (col < n) {
+        const uint16_t* we_row = We + col * n;
+        const uint16_t* wh_row = Wh + col * n;
+        const uint16_t* ne_row = ne + (long)(r < rows ? r : rows - 1) * n;
+        const uint16_t* nh_row = nh + (long)(r < nh_rows ? r : nh_rows - 1) * n;
+
+        v8f acc_e = (v8f)(0.f);
+        v8f acc_h = (v8f)(0.f);
+        for (long k = 0; k < n; k += 16) {
+            acc_e = mma(fragP(ne_row + k), fragP(we_row + k), acc_e);
+            acc_h = mma(fragP(nh_row + k), fragP(wh_row + k), acc_h);
+        }
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            const int m = accRow(lane, e);
+            if (m < rows) {
+                const __hip_bfloat16 bfe = (__hip_bfloat16)acc_e[e];
+                s_fe[m * 16 + r] = __builtin_bit_cast(uint16_t, bfe);
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            const int m = accRow(lane, e);
+            if (m < nh_rows) {
+                const int row = m / hc, h = m - row * hc;
+                const __hip_bfloat16 bth = (__hip_bfloat16)acc_h[e];
+                const uint16_t th = __builtin_bit_cast(uint16_t, bth);
+                x[(long)row * xrow + (long)h * n + col] =
+                    f32_to_bf16(bf16_to_f32(th) + bf16_to_f32(s_fe[row * 16 + r]));
+            }
+        }
+    }
+    if (CH::on) halo_chain_done();
 }
 
 /* ==== the decode path (at most kMtfRows stream rows) =========================================
@@ -306,11 +362,12 @@ void mtf_finish_kernel(const float* __restrict__ P, long pslice,
 #define MTP_WM 2
 #define MTP_WN 4
 
-template <int TM, int TN>
+template <int TM, int TN, class CH = HaloUnchained>
 __global__ __launch_bounds__(256) void mtp_gemm_kernel(
     const unsigned short* __restrict__ A, const unsigned short* __restrict__ W,
     __hip_bfloat16* __restrict__ C, int M, int K, int N,
     int lda, int ldw, int ldc) {
+    if (CH::on) halo_chain_wait();
     constexpr int BM = MTP_WM * TM * 16, BN = MTP_WN * TN * 16;
     constexpr int CPR = MTP_BK / 8;
     constexpr int AL = BM * CPR / 256, WL = BN * CPR / 256;
@@ -403,14 +460,16 @@ __global__ __launch_bounds__(256) void mtp_gemm_kernel(
                     C[(size_t)m * ldc + n_] = (__hip_bfloat16)acc[i][j][e];
             }
         }
+    if (CH::on) halo_chain_done();
 }
 
+template <class CH = HaloUnchained>
 int mtp_gemm_launch(const unsigned short* A, const unsigned short* W, __hip_bfloat16* C,
                     int M, int K, int N, int lda, int ldw, int ldc, hipStream_t st) {
     const long long g = (long long)((N + 127) / 128) * ((M + 127) / 128);
     const int bt = g >= 32 ? 128 : 64;
     dim3 grid((N + bt - 1) / bt, (M + bt - 1) / bt), block(256);
-#define MTP_LAUNCH(TM, TN) hipLaunchKernelGGL((mtp_gemm_kernel<TM, TN>), grid, block, 0, st, \
+#define MTP_LAUNCH(TM, TN) hipLaunchKernelGGL((mtp_gemm_kernel<TM, TN, CH>), grid, block, 0, st, \
     A, W, C, M, K, N, lda, ldw, ldc)
     if (bt == 128) MTP_LAUNCH(4, 2); else MTP_LAUNCH(2, 1);
 #undef MTP_LAUNCH
@@ -571,24 +630,48 @@ extern "C" int halo_rad_mtp_enter(const RadArgs* a, RadStream s) {
         We = Web;
     }
 
-    mtp_ss_kernel<HaloUnchained><<<dim3((unsigned)mtp_wg), 256, 0, st>>>(
-        (const uint16_t*)halo_p(h), (const uint16_t*)halo_p(e), ssbuf, n, (int)hc, hrow, erow);
-    if (hipGetLastError() != hipSuccess) return HALO_NO(RAD_E_DEVICE);
-    mtp_norm_kernel<HaloUnchained><<<dim3((unsigned)mtp_wg), 256, 0, st>>>(
-        (const uint16_t*)halo_p(h), (const uint16_t*)halo_p(e),
-        (const float*)halo_p(wh), (const float*)halo_p(we), ssbuf, nh, ne,
-        n, (int)hc, ngroup == 1 ? 1 : 0, hrow, erow, eps, wadd);
-    if (hipGetLastError() != hipSuccess) return HALO_NO(RAD_E_DEVICE);
+    const bool bf16_dec = !f8 && rows * hc <= 16 && (n % 16) == 0 &&
+                          ((uintptr_t)Wh & 15u) == 0 && ((uintptr_t)We & 15u) == 0;
+    const bool chain_on = halo_geti_or(a, "chain", 0) != 0;
+    if (bf16_dec) {
+        auto launch_bf16_dec = [&](auto ch) {
+            using CH = decltype(ch);
+            mtp_ss_kernel<CH><<<dim3((unsigned)mtp_wg), 256, 0, st>>>(
+                (const uint16_t*)halo_p(h), (const uint16_t*)halo_p(e), ssbuf, n, (int)hc, hrow, erow);
+            mtp_norm_kernel<CH><<<dim3((unsigned)mtp_wg), 256, 0, st>>>(
+                (const uint16_t*)halo_p(h), (const uint16_t*)halo_p(e),
+                (const float*)halo_p(wh), (const float*)halo_p(we), ssbuf, nh, ne,
+                n, (int)hc, ngroup == 1 ? 1 : 0, hrow, erow, eps, wadd);
+            dim3 g((unsigned)((n + 15) / 16));
+            mtp_bf16_dec_kernel<CH><<<g, 32, 0, st>>>(
+                ne, nh, We, Wh, (uint16_t*)halo_p(x), (int)rows, n, (int)hc, xrow);
+        };
+        if (chain_on) launch_bf16_dec(r4dchain{}); else launch_bf16_dec(HaloUnchained{});
+        return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
+    }
 
-    if (mtp_gemm_launch(ne, We, (__hip_bfloat16*)fe, (int)rows, (int)n, (int)n,
-                        (int)n, (int)n, (int)n, st) != 0)
-        return HALO_NO(RAD_E_DEVICE);
-    if (mtp_gemm_launch(nh, Wh, (__hip_bfloat16*)tmp, (int)(rows * hc), (int)n, (int)n,
-                        (int)n, (int)n, (int)n, st) != 0)
-        return HALO_NO(RAD_E_DEVICE);
+    auto launch_gemm = [&](auto ch) -> int {
+        using CH = decltype(ch);
+        mtp_ss_kernel<CH><<<dim3((unsigned)mtp_wg), 256, 0, st>>>(
+            (const uint16_t*)halo_p(h), (const uint16_t*)halo_p(e), ssbuf, n, (int)hc, hrow, erow);
+        if (hipGetLastError() != hipSuccess) return HALO_NO(RAD_E_DEVICE);
+        mtp_norm_kernel<CH><<<dim3((unsigned)mtp_wg), 256, 0, st>>>(
+            (const uint16_t*)halo_p(h), (const uint16_t*)halo_p(e),
+            (const float*)halo_p(wh), (const float*)halo_p(we), ssbuf, nh, ne,
+            n, (int)hc, ngroup == 1 ? 1 : 0, hrow, erow, eps, wadd);
+        if (hipGetLastError() != hipSuccess) return HALO_NO(RAD_E_DEVICE);
 
-    const long tot = rows * HN;
-    mtp_add_kernel<<<dim3((unsigned)((tot + 255) / 256)), 256, 0, st>>>(
-        tmp, fe, (uint16_t*)halo_p(x), rows, n, (int)hc, xrow);
-    return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
+        if (mtp_gemm_launch<CH>(ne, We, (__hip_bfloat16*)fe, (int)rows, (int)n, (int)n,
+                                (int)n, (int)n, (int)n, st) != 0)
+            return HALO_NO(RAD_E_DEVICE);
+        if (mtp_gemm_launch<CH>(nh, Wh, (__hip_bfloat16*)tmp, (int)(rows * hc), (int)n, (int)n,
+                                (int)n, (int)n, (int)n, st) != 0)
+            return HALO_NO(RAD_E_DEVICE);
+
+        const long tot = rows * HN;
+        mtp_add_kernel<CH><<<dim3((unsigned)((tot + 255) / 256)), 256, 0, st>>>(
+            tmp, fe, (uint16_t*)halo_p(x), rows, n, (int)hc, xrow);
+        return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
+    };
+    return chain_on ? launch_gemm(r4dchain{}) : launch_gemm(HaloUnchained{});
 }

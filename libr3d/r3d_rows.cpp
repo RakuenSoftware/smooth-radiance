@@ -2429,7 +2429,7 @@ ROW_DEV_NOTUNE("moe_gemm_iqr", "moe_gemm_q", "moe",
     "Fused moe_gemm_i8a8 gate_up + SiLU + FWHT-128 + int8 group-128 quantisation (8-wave i8 WMMA, zero scratch)",
     "M >= 1, N % 256 == 0, K % 128 == 0, parts 2, group 128, a_group 128 or 256, n_expert <= 512, a_order token, dtype i8a8h",
     "int8 rotated codes [T, N/2] and f32 scales [T, N/256], byte-identical to moe_gemm_i8a8 + gated_had_quant_i8g",
-    R3D_PRIO_ONLY, cMoeGemmI8A8Gated, r3d_rad_moe_gemm_i8a8_gated, nullptr, nullptr, nullptr, nullptr, nullptr),
+    R3D_PRIO_ONLY, cMoeGemmI8A8Gated, r3d_rad_moe_gemm_i8a8_gated, r3d_rad_moe_gemm_i8a8_gated_scratch, nullptr, nullptr, nullptr, nullptr),
   /* ------------------------------------------------------------------ r3dh_moe_gemm_q.hip
    *
    * The grouped codebook-int4 GEMM against an int8 activation, libhalo's `moe_gemm_w4a8i8` kernels
@@ -3681,6 +3681,14 @@ extern "C" int rad_kernel_chain(int i) {
         "attn_decode_h256_gqa8_bf16kv", "attn_decode_h256_gqa8_i8",
         "attn_decode_h256_gqa8_bs4_bf16kv", "attn_decode_h256_gqa8_bs4_i8",
         "attn_decode_h256_gqa12_bf16kv", "attn_decode_h256_gqa12_i8",
+        /* gated+hadamard+quantised decode attention (r3d_attn_decode_h256.hip) */
+        "attn_decode_ghq_h256_gqa6_i8", "attn_decode_ghq_h256_gqa8_i8",
+        "attn_decode_ghq_h256_gqa8_bs4_i8", "attn_decode_ghq_h256_gqa8_bs4_bf16",
+        "attn_decode_ghq_h256_gqa12_i8", "attn_decode_ghq_h256_gqa12_bf16",
+        "attn_decode_ghq_h256_gqa6_bs4_i4r", "attn_decode_ghq_h256_gqa6_bs4_i6r",
+        "attn_decode_ghq_h256_gqa4_bs4_i4r", "attn_decode_ghq_h256_gqa4_bs4_i6r",
+        "attn_decode_ghq_h256_gqa8_bs4_i4r", "attn_decode_ghq_h256_gqa8_bs4_i6r",
+        "attn_decode_ghq_h256_gqa12_i4r", "attn_decode_ghq_h256_gqa12_i6r",
         /* ...and over the rotated caches, 4-token pages (r3d_attn_decode_h256.hip; their gated
          * forms stay plain, as the i8 ones do) */
         "attn_decode_h256_gqa6_bs4_i4r", "attn_decode_h256_gqa6_bs4_i6r",
@@ -3708,11 +3716,12 @@ extern "C" int rad_kernel_chain(int i) {
         /* the plain rmsnorm and the add/mul pair (r3d_model_bf16.hip) */ "rmsnorm_bf16", "add_bf16", "mul_bf16",
         /* the embedding and the row gather (r3d_model_bf16.hip) */ "embed_lookup_bf16", "gather_rows_bf16",
         /* fused QSA key-side pass (r3dh_qsa_work_bkey_tail_bf16.hip) */ "qsa_work_bkey_tail_bf16",
-        /* 2-rank exact all-reduce, fused HC writes, and cache prefetch beside collectives */
-        "ar_oneshot_2rank_exact", "ar_hc_write", "ar_gather_hc_write",
+        /* 2-rank exact all-reduce, 2-rank all-gather, fused HC writes, and cache prefetch */
+        "ar_oneshot_2rank_exact", "ar_gather_2rank", "ar_gather_2rank_host",
+        "ar_hc_write", "ar_gather_hc_write",
         "ar_hc_write_host", "ar_gather_hc_write_host", "prefetch",
-        /* unquantised bf16 experts and fused gated int8 experts at decode heights */
-        "moe_gemm_bf16", "moe_gemm_i8a8_gated",
+        /* unquantised bf16 experts and int8 experts (plain and fused gated) at decode heights */
+        "moe_gemm_bf16", "moe_gemm_i8a8", "moe_gemm_i8a8_gated",
     };
     for (const char* p : kChained)
         if (std::strcmp(k->name, p) == 0) return 2;
