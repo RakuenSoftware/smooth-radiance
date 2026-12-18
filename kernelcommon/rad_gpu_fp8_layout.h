@@ -423,6 +423,7 @@ extern "C" int RAD_FP8L_FN(rad_unrelayout_fp8_block)(const RadParam* p, int n_p,
               [&](int64_t at, int64_t from) { std::memcpy(d + from, s + at, 8); });
     return RAD_OK;
 }
+#endif
 
 /* gemm_nt_q_multi's weights: operand 6 + 2 i is slice i's codes and 7 + 2 i its scale
  * (oGemmNtQMulti in r4d_rows.cpp), each in gemm_nt_q's stored form at that slice's N, so a
@@ -487,12 +488,6 @@ extern "C" int RAD_FP8L_FN(rad_unrelayout_i8_multi)(const RadParam* p, int n_p, 
 /* The same int8 weight at one scale per (row, 128 of K), both planes row-major as stored: what
  * the grouped expert GEMM reads, which stages a run's rows through LDS and gains nothing from a
  * permutation. An expert then goes from the container or a host pool to the kernel unchanged. */
-#else
-/* The same int8 weight at one scale per (row, 128 of K), both planes row-major as stored: what
- * the grouped expert GEMM reads, which stages a run's rows through LDS and gains nothing from a
- * permutation. An expert then goes from the container or a host pool to the kernel unchanged.
- * libr4d's hook, by the rename transform. */
-#endif
 extern "C" int RAD_FP8L_FN(rad_layout_i8_rowmajor)(const RadParam* p, int n_p, int operand,
                                           const RadEncoding* enc, const int* sel,
                                           const RadTensor* pl, int n, RadLayout*) {
