@@ -51,7 +51,7 @@ extern "C" int halo_rad_layout_i8_block(const RadParam*, int, int, const RadEnco
 extern "C" int halo_rad_relayout_i8_block(const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, void*, int64_t);
 extern "C" int halo_rad_layout_i8_multi(const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, RadLayout*);
 extern "C" int halo_rad_relayout_i8_multi(const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, void*, int64_t);
-extern "C" int halo_rad_unrelayout_i8_multi(const RadParam*, int, int, const RadEncoding*, const int*, const void*, int64_t, RadTensor*, int);
+extern "C" int halo_rad_unrelayout_i8_multi(const RadParam*, int, int, const RadEncoding*, const int*, const void*, int64_t, const RadTensor*, int);
 
 inline constexpr RadConstraint halo_i8a8_multi_m16_constraints[]{
     {"dtype", RAD_C_IN, 0, "i8a8 i8a8h"}, {"group", RAD_C_EQ, 128}, {"M", RAD_C_GE, 1}, {"M", RAD_C_LE, 16},
