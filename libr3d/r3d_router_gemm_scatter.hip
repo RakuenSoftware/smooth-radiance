@@ -39,6 +39,7 @@
 #include <cstring>
 
 #include "r3d.h"
+#include "r3d_router_min.h"
 #include "r3d_args.h"
 #include "r3d_common.h"
 #include "r3d_launch.h"
@@ -62,9 +63,7 @@ __device__ __forceinline__ uint16_t topk_key_raw(uint32_t key) {
     return (uint16_t)((k & 0x8000u) ? (k & 0x7FFFu) : ~k);
 }
 
-/* One row, one wave (the block is a single wave). `wmin` holds 32 slots per round: round 0 the
- * max, round 1 the sum, rounds 2..(1+top_k) the per-round minimums. A separate slot per round so
- * the loop never reuses one (gfx1102). */
+/* One row per wave. The first two scratch rows hold the max and sum inputs. */
 template <int MAXOWN>
 __device__ __forceinline__ void r3d_router_topk_row(
     const unsigned short* __restrict__ lg, int32_t* __restrict__ ids,
@@ -121,16 +120,10 @@ __device__ __forceinline__ void r3d_router_topk_row(
             const uint32_t t = P - key[i];
             d = d < t ? d : t;
         }
-        // Wave minimum through LDS, round (2 + r): a fresh slot each round.
-        const uint32_t base = (2 + r) * kW;
-        wmin[base + lane] = d;
-        R3D_BARRIER();
-        uint32_t mn = 0xFFFFFFFFu;
-#pragma unroll
-        for (int i = 0; i < kW; ++i) mn = mn < wmin[base + i] ? mn : wmin[base + i];
+        const uint32_t mn = r3d_router::round_min(d, wmin, lane, r);
         const uint32_t best = P - mn;
         /* Exhausted (a NaN logit or an absent slot): freeze the state instead of breaking -- the
-         * barrier above is block-wide, so every wave must run the same rounds. */
+         * fallback barrier is block-wide, so every wave must run the same rounds. */
         done = done || ((best & 0xFFFFu) == 0u);
         if (!done) {
             if (lane == r) mykey = best;
@@ -384,8 +377,8 @@ __device__ __forceinline__ void scatter_small_place(
  * selection (a wave a row) and the counting sort, then zeroes the counter for the next launch.
  *
  * LDS: the GEMM's staged A tile, the selection's per-wave `wmin` and the sort's ScatterLds are
- * never live together, but they are separate declarations (57 KiB in all, under the 64 KiB a
- * workgroup has), so no union is needed.
+ * never live together, but they are separate declarations. The gfx1100 selection saves 32 KiB
+ * across the eight waves by keeping the integer minima in registers.
  */
 template <int MT, int MAXOWN>
 __global__ __launch_bounds__(kBlockThreads) R3D_WAVES(kWaves) void rg_kernel(
@@ -397,7 +390,7 @@ __global__ __launch_bounds__(kBlockThreads) R3D_WAVES(kWaves) void rg_kernel(
     int32_t base, int sk, int nrb, Protect prot)
 {
     __shared__ uint32_t s_gemm[kMTMax * kAPitch];
-    __shared__ uint32_t s_wmin[kWaves * kW * (2 + kW)];
+    __shared__ uint32_t s_wmin[kWaves * r3d_router::kScratch];
     __shared__ ScatterLds<kScatWaves> s_sl;
     __shared__ uint32_t s_arrived;
 
@@ -464,7 +457,7 @@ __global__ __launch_bounds__(kBlockThreads) R3D_WAVES(kWaves) void rg_kernel(
         const bool keep = m < M;
         r3d_router_topk_row<MAXOWN>(lg, ids, w, (uint32_t)(keep ? m : 0), (uint32_t)N,
                                     (uint32_t)top_k, (uint32_t)N, norm, lane,
-                                    s_wmin + (size_t)wave * kW * (2 + kW), keep);
+                                    s_wmin + (size_t)wave * r3d_router::kScratch, keep);
     }
     R3D_BARRIER();
 

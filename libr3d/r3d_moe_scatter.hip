@@ -18,8 +18,7 @@
  * Above 1024 slots the sort is three passes (libhalo's general form): a histogram per 256-slot
  * tile into the caller's scratch, a per-expert scan across the tiles, and the placement (an
  * expert's offset, plus its count in earlier tiles, plus the slot's rank in its own tile). Stable
- * too, so both forms give the same bytes. The scan's cross-expert prefix is a serial LDS loop, not
- * a wave scan, for the same gfx1102 reason as above.
+ * too, so both forms give the same bytes. Both use the same LDS prefix.
  */
 #include <hip/hip_runtime.h>
 
@@ -56,15 +55,41 @@ __device__ __forceinline__ int32_t sort_place(int32_t e, uint32_t n_local, const
 }
 
 template <uint32_t NW>
+struct ExpertScan {
+    int32_t scan[NW * kSortWave];
+    int32_t totals[NW];
+};
+
+/* Inclusive prefix and block total. Inactive experts contribute zero. The two barriers also
+ * protect reuse across tiles. All scan reads finish before the second barrier, and all
+ * totals reads finish before the next tile's first barrier. */
+template <uint32_t NW>
+__device__ __forceinline__ int32_t expert_prefix(ExpertScan<NW>& sl, int32_t v, int32_t& total) {
+    const uint32_t tid = threadIdx.x, lane = tid % kSortWave, wave = tid / kSortWave;
+    sl.scan[tid] = v;
+    R3D_BARRIER();
+    int32_t x = 0;
+    for (uint32_t i = 0; i <= lane; ++i) x += sl.scan[wave * kSortWave + i];
+    if (lane == kSortWave - 1) sl.totals[wave] = x;
+    R3D_BARRIER();
+    total = 0;
+#pragma unroll
+    for (uint32_t k = 0; k < NW; ++k) {
+        const int32_t c = sl.totals[k];
+        if (k < wave) x += c;
+        total += c;
+    }
+    return x;
+}
+
+template <uint32_t NW>
 struct ScatterLds {
-    static constexpr uint32_t kTiles = (kMaxExpert + NW * kSortWave - 1) / (NW * kSortWave);
     int32_t e[kScatterSmall];
     int32_t tk[kScatterSmall];
     int32_t run[kScatterSmall];
     int32_t cnt[kMaxExpert + 1];
     int32_t off[kMaxExpert + 1];
-    int32_t wt[kTiles][NW];
-    int32_t scan[NW * kSortWave];   // the LDS inclusive-scan scratch (gfx1102: no DPP here)
+    ExpertScan<NW> prefix;
 };
 
 /* The sort, from a filled slot list on: histogram, offsets and counts, placement. The caller has
@@ -73,7 +98,7 @@ template <uint32_t NW, bool INV = false>
 __device__ __forceinline__ void scatter_small_place(
     int32_t* __restrict__ sorted, int32_t* __restrict__ off, int32_t* __restrict__ cnt,
     uint32_t T, uint32_t n_expert, ScatterLds<NW>& sl, int32_t* __restrict__ inv) {
-    const uint32_t tid = threadIdx.x, lane = tid % kSortWave, wave = tid / kSortWave;
+    const uint32_t tid = threadIdx.x;
 
     for (uint32_t i = tid; i < T; i += blockDim.x) {
         const int32_t e = sl.e[i];
@@ -82,25 +107,13 @@ __device__ __forceinline__ void scatter_small_place(
     R3D_BARRIER();
 
     int32_t carry = 0;
-    for (uint32_t b = 0, t = 0; b < n_expert; b += NW * kSortWave, ++t) {
+    for (uint32_t b = 0; b < n_expert; b += NW * kSortWave) {
         const uint32_t e = b + tid;
         const int32_t v = (e < n_expert) ? sl.cnt[e] : 0;
-        // Inclusive wave scan through LDS (a DPP row-shift miscompiles on gfx1102).
-        sl.scan[wave * kSortWave + lane] = v;
-        R3D_BARRIER();
-        int32_t x = 0;
-        for (int i = 0; i <= (int)lane; ++i) x += sl.scan[wave * kSortWave + i];
-        if (lane == kSortWave - 1) sl.wt[t][wave] = x;
-        R3D_BARRIER();
-        int32_t below = 0, tot = 0;
-#pragma unroll
-        for (uint32_t k = 0; k < NW; ++k) {
-            const int32_t c = sl.wt[t][k];
-            below += (k < wave) ? c : 0;
-            tot += c;
-        }
+        int32_t tot;
+        const int32_t x = expert_prefix(sl.prefix, v, tot);
         if (e < n_expert) {
-            const int32_t o = carry + below + x - v;   // inclusive -> exclusive
+            const int32_t o = carry + x - v;   // inclusive -> exclusive
             sl.off[e] = o;
             off[e] = o;
             cnt[e] = v;
@@ -173,7 +186,7 @@ __global__ __launch_bounds__(kScatterTile) void scatter_hist_kernel(
 __global__ __launch_bounds__(kMaxExpert) void scatter_scan_kernel(
     int32_t* __restrict__ bcnt, int32_t* __restrict__ off, int32_t* __restrict__ cnt,
     uint32_t n_tile, uint32_t n_expert) {
-    __shared__ int32_t s_run[kMaxExpert];
+    __shared__ ExpertScan<kMaxExpert / kSortWave> prefix;
     const uint32_t e = threadIdx.x;
     int32_t run = 0;
     if (e < n_expert) {
@@ -184,13 +197,10 @@ __global__ __launch_bounds__(kMaxExpert) void scatter_scan_kernel(
         }
         cnt[e] = run;
     }
-    s_run[e] = run;
-    R3D_BARRIER();
-    if (e == 0) {
-        int32_t acc = 0;
-        for (uint32_t x = 0; x < n_expert; ++x) { off[x] = acc; acc += s_run[x]; }
-        off[n_expert] = acc;
-    }
+    int32_t total;
+    const int32_t inclusive = expert_prefix(prefix, run, total);
+    if (e < n_expert) off[e] = inclusive - run;
+    if (e == 0) off[n_expert] = total;
 }
 
 /* Pass 3: each routed slot at its expert's offset plus the expert's count in earlier tiles plus
@@ -201,19 +211,27 @@ __global__ __launch_bounds__(kScatterTile) void scatter_place_kernel(
     const int32_t* __restrict__ ids, const int32_t* __restrict__ bcnt,
     const int32_t* __restrict__ off, int32_t* __restrict__ sorted,
     uint32_t T, uint32_t n_expert, int32_t base, Protect prot, int32_t* __restrict__ inv) {
-    __shared__ int32_t s_id[kScatterTile];
+    // One bit per slot. Wave-major layout keeps adjacent expert ids in adjacent LDS banks.
+    constexpr uint32_t NW = kScatterTile / kSortWave;
+    __shared__ uint32_t masks[NW][kMaxExpert];
     const uint32_t tid = threadIdx.x, b = blockIdx.x;
     const uint32_t i = b * kScatterTile + tid;
     const int32_t l = (i < T) ? ids[i] - base : -1;
     const int32_t e = (l >= 0 && l < (int32_t)n_expert) ? sort_place(l, n_expert, prot) : -1;
-    s_id[tid] = e;
+    const uint32_t wave = tid / kSortWave, bit = 1u << (tid % kSortWave);
+    for (uint32_t j = tid % kSortWave; j < n_expert; j += kSortWave) masks[wave][j] = 0;
+    R3D_BARRIER();
+    if (e >= 0) atomicOr(&masks[wave][e], bit);
     const uint32_t live = (uint32_t)off[n_expert];
     if (i >= live && i < T) sorted[i] = -1;
     R3D_BARRIER();
     if (INV && i < T && e < 0) inv[i] = -1;
     if (i >= T || e < 0) return;
-    int32_t rank = 0;
-    for (uint32_t j = 0; j < tid; ++j) rank += (s_id[j] == e);
+    // Count earlier waves and lower lanes, independent of the order of the atomics.
+    int32_t rank = __popc(masks[wave][e] & (bit - 1u));
+#pragma unroll
+    for (uint32_t w = 0; w < NW - 1; ++w)
+        if (w < wave) rank += __popc(masks[w][e]);
     const int32_t at = off[e] + bcnt[(size_t)b * n_expert + e] + rank;
     sorted[at] = (int32_t)i;
     if (INV) inv[i] = at;

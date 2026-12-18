@@ -466,6 +466,16 @@ outputs back to the token,
 place, and `dflash_select_bf16` is the drafter's accept step, a walk over the draft block's
 candidate lattice.
 
+On gfx1100 the standalone and fused softmax routers select the next expert with five
+wave32 XOR shuffles per round. Integer keys encode the lower-id tie break. The floating-point
+sum still runs in lane order. Other targets retain the per-round LDS slots because of the
+gfx1102 compiler issue described in the kernel.
+
+Above 1024 slots, native scatter records a 32-bit mask per wave and expert in each tile.
+A slot counts set bits in earlier waves and lower lanes of its own wave. This costs 16 KiB
+of LDS per placement workgroup and at most eight population counts per slot. The order of
+the atomic ORs cannot change the permutation.
+
 ## The paged attention, decode and prefill
 
 Two rows, chosen by `q_len`: the decode entry (which takes `splits`) and the prefill entry. The
@@ -543,6 +553,13 @@ scaled once per group in the reference) differs from the reference's law by a re
 against a bf16 store that costs 3.9e-3, so it is invisible in the output.
 
 ## Testing
+
+Run the focused GPU checks with the plugin and its sibling libraries in the build tree.
+
+```sh
+build/bin/r3d_selftest build/radiance_home/kernels/libr3d.so --case moe_routing
+build/bin/r3d_selftest build/radiance_home/kernels/libr3d.so --case attn_h128
+```
 
 [`r3d_selftest.cpp`](r3d_selftest.cpp) dlopens the `.so`, so an undefined symbol is its failure
 rather than a link failure, and runs five gates:
