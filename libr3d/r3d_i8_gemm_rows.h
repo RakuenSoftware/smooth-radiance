@@ -46,8 +46,24 @@ inline constexpr RadKernelInfo native{
 extern "C" int r3dh_rad_gemm_i8a8_m16(const RadArgs*, RadStream);
 extern "C" int64_t r3dh_rad_gemm_i8a8_m16_scratch(const RadArgs*);
 extern "C" int r3dh_rad_gemm_i8a8_tiled(const RadArgs*, RadStream);
+extern "C" int r3dh_rad_gemm_i8a8_multi(const RadArgs*, RadStream);
 extern "C" int halo_rad_layout_i8_block(const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, RadLayout*);
 extern "C" int halo_rad_relayout_i8_block(const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, void*, int64_t);
+extern "C" int halo_rad_layout_i8_multi(const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, RadLayout*);
+extern "C" int halo_rad_relayout_i8_multi(const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, void*, int64_t);
+extern "C" int halo_rad_unrelayout_i8_multi(const RadParam*, int, int, const RadEncoding*, const int*, const void*, int64_t, RadTensor*, int);
+
+inline constexpr RadConstraint halo_i8a8_multi_m16_constraints[]{
+    {"dtype", RAD_C_IN, 0, "i8a8 i8a8h"}, {"group", RAD_C_EQ, 128}, {"M", RAD_C_GE, 1}, {"M", RAD_C_LE, 16},
+    {"K", RAD_C_GE, 128}, {"K", RAD_C_DIV, 128}, {"N0", RAD_C_GE, 16}, {"N0", RAD_C_DIV, 16}};
+inline constexpr RadKernelInfo halo_i8a8_multi_m16{
+    "gemm_i8a8_multi_m16", "gemm_nt_q_multi", "gemm",
+    "up to five gemm_i8a8_nt_m16 in-block split-K tiles in one launch, a block a 16-row tile of one slice's weight",
+    "M <= 16; K a multiple of 128; each N a multiple of 16; group 128; dtype i8a8 or i8a8h",
+    "i8 A with an f32 scale per (row, 128 K), i8 W in 64B fragment order with a bf16 scale per (row, 128 K), bf16 C",
+    RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY, halo_i8a8_multi_m16_constraints, std::size(halo_i8a8_multi_m16_constraints),
+    nullptr, 0, nullptr, nullptr, nullptr, r3dh_rad_gemm_i8a8_multi, nullptr,
+    halo_rad_layout_i8_multi, halo_rad_relayout_i8_multi, nullptr, halo_rad_unrelayout_i8_multi};
 
 inline constexpr RadConstraint halo_iq8r_m16_constraints[]{
     {"dtype", RAD_C_IN, 0, "i8a8h"}, {"group", RAD_C_EQ, 256}, {"M", RAD_C_GE, 1}, {"M", RAD_C_LE, 64},

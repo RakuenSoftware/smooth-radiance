@@ -86,13 +86,14 @@ __device__ __forceinline__ void r3dh_gemm_i8a8_body(
         const uint8_t* __restrict__ A, const float* __restrict__ Ascale,
         const uint8_t* __restrict__ W, const uint16_t* __restrict__ Ws,
         __hip_bfloat16* __restrict__ C,
-        int M, int K, int N, int a_ld, int sa_ld, int c_ld, int SK) {
+        int M, int K, int N, int a_ld, int sa_ld, int c_ld, int SK, int bx = -1) {
     R3DH_DYN_LDS(float, red);
     const int lane = threadIdx.x & (WAVE - 1), wave = threadIdx.x / WAVE;
     const int wpb = BW / SK;
     const int ctile = wave / SK, ks = wave % SK;
     const int slot = lane & 15;
-    const int n = (blockIdx.x * wpb + ctile) * 16 + slot;
+    const int bidx = bx >= 0 ? bx : (int)blockIdx.x;
+    const int n = (bidx * wpb + ctile) * 16 + slot;
     const bool nlive = n < N;
     const int ns = nlive ? n : 0;
 
@@ -265,6 +266,31 @@ __global__ __launch_bounds__(BW * 32) void r3dh_gemm_i8a8_kernel(
     if constexpr (CH::on) r3dh_chain_done();
 }
 
+constexpr uint32_t kR3dhI8MultiMax = 5;
+struct R3dhI8MultiSlices {
+    const uint8_t*  a[kR3dhI8MultiMax];
+    const float*    as[kR3dhI8MultiMax];
+    const uint8_t*  w[kR3dhI8MultiMax];
+    const uint16_t* ws[kR3dhI8MultiMax];
+    __hip_bfloat16* c[kR3dhI8MultiMax];
+    int             rows[kR3dhI8MultiMax], a_ld[kR3dhI8MultiMax], sa_ld[kR3dhI8MultiMax],
+                    c_ld[kR3dhI8MultiMax], end[kR3dhI8MultiMax];
+    uint32_t        n;
+};
+
+template <int BW, class CH>
+__global__ __launch_bounds__(BW * 32) void r3dh_gemm_i8a8_multi_kernel(
+        R3dhI8MultiSlices S, int M, int K) {
+    if constexpr (CH::on) r3dh_chain_wait();
+    const int b = (int)blockIdx.x;
+    uint32_t s = 0;
+    int beg = 0;
+    while (s + 1u < S.n && b >= S.end[s]) beg = S.end[s++];
+    r3dh_gemm_i8a8_body<1, BW, 128>(S.a[s], S.as[s], S.w[s], S.ws[s], S.c[s],
+                                    M, K, S.rows[s], S.a_ld[s], S.sa_ld[s], S.c_ld[s], BW, b - beg);
+    if constexpr (CH::on) r3dh_chain_done();
+}
+
 /* ---- the int8 GEMV (gemm_i8a8_nt_m16 / gemm_iq8r_nt_m16 at M <= I8V_MAX_M) -------------------
  *
  * At a few rows the WMMA tile above wastes half of what a wave holds: the B fragment's two halves
@@ -433,6 +459,31 @@ __global__ __launch_bounds__(512) void r3dh_gemm_i8v_kernel(
         int M, int K, int N, int a_ld, int sa_ld, int c_ld, int SK, int TPB, int ROT) {
     if constexpr (CH::on) r3dh_chain_wait();
     r3dh_gemm_i8v_body<MR, D, SB>(A, Ascale, W, Ws, C, M, K, N, a_ld, sa_ld, c_ld, SK, TPB, ROT);
+    if constexpr (CH::on) r3dh_chain_done();
+}
+
+constexpr uint32_t kR3dhI8MultiMax = 5;
+struct R3dhI8MultiSlices {
+    const uint8_t*  a[kR3dhI8MultiMax];
+    const float*    as[kR3dhI8MultiMax];
+    const uint8_t*  w[kR3dhI8MultiMax];
+    const uint16_t* ws[kR3dhI8MultiMax];
+    __hip_bfloat16* c[kR3dhI8MultiMax];
+    int             rows[kR3dhI8MultiMax], a_ld[kR3dhI8MultiMax], sa_ld[kR3dhI8MultiMax],
+                    c_ld[kR3dhI8MultiMax], end[kR3dhI8MultiMax];
+    uint32_t        n;
+};
+
+template <int BW, class CH>
+__global__ __launch_bounds__(BW * 32) void r3dh_gemm_i8a8_multi_kernel(
+        R3dhI8MultiSlices S, int M, int K) {
+    if constexpr (CH::on) r3dh_chain_wait();
+    const int b = (int)blockIdx.x;
+    uint32_t s = 0;
+    int beg = 0;
+    while (s + 1u < S.n && b >= S.end[s]) beg = S.end[s++];
+    r3dh_gemm_i8a8_body<1, BW, 128>(S.a[s], S.as[s], S.w[s], S.ws[s], S.c[s],
+                                    M, K, S.rows[s], S.a_ld[s], S.sa_ld[s], S.c_ld[s], BW, b - beg);
     if constexpr (CH::on) r3dh_chain_done();
 }
 
@@ -831,4 +882,71 @@ extern "C" int r3dh_rad_gemm_i8a8_tiled(const RadArgs* a, RadStream s) {
                   r3dh_addr(g.y), (int)g.M, (int)g.K, (int)g.N, (int)g.a_ld, (int)g.sa_ld,
                   (long)(uintptr_t)s, (int)g.group);
     return rc ? R3DH_NO(RAD_E_DEVICE) : RAD_OK;
+}
+
+/* gemm_nt_q_multi: up to 5 int8 linears at one M (<= 16) and K (% 128 == 0) in one launch. */
+enum { R3DH_QM_A = 0, R3DH_QM_B = 6, R3DH_QM_Y = 16, R3DH_QM_NIN = 3 };
+
+extern "C" int r3dh_rad_gemm_i8a8_multi(const RadArgs* a, RadStream stream) {
+    static const char* const kN[kR3dhI8MultiMax]   = { "N0", "N1", "N2", "N3", "N4" };
+    static const char* const kSrc[kR3dhI8MultiMax] = { "src0", "src1", "src2", "src3", "src4" };
+    if (!a || !a->t) return R3DH_NO(RAD_E_INVAL);
+    if (r3dh_geti_or(a, "group", 0) != 128) return R3DH_NO(RAD_E_SHAPE);
+    R3dhI8MultiSlices S{};
+    long long M = -1, K = -1;
+    int blocks = 0;
+    for (uint32_t i = 0; i < kR3dhI8MultiMax; ++i) {
+        const long long Ni = r3dh_geti_or(a, kN[i], 0);
+        if (Ni <= 0) break;
+        const long long src = r3dh_geti_or(a, kSrc[i], 0);
+        if (src < 0 || src >= R3DH_QM_NIN) return R3DH_NO(RAD_E_SHAPE);
+        const int at[5] = { R3DH_QM_A + 2 * (int)src, R3DH_QM_A + 2 * (int)src + 1,
+                            R3DH_QM_B + 2 * (int)i, R3DH_QM_B + 2 * (int)i + 1,
+                            R3DH_QM_Y + (int)i };
+        RadTensor t[5];
+        for (int k = 0; k < 5; ++k) {
+            const RadTensor* x = r3dh_opt(a, at[k]);
+            if (!x) return R3DH_NO(RAD_E_INVAL);
+            t[k] = *x;
+        }
+        RadArgs sub = *a;
+        sub.t = t;
+        sub.n_t = 5;
+        Fp8Ops g;
+        const int rc = fp8_ops(&sub, &g, 1, FP8_OPS_ROW_SCALE);
+        if (rc != RAD_OK) return rc;
+        if (g.a->dtype != RAD_I8) return R3DH_NO(RAD_E_DTYPE);
+        if (g.N != Ni || (g.N % 16) || (g.K % 128)) return R3DH_NO(RAD_E_SHAPE);
+        if ((M >= 0 && g.M != M) || (K >= 0 && g.K != K)) return R3DH_NO(RAD_E_SHAPE);
+        M = g.M;
+        K = g.K;
+        S.a[i]     = (const uint8_t*)g.a->data;
+        S.as[i]    = (const float*)g.ascale->data;
+        S.w[i]     = (const uint8_t*)g.b->data;
+        S.ws[i]    = (const uint16_t*)g.bscale->data;
+        S.c[i]     = (__hip_bfloat16*)g.y->data;
+        S.rows[i]  = (int)g.N;
+        S.a_ld[i]  = (int)g.a_ld;
+        S.sa_ld[i] = (int)g.sa_ld;
+        S.c_ld[i]  = (int)g.N;
+        blocks += (int)(g.N / 16);
+        S.end[i] = blocks;
+        S.n = i + 1;
+    }
+    if (S.n == 0 || M < 1 || M > 16) return R3DH_NO(RAD_E_SHAPE);
+    const bool chain = r3dh_geti_or(a, "chain", 0) != 0;
+    const int ngrp = (int)(K / 128);
+    const int bw = (ngrp % 4 == 0) ? 4 : ((ngrp % 2 == 0) ? 2 : 1);
+    const size_t lds = bw > 1 ? (size_t)bw * WAVE * 8 * sizeof(float) : 0;
+    hipStream_t st = (hipStream_t)stream;
+#define R3DH_I8M_GO(BW_, CH_) \
+    hipLaunchKernelGGL((r3dh_gemm_i8a8_multi_kernel<BW_, CH_>), dim3((unsigned)blocks), \
+                       dim3(BW_ * 32), lds, st, S, (int)M, (int)K)
+#define R3DH_I8M(BW_) do { if (chain) R3DH_I8M_GO(BW_, r4dchain); else R3DH_I8M_GO(BW_, HaloUnchained); } while (0)
+    if (bw == 4)      R3DH_I8M(4);
+    else if (bw == 2) R3DH_I8M(2);
+    else              R3DH_I8M(1);
+#undef R3DH_I8M
+#undef R3DH_I8M_GO
+    return hipGetLastError() == hipSuccess ? RAD_OK : R3DH_NO(RAD_E_DEVICE);
 }

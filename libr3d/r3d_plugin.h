@@ -243,6 +243,7 @@ int r3d_rad_moe_gemm_w4a8(const RadArgs* a, RadStream s);
 
 /* --- r3d_moe_gemm_i8a8.hip: the grouped GEMM with int8 experts / int8 activation. */
 int r3d_rad_moe_gemm_i8a8(const RadArgs* a, RadStream s);
+int r3d_rad_moe_gemm_i8a8_gated(const RadArgs* a, RadStream s);
 /* --- r3dh_moe_gemm_q.hip + r3dh_moe_gemv.hip, r3dh_moe_w4_layout.cpp: libhalo's moe_gemm_w4a8i8, renamed. */
 int r3dh_rad_moe_gemm_w4a8i8(const RadArgs* a, RadStream s);
 int64_t r3dh_rad_moe_gemm_w4a8_scratch(const RadArgs* a);

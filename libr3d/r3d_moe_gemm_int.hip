@@ -8,6 +8,7 @@
  */
 #include "r3d_moe_gemm_common.h"
 #include "r3d_fp8_dequant.h"
+#include "r3d_fwht.h"
 
 namespace {
 
@@ -358,6 +359,196 @@ int r3d_rad_moe_gemm_i8a8(const RadArgs* a, RadStream s)
     for (int i = 0; i < 2; ++i)
         if ((tw.w[i].ld & 15) || (tw.w[i].s0 & 15)) return R3D_NO(RAD_E_STRIDE);
     return launch_int_i8<PolicyI8A8>(a, c, tw, (int)c.a->stride[0], s, a_group != kGroup);
+}
+
+/* Fused moe_gemm_i8a8 gate_up + SiLU + FWHT-128 + int8 group-128 quantisation:
+ * 8 waves (256 threads) own one 128-column group of ff = N/2 across MR = 8 sorted rows.
+ * Each wave computes both gate (col c) and up (col ff + c) from the same staged s_a tile,
+ * stages bf16(silu(bf16(g)) * bf16(u)) into s_g[8][128], then each wave runs r3d_fwht_wave<128>
+ * and quantises one row directly into (Q, Qs). Zero scratch, one launch. */
+__global__ __launch_bounds__(8 * kWave) R3D_WAVES(8) void moe_i8a8_gated_kernel(
+    const int8_t* __restrict__ a, const float* __restrict__ a_scale,
+    const int32_t* __restrict__ sorted, const int32_t* __restrict__ off, R3dMoeTabs tw,
+    int8_t* __restrict__ q_out, float* __restrict__ qs_out,
+    int T, int N, int K, int a_ld, int as_ld, int q_ld, int qs_ld,
+    int n_expert, int top_k, int agsh)
+{
+    constexpr int MR = 8;
+    constexpr int WV = 8;
+    __shared__ __align__(16) uint32_t s_a[MR * kPitch];
+    __shared__ __align__(16) float    s_g[MR * 128];
+    __shared__ int32_t s_tok[MR];
+    __shared__ int32_t s_nruns;
+    __shared__ int32_t s_rs[MR], s_re[MR], s_e[MR];
+
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t lane = tid & (kWave - 1);
+    const uint32_t wave = tid / kWave;
+    const uint32_t r    = lane & 15;
+
+    const int ff = N >> 1;
+    const uint32_t r0 = (uint32_t)blockIdx.y * MR;
+    const uint32_t grp = (uint32_t)blockIdx.x;
+    const uint32_t r1 = (r0 + MR < (uint32_t)T) ? r0 + MR : (uint32_t)T;
+
+    r3d_moe::setup_runs(sorted, off, r0, r1, tid, MR, T, n_expert, top_k, 0,
+                        s_tok, &s_nruns, s_rs, s_re, s_e);
+    const int nruns = s_nruns;
+
+    const uint32_t col_in_grp = wave * 16 + r;
+    const int ng_col = (int)(grp * 128 + col_in_grp);
+    const int nu_col = ng_col + ff;
+
+    for (int run = 0; run < nruns; ++run) {
+        const int rs = s_rs[run], re = s_re[run], e = s_e[run];
+        v8float acc_g = v8float{ 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
+        v8float acc_u = v8float{ 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
+        if (e >= 0) {
+            const int cls = e & 1, e2 = e >> 1;
+            const uint8_t* wg = PolicyI8A8::wrow_at(tw.w[cls], e2, ng_col);
+            const uint8_t* wu = PolicyI8A8::wrow_at(tw.w[cls], e2, nu_col);
+            const uint16_t* wsb = (const uint16_t*)r3d_tab_at(tw.s[cls], e2);
+            const int ws_ld = tw.s[cls].ld;
+
+            for (int b = 0; b < K / kGroup; ++b) {
+                const int kt = b * kGroup;
+                for (int i = (int)tid; i < MR * (kGroup / 4); i += (WV * kWave)) {
+                    const int row = i / (kGroup / 4), d = i % (kGroup / 4);
+                    const int src = (rs <= (int)(r0 + row) && (int)(r0 + row) < re)
+                                    ? s_tok[row] : s_tok[rs - (int)r0];
+                    const int rr = (src < 0) ? 0 : src;
+                    s_a[(size_t)row * kPitch + d] = PolicyI8A8::stage_a_dword(a, rr, a_ld, kt, d);
+                }
+                group_barrier();
+
+                const uint32_t ar = (r < (uint32_t)MR) ? r : 0u;
+                const uint32_t* ap = s_a + (size_t)ar * kPitch;
+                v8int sub_g = v8int{ 0, 0, 0, 0, 0, 0, 0, 0 };
+                v8int sub_u = v8int{ 0, 0, 0, 0, 0, 0, 0, 0 };
+#pragma unroll
+                for (int k = 0; k < kGroup; k += 16) {
+                    const r3d_u32x4 aq = *(const r3d_u32x4*)(ap + k / 4);
+                    const v4int af = v4int{ (int)aq.x, (int)aq.y, (int)aq.z, (int)aq.w };
+                    sub_g = wmma_i8(af, PolicyI8A8::load_b_frag(wg, kt, k), sub_g);
+                    sub_u = wmma_i8(af, PolicyI8A8::load_b_frag(wu, kt, k), sub_u);
+                }
+
+                const float sw_g = r3d_moe::bf16_f32(wsb[(size_t)ng_col * ws_ld + b]);
+                const float sw_u = r3d_moe::bf16_f32(wsb[(size_t)nu_col * ws_ld + b]);
+                r3d_moe::fold_scales(acc_g, sub_g, a_scale, sw_g, s_tok, r0, rs, re, as_ld, b >> agsh, lane);
+                r3d_moe::fold_scales(acc_u, sub_u, a_scale, sw_u, s_tok, r0, rs, re, as_ld, b >> agsh, lane);
+                group_barrier();
+            }
+        }
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            const int row = (int)(g * 2 + (lane >> 4));
+            const int m = (int)(r0 + row);
+            if (rs <= m && m < re) {
+                const float gv = r3d_moe::bf16_f32(f32_to_bf16(acc_g[g]));
+                const float uv = r3d_moe::bf16_f32(f32_to_bf16(acc_u[g]));
+                const float sv = gv / (1.0f + __expf(-gv));
+                s_g[row * 128 + col_in_grp] = r3d_moe::bf16_f32(f32_to_bf16(sv * uv));
+            }
+        }
+        group_barrier();
+
+        const int m = (int)(r0 + wave);
+        if (rs <= m && m < re) {
+            float v[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) v[j] = s_g[wave * 128 + lane * 4 + j];
+            r3d_fwht_wave<128>(v, (int)lane);
+            float amax = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) amax = fmaxf(amax, fabsf(v[j]));
+            amax = fmaxf(amax, r3d_xor_lane<1>(amax));
+            amax = fmaxf(amax, r3d_xor_lane<2>(amax));
+            amax = fmaxf(amax, r3d_xor_lane<4>(amax));
+            amax = fmaxf(amax, r3d_xor_lane<8>(amax));
+            amax = fmaxf(amax, r3d_xor_lane<16>(amax));
+            const float sc  = amax > 0.0f ? (amax / 127.0f) : 1.0f;
+            const float inv = amax > 0.0f ? (127.0f / amax) : 0.0f;
+            uint32_t packed = 0u;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                int qi = (int)rintf(v[j] * inv);
+                if (qi < -127) qi = -127;
+                if (qi >  127) qi =  127;
+                packed |= ((uint32_t)(qi & 0xFF)) << (8 * j);
+            }
+            *(uint32_t*)(q_out + (size_t)m * q_ld + grp * 128 + lane * 4) = packed;
+            if (lane == 0) qs_out[(size_t)m * qs_ld + grp] = sc;
+        }
+        group_barrier();
+    }
+}
+
+int r3d_rad_moe_gemm_i8a8_gated(const RadArgs* a, RadStream s)
+{
+    if (!a || a->n_t < 10) return R3D_NO(RAD_E_INVAL);
+    const RadTensor* Aq = r3d_opt(a, 0), *As = r3d_opt(a, 1);
+    const RadTensor* w0 = r3d_opt(a, 2), *ws0 = r3d_opt(a, 3);
+    const RadTensor* sorted = r3d_opt(a, 4), *off = r3d_opt(a, 5);
+    const RadTensor* w1 = r3d_opt(a, 6), *ws1 = r3d_opt(a, 7);
+    const RadTensor* Q = r3d_opt(a, 8), *Qs = r3d_opt(a, 9);
+    if (!r3d_p(Aq) || !r3d_p(As) || !w0 || !ws0 || !r3d_p(sorted) || !r3d_p(off) ||
+        !w1 || !ws1 || !r3d_wp(Q) || !r3d_wp(Qs))
+        return R3D_NO(RAD_E_INVAL);
+    if (Aq->dtype != RAD_I8 || As->dtype != RAD_F32 || Q->dtype != RAD_I8 || Qs->dtype != RAD_F32 ||
+        sorted->dtype != RAD_I32 || off->dtype != RAD_I32)
+        return R3D_NO(RAD_E_DTYPE);
+
+    const char* wdt = r3d_gets(a, "dtype");
+    if (!wdt || std::strcmp(wdt, "i8a8h") != 0) return R3D_NO(RAD_E_DTYPE);
+    const char* ord = r3d_gets(a, "a_order");
+    if (ord && std::strcmp(ord, "token") != 0) return R3D_NO(RAD_E_UNSUPPORTED);
+
+    const long long N = r3d_geti_or(a, "N", 0), K = r3d_geti_or(a, "K", 0);
+    const long long N1 = r3d_geti_or(a, "N_odd", N), K1 = r3d_geti_or(a, "K_odd", K);
+    const long long parts = r3d_geti_or(a, "parts", 2);
+    const long long n_expert = r3d_geti_or(a, "n_expert", 0);
+    const long long top_k = r3d_geti_or(a, "top_k", 0);
+    const long long group = r3d_geti_or(a, "group", kGroup);
+    const long long a_group = r3d_geti_or(a, "a_group", kGroup);
+    if (parts != 2 || N != N1 || K != K1 || group != kGroup ||
+        n_expert <= 0 || n_expert > 512 || top_k <= 0)
+        return R3D_NO(RAD_E_SHAPE);
+    if (a_group != kGroup && a_group != 2 * kGroup) return R3D_NO(RAD_E_UNSUPPORTED);
+    if (N <= 0 || (N % 256) || K <= 0 || (K % a_group)) return R3D_NO(RAD_E_SHAPE);
+
+    const long long ff = N / 2;
+    long long T = 0, Tqs = 0, M = 0, Ms = 0;
+    const long long q_ld  = r3d_rows_pitch(Q, ff, &T);
+    const long long qs_ld = r3d_rows_pitch(Qs, ff / 128, &Tqs);
+    const long long a_ld  = r3d_rows_pitch(Aq, K, &M);
+    const long long as_ld = r3d_rows_pitch(As, K / a_group, &Ms);
+    if (q_ld < ff || qs_ld < ff / 128 || a_ld < K || as_ld < K / a_group ||
+        T <= 0 || Tqs < T || M <= 0 || Ms < M)
+        return R3D_NO(RAD_E_STRIDE);
+    if ((a_ld & 3) || (q_ld & 3)) return R3D_NO(RAD_E_STRIDE);
+    if (!r3d_contig(sorted) || !r3d_contig(off)) return R3D_NO(RAD_E_STRIDE);
+    if (r3d_numel(sorted) < T || r3d_numel(off) < n_expert + 1) return R3D_NO(RAD_E_SHAPE);
+
+    R3dMoeCall c{};
+    c.a = Aq; c.a_scale = As; c.w[0] = w0; c.w[1] = w1; c.ws[0] = ws0; c.ws[1] = ws1;
+    c.sorted = sorted; c.off = off; c.y = Q;
+    c.T = T; c.N = N; c.K = K; c.n_expert = n_expert; c.top_k = top_k; c.parts = 2;
+    R3dMoeTabs tw;
+    int rc = r3d_moe_q_tabs(c, RAD_I8, 8, RAD_BF16, 16, N, K / kGroup, &tw);
+    if (rc != RAD_OK) return rc;
+    for (int i = 0; i < 2; ++i)
+        if ((tw.w[i].ld & 15) || (tw.w[i].s0 & 15)) return R3D_NO(RAD_E_STRIDE);
+
+    const dim3 grid((unsigned)(ff / 128), (unsigned)((T + 7) / 8));
+    const dim3 blk(8 * kWave);
+    moe_i8a8_gated_kernel<<<grid, blk, 0, (hipStream_t)s>>>(
+        (const int8_t*)r3d_p(Aq), (const float*)r3d_p(As),
+        (const int32_t*)r3d_p(sorted), (const int32_t*)r3d_p(off), tw,
+        (int8_t*)r3d_wp(Q), (float*)r3d_wp(Qs),
+        (int)T, (int)N, (int)K, (int)a_ld, (int)as_ld, (int)q_ld, (int)qs_ld,
+        (int)n_expert, (int)top_k, a_group != kGroup ? 1 : 0);
+    return hipGetLastError() == hipSuccess ? RAD_OK : R3D_NO(RAD_E_DEVICE);
 }
 
 }  // extern "C"

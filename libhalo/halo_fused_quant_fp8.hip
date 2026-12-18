@@ -448,7 +448,7 @@ __device__ __forceinline__ unsigned int arq_load_acq(const unsigned int* p) {
 // the norm are untouched, so `x`, the residual and `y` are ar_rmsnorm_quant_fp8's bytes. SUB 2
 // (with HI8) is IQ8R's 256-wide scale group, as norm_quant_row's; `nkb` then counts groups.
 template <bool WF32, bool RES, uint32_t THR, int WIRE, bool POST = false, bool HI8 = false,
-          uint32_t SUB = 1>
+          uint32_t SUB = 1, bool QZ = true>
 __global__ __launch_bounds__(THR) void ar_rmsnorm_quant_fp8_kernel(
     uint16_t* __restrict__ x, uint16_t* __restrict__ res, const void* __restrict__ w,
     const void* __restrict__ wp,
@@ -716,9 +716,17 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_quant_fp8_kernel(
         }
         /* block_sum's barrier is also what publishes pass one's stores to pass two's reads. */
         const float rs = rsqrtf(block_sum<THR / kWave>(ss, lds) / (float)n + eps);
-        norm_quant_row<WF32, THR, HI8, SUB>(nr, w, y ? y + (size_t)row * y_ld : nullptr,
-                                            q + (size_t)row * q_ld, s, (size_t)row * s_ld, n, nkb,
-                                            rs, wadd);
+        if constexpr (!QZ) {
+            uint16_t* __restrict__ yr = y + (size_t)row * y_ld;
+            for (uint32_t i = tid; i < n; i += THR) {
+                const float g = WF32 ? ((const float*)w)[i] : bf2f(((const uint16_t*)w)[i]);
+                yr[i] = f2bf(bf2f(nr[i]) * rs * (g + wadd));
+            }
+        } else {
+            norm_quant_row<WF32, THR, HI8, SUB>(nr, w, y ? y + (size_t)row * y_ld : nullptr,
+                                                q + (size_t)row * q_ld, s, (size_t)row * s_ld, n, nkb,
+                                                rs, wadd);
+        }
         /* lds is reused by this block's next row; without the barrier a thread still reading it
          * would race the next row's write. */
         __syncthreads();
@@ -981,8 +989,10 @@ static int ar_rmsnorm_quant_launch(long peer_scratch, long my_scratch, long peer
                                    int r_ld, int y_ld, int q_ld, int s_ld, long stream,
                                    int nblocks, int nthreads, int drain, int acq, int wire,
                                    long loc_pack, long loc_scale_off, long wp, bool hi8,
-                                   bool wide = false) {
-    if (!x || !w || !q || !s) return -1;
+                                   bool wide = false, bool qz = true) {
+    if (!x || !w) return -1;
+    if (qz ? (!q || !s) : !y) return -1;
+    if (!qz && (wp || wire != 0 || hi8 || wide)) return -10;
     if (wp && (!res || wire != 0)) return -10;   // a post-norm needs the stream and the exact wire
     if (hi8 && wp) return -11;
     if (hi8 && (n % (int)kGroup)) return -12;
@@ -1010,9 +1020,10 @@ static int ar_rmsnorm_quant_launch(long peer_scratch, long my_scratch, long peer
     // The width must be halo_act_threads', as for the standalone norm (it fixes the summation order).
     const int thr = nthreads ? nthreads : halo_act_threads(M, n);
     if (thr != 256 && thr != 512 && thr != 1024) return -6;
-#define HALO_ARQ_H(wf, rs, T, W, PO, H) HALO_ARQ_HS(wf, rs, T, W, PO, H, 1u)
-#define HALO_ARQ_HS(wf, rs, T, W, PO, H, SUB)                                                    \
-    hipLaunchKernelGGL((ar_rmsnorm_quant_fp8_kernel<wf, rs, T, W, PO, H, SUB>),                  \
+#define HALO_ARQ_H(wf, rs, T, W, PO, H) HALO_ARQ_HSQ(wf, rs, T, W, PO, H, 1u, true)
+#define HALO_ARQ_HS(wf, rs, T, W, PO, H, SUB) HALO_ARQ_HSQ(wf, rs, T, W, PO, H, SUB, true)
+#define HALO_ARQ_HSQ(wf, rs, T, W, PO, H, SUB, QZ_)                                              \
+    hipLaunchKernelGGL((ar_rmsnorm_quant_fp8_kernel<wf, rs, T, W, PO, H, SUB, QZ_>),             \
                        dim3((uint32_t)nb), \
                        dim3(T), 0,                                                               \
                        (hipStream_t)stream, (uint16_t*)x, (uint16_t*)res, (const void*)w,        \
@@ -1029,7 +1040,8 @@ static int ar_rmsnorm_quant_launch(long peer_scratch, long my_scratch, long peer
          else if (hi8) HALO_ARQ_H(wf, rs, T, W, false, true);                                     \
          else HALO_ARQ_P(wf, rs, T, W, false); } while (0)
 #define HALO_ARQ_W(wf, rs, T)                                                                     \
-    do { if (wire == 6) HALO_ARQ_T(wf, rs, T, 6);                                                 \
+    do { if (!qz) HALO_ARQ_HSQ(wf, rs, T, 0, false, false, 1u, false);                            \
+         else if (wire == 6) HALO_ARQ_T(wf, rs, T, 6);                                            \
          else if (rs && wp) HALO_ARQ_P(wf, rs, T, 0, true);                                       \
          else HALO_ARQ_T(wf, rs, T, 0); } while (0)
 #define HALO_ARQ(wf, rs)                                                                          \
@@ -1044,6 +1056,7 @@ static int ar_rmsnorm_quant_launch(long peer_scratch, long my_scratch, long peer
 #undef HALO_ARQ_P
 #undef HALO_ARQ_H
 #undef HALO_ARQ_HS
+#undef HALO_ARQ_HSQ
     return hipGetLastError() == hipSuccess ? 0 : -4;
 }
 
@@ -1075,6 +1088,17 @@ extern "C" int halo_ar_rmsnorm_had_quant_i8g(long peer_scratch, long my_scratch,
                                    r_ld, y_ld, q_ld, s_ld, stream, nblocks, nthreads, drain, acq,
                                    wire, loc_pack, loc_scale_off, 0, true,
                                    group == 2 * (int)kGroup);
+}
+
+extern "C" int halo_ar_rmsnorm_bf16(long peer_scratch, long my_scratch, long peer_flags,
+                                    long my_flags, long seq_ctrs, long slot_stride16,
+                                    long x, long res, long w, long y, int M, int n, float eps,
+                                    float wadd, int w_f32, int r_ld, int y_ld, long stream,
+                                    int nblocks, int nthreads, int drain, int acq) {
+    return ar_rmsnorm_quant_launch(peer_scratch, my_scratch, peer_flags, my_flags, seq_ctrs,
+                                   slot_stride16, x, res, w, y, 0, 0, M, n, eps, wadd, w_f32,
+                                   r_ld, y_ld, 0, 0, stream, nblocks, nthreads, drain, acq,
+                                   0, 0, 0, 0, false, false, false);
 }
 
 // ============================================================== the plugin ABI entry points

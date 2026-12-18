@@ -891,6 +891,12 @@ static const RadConstraint cMoeGemmIqr[] = {
 #endif
 static const RadConstraint cMoeGemmQW4A8[] = { C_IN("dtype", "w4a8"), C_GE("n_expert", 1),
                                                C_GE("top_k", 1) };
+static const RadConstraint cMoeGemmI8A8Gated[] = {
+    C_GE("M", 1), C_DIV("N", 256), C_DIV("K", 128), C_GE("n_expert", 1), C_LE("n_expert", 512),
+    C_GE("top_k", 1), C_EQ("group", 128), C_EQ("parts", 2),
+    C_IN("a_order", "token"), C_IN("dtype", "i8a8h"), C_IN("a_group", "128 256"),
+};
+
 /* moe_gemm_q dtype i8a8 / i8a8h, at an activation scale per 128 or per 256 of K (IQ8R's activation),
  * as libhalo's cMoeGemmI8 "128 256": the kernel folds 128-block b with activation scale b / 2 at 256
  * (and refuses a K that is not whole 256s there). C_IN is for string parameters, so the integer
@@ -1730,6 +1736,11 @@ static const RadConstraint cMtpEnterE4m3[] = {
     C_GE("M", 1), C_DIV("n", 128), C_LE("n", 5734), C_GE("hc", 2), C_LE("hc", 4),
     C_IN("dtype", "bf16"), C_IN("fc", "e4m3"),
 };
+static const RadConstraint cHaloArRmsNorm[] = {
+    C_DIV("n", 8), C_EQ("wire", 0), C_IN("dtype", "bf16"),
+    C_EQ("world_size", 2),
+    C_P2P,
+};
 static const RadConstraint cHaloArRmsNormQuantFp8[] = {
     C_DIV("n", 8), C_EQ("group", R3D_FP8_BLOCK), C_IN("dtype", "bf16"),
     C_EQ("world_size", 2),
@@ -1813,6 +1824,7 @@ int  halo_rad_ar_twoshot_4rank_ti8  (const RadArgs*, RadStream);
 int  halo_rad_ar_ln_init(const RadParam*, int, int rank, int world, void** out);
 int  halo_rad_ar_ln_had_quant_i8(const RadArgs*, RadStream);
 int  halo_rad_ar_rmsnorm_quant_fp8(const RadArgs*, RadStream);
+int  halo_rad_ar_rmsnorm(const RadArgs*, RadStream);
 int  halo_rad_ar_rmsnorm_had_quant_i8g(const RadArgs*, RadStream);
 int  halo_rad_ar_hc_write(const RadArgs*, RadStream);
 int  halo_rad_ar_hc_wide_init(const RadParam*, int, int rank, int world, void** out);
@@ -2413,6 +2425,11 @@ ROW_DEV_NOTUNE("moe_gemm_iqr", "moe_gemm_q", "moe",
     "16 (or 8) sorted rows per block, eight (or four) waves of 16 columns; the block walks its expert runs, the padding rows reading the run's first; K % 128 (% 256 at a_group 256), N % 64, a_group 128 or 256; the even experts are entry e/2 of `w` / `w_scale`, the odd of `w_odd` / `w_odd_scale`; token or sorted a",
     "I8 row-major weight tables with a bf16 w_scale per (row, 128 of K); int8 a with an f32 a_scale per (row, 128 or 256 of K); bf16 y in sorted order; bit-exact against the reference's quant_dot order",
     R3D_PRIO_ONLY, cMoeGemmI8A8, tMoeGemmQW4, NELEM(tMoeGemmQW4), nullptr, nullptr, nullptr, r3d_rad_moe_gemm_i8a8, nullptr, nullptr, nullptr, nullptr, nullptr),
+   ROW_DEV_NOTUNE("moe_gemm_i8a8_gated", "moe_gemm_q_gated", "moe",
+    "Fused moe_gemm_i8a8 gate_up + SiLU + FWHT-128 + int8 group-128 quantisation (8-wave i8 WMMA, zero scratch)",
+    "M >= 1, N % 256 == 0, K % 128 == 0, parts 2, group 128, a_group 128 or 256, n_expert <= 512, a_order token, dtype i8a8h",
+    "int8 rotated codes [T, N/2] and f32 scales [T, N/256], byte-identical to moe_gemm_i8a8 + gated_had_quant_i8g",
+    R3D_PRIO_ONLY, cMoeGemmI8A8Gated, r3d_rad_moe_gemm_i8a8_gated, nullptr, nullptr, nullptr, nullptr, nullptr),
   /* ------------------------------------------------------------------ r3dh_moe_gemm_q.hip
    *
    * The grouped codebook-int4 GEMM against an int8 activation, libhalo's `moe_gemm_w4a8i8` kernels
@@ -2547,6 +2564,7 @@ ROW_DEV("gemm_nt_q_w8a8_m16", "gemm_nt_q", "gemm",
     r3d_i8_gemm::halo_iq8r_m16,
     r3d_i8_gemm::halo_iq8r_tiled,
     r3d_i8_gemm::halo_i8a8_m16,
+    r3d_i8_gemm::halo_i8a8_multi_m16,
     r3d_i8_gemm::halo_i8a8_tiled,
 
     
@@ -3349,6 +3367,12 @@ ROW_DEV("ar_ln_had_quant_i8", "ar_ln_had_quant_i8", "quant",
     "bf16 in, int8 out with an f32 per-row scale carrying 1/sqrt(had), optional bf16 out",
     R3D_PRIO_ONLY, cHaloArLnHadQuantI8, ROW(tHaloAr), nullptr, halo_rad_ar_ln_init, halo_rad_ar_fini, halo_rad_ar_ln_had_quant_i8, nullptr, nullptr, nullptr, nullptr),
 
+ROW_DEV("ar_rmsnorm_bf16", "ar_rmsnorm", "norm",
+    "the two-rank exact all-reduce, optional residual add, and RMSNorm (bf16 out) in one kernel",
+    "exactly 2 ranks; n a multiple of 8, x unpitched; exact wire; a block owns whole rows",
+    "bf16 in and out; reduced sum and residual add rounded to bf16, byte-identical to all_reduce + add + rmsnorm",
+    R3D_PRIO_ONLY, cHaloArRmsNorm, ROW(tHaloAr), nullptr, halo_rad_ar_ln_init, halo_rad_ar_fini, halo_rad_ar_rmsnorm, nullptr, nullptr, nullptr, nullptr),
+
 ROW_DEV("ar_rmsnorm_quant_fp8", "ar_rmsnorm_quant_fp8", "quant",
     "the two-rank all-reduce and the residual add, RMS norm and block-scaled fp8 quantisation that always follow it, in one kernel; the all-reduce's output is never read back",
     "exactly 2 ranks; n a multiple of 8 and x unpitched, because x is the message and a block pushes its rows as 16B words; group 128; a block owns whole ROWS, so the block count is clamped to M; either wire, chosen by `wire` -- the rotated 6-bit payload additionally needs n to be a multiple of 512, so that a chunk never straddles a row; residual and out_bf16 may be null",
@@ -3638,7 +3662,7 @@ extern "C" int rad_kernel_chain(int i) {
         /* bf16 GEMM, m16 and m64 (r3dh_gemm_bf16_nt_m16.hip, r3dh_gemm_bf16_nt_m64.hip) */
         "gemm_nt_bf16_m16_halo", "gemm_nt_bf16_m64_halo",
         /* int8 GEMM at the decode heights (r3dh_gemm_i8a8.hip) */
-        "gemm_nt_q_i8a8_halo_m16", "gemm_nt_q_iq8r_halo_m16",
+        "gemm_nt_q_i8a8_halo_m16", "gemm_i8a8_multi_m16", "gemm_nt_q_iq8r_halo_m16",
         "gemm_nt_q_w2a8_halo",
         /* iqr GEMM, m64 and the gated m16 (r3dh_gemm_iqr.hip) */
         "gemm_nt_q_iqr_m64", "gemm_nt_q_gated_iqr_m16",
