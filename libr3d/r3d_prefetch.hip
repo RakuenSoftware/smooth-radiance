@@ -18,12 +18,28 @@
 #include "r3d.h"
 #include "r3d_args.h"
 #include "r3d_launch.h"
+#include "r3dh_chain.h"
 
 #include <cstdint>
 
 namespace {
 
 __global__ __launch_bounds__(256) void prefetch_kernel(const int4* __restrict__ p, size_t n16) {
+    const size_t tid = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t nt  = (size_t)gridDim.x * blockDim.x;
+    unsigned acc = 0;
+    for (size_t i = tid; i < n16; i += nt) {
+        const int4 v = p[i];
+        acc ^= (unsigned)(v.x ^ v.y ^ v.z ^ v.w);
+    }
+    asm volatile("" ::"v"(acc));
+}
+
+/* Chained form: waits for kernels before it, then signals completion immediately before reading
+ * so the collective or update behind it runs concurrently with the Infinity Cache fill. */
+__global__ __launch_bounds__(256) void r4dchain_prefetch(const int4* __restrict__ p, size_t n16) {
+    r3dh_chain_wait();
+    r3dh_chain_done();
     const size_t tid = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     const size_t nt  = (size_t)gridDim.x * blockDim.x;
     unsigned acc = 0;
@@ -64,7 +80,13 @@ extern "C" int r3d_rad_prefetch(const RadArgs* a, RadStream stream) {
         const long long blocks = r3d_geti_or(a, "blocks", 0);
         if (blocks > 0 && blocks <= 1024) nb = (int)blocks;
     }
-    R3D_KLAUNCH(prefetch_kernel, dim3((unsigned)nb), dim3(256), (hipStream_t)stream,
-                (const int4*)w->data, (size_t)(bytes / 16));
+    const bool ch = r3d_geti_or(a, "chain", 0) != 0;
+    if (ch) {
+        R3D_KLAUNCH(r4dchain_prefetch, dim3((unsigned)nb), dim3(256), (hipStream_t)stream,
+                    (const int4*)w->data, (size_t)(bytes / 16));
+    } else {
+        R3D_KLAUNCH(prefetch_kernel, dim3((unsigned)nb), dim3(256), (hipStream_t)stream,
+                    (const int4*)w->data, (size_t)(bytes / 16));
+    }
     return hipGetLastError() == hipSuccess ? RAD_OK : R3D_NO(RAD_E_DEVICE);
 }

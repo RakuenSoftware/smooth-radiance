@@ -25,9 +25,6 @@
 __device__ __forceinline__ void halo_g_store_rel(unsigned int* p, unsigned int v) {
   __hip_atomic_store(p, v, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
 }
-__device__ __forceinline__ unsigned int halo_g_load_acq(const unsigned int* p) {
-  return __hip_atomic_load(p, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
-}
 
 // Where a rank's words land. `row16` is one row of this rank's contribution, in 16-byte words.
 //
@@ -101,7 +98,7 @@ __global__ void halo_ar_gather_2rank_kernel(
   // see the flag before the data.
   halo_archk_put(hck, peer_flags, nbw, (unsigned)slot, (unsigned)b, s);
   if (drain == 1) __threadfence_system();
-  else if (drain == 3) asm volatile("s_waitcnt vmcnt(0)" ::: "memory");  // pre-gfx12 store wait
+  else if (drain == 3) halo_ar_wait_stores();
   __syncthreads();
   if (tid == 0) {
     if (drain == 2) __threadfence_system();
@@ -109,7 +106,8 @@ __global__ void halo_ar_gather_2rank_kernel(
     unsigned long long z = 0;
     // A handshake that cannot complete is a lockstep violation; trap rather than pass on stale
     // bytes as the peer's.
-    while (halo_ar_seq_behind(halo_g_load_acq(&my_flags[b]), s)) {
+    while (halo_ar_seq_behind(__hip_atomic_load(&my_flags[b], __ATOMIC_RELAXED,
+                                                __HIP_MEMORY_SCOPE_SYSTEM), s)) {
       if (++z > HALO_AR_GATHER_SPIN_MAX) __builtin_trap();
     }
   }
@@ -131,6 +129,44 @@ __global__ void halo_ar_gather_2rank_kernel(
     }
     for (; k < end; k += nt) out4[halo_g_dst(k, row16, n16, who, dp16)] = ms[k];
   }
+}
+
+// Register-cached 2-rank all-gather for small messages where each thread owns <= 1 16B word
+// (vocab-parallel candidate sets): wakes the P2P link, reads uncached peer scratch once via
+// halo_ar_word_handshake, and writes directly to out4.
+__global__ void halo_ar_gather_2rank_reg_kernel(
+    const int4* __restrict__ in4, int4* peer_base, const int4* my_base, int4* __restrict__ out4,
+    unsigned int* peer_flags, unsigned int* my_flags, unsigned int* seq_ctrs,
+    int n16, int slot_stride16, int rank, int row16, int dp16, int sp16, int drain,
+    unsigned int nbw) {
+  halo_ar_link_wake(peer_flags, nbw);
+  const int b = blockIdx.x, nb = gridDim.x, tid = threadIdx.x;
+  __shared__ unsigned int s_seq, s_slot;
+  const int w = (n16 + nb - 1) / nb;
+  const int start = b * w;
+  int end = start + w; if (end > n16) end = n16;
+  const int k = start + tid;
+  const bool live = k < end;
+  const int4 v = live ? in4[halo_g_src(k, row16, n16, sp16)] : make_int4(0, 0, 0, 0);
+
+  halo_ar_seq_take(seq_ctrs, nbw, s_seq, s_slot);
+  const unsigned int s = s_seq;
+  const int slot = (int)s_slot;
+  int4* ps = peer_base + (size_t)slot * slot_stride16;
+  const int4* ms = my_base + (size_t)slot * slot_stride16;
+
+  if (live) out4[halo_g_dst(k, row16, n16, rank, dp16)] = v;
+
+  int4 m = make_int4(0, 0, 0, 0);
+  halo_ar_word_handshake(peer_flags, my_flags, nbw, (unsigned)slot, (unsigned)b, s, drain,
+      [&](unsigned int& hh) {
+        if (live) { ps[k] = v; hh = halo_archk_u4(v, 4u * (unsigned)k); }
+      },
+      [&](unsigned int& hh) {
+        if (live) { m = ms[k]; hh += halo_archk_u4(m, 4u * (unsigned)k); }
+      });
+
+  if (live) out4[halo_g_dst(k, row16, n16, 1 - rank, dp16)] = m;
 }
 
 void halo_ar_gather_2rank(long peer_scratch, long my_scratch, long peer_flags, long my_flags,
@@ -174,8 +210,15 @@ void halo_ar_gather_2rank(long peer_scratch, long my_scratch, long peer_flags, l
   if (nt < 64) nt = 64;
   if (nt > 1024) nt = 1024;
   nt &= ~31;   // whole waves: the push check's wave sum reads all 32 lanes
-  halo_ar_gather_2rank_kernel<<<nb, nt, 0, st>>>(
-      (const int4*)inp, (int4*)peer_scratch, (const int4*)my_scratch, (int4*)out,
-      (unsigned*)peer_flags, (unsigned*)my_flags, (unsigned*)seq_ctrs, n16,
-      (int)slot_stride16, (int)rank, row16, dp16, sp16, (int)drain, (int)acq, nbw);
+  if ((n16 + nb - 1) / nb <= nt && !acq) {
+    halo_ar_gather_2rank_reg_kernel<<<nb, nt, 0, st>>>(
+        (const int4*)inp, (int4*)peer_scratch, (const int4*)my_scratch, (int4*)out,
+        (unsigned*)peer_flags, (unsigned*)my_flags, (unsigned*)seq_ctrs, n16,
+        (int)slot_stride16, (int)rank, row16, dp16, sp16, (int)drain, nbw);
+  } else {
+    halo_ar_gather_2rank_kernel<<<nb, nt, 0, st>>>(
+        (const int4*)inp, (int4*)peer_scratch, (const int4*)my_scratch, (int4*)out,
+        (unsigned*)peer_flags, (unsigned*)my_flags, (unsigned*)seq_ctrs, n16,
+        (int)slot_stride16, (int)rank, row16, dp16, sp16, (int)drain, (int)acq, nbw);
+  }
 }

@@ -41,9 +41,6 @@
 __device__ __forceinline__ void arn_store_rel(unsigned int* p, unsigned int v) {
   __hip_atomic_store(p, v, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
 }
-__device__ __forceinline__ unsigned int arn_load_acq(const unsigned int* p) {
-  return __hip_atomic_load(p, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
-}
 
 // ---------------------------------------------------------------------------------------------
 // Rotated 6-bit wire: same format and arithmetic as halo_ar_oneshot_2rank_wht6 (orthonormal
@@ -247,14 +244,15 @@ __global__ __launch_bounds__(THR) void halo_ar_ln_had_quant_i8_kernel(
   }
   halo_archk_put(hck, peer_flags, nbw, s_slot, (unsigned)b, sq);
   if (drain == 1) __threadfence_system();
-  else if (drain == 3) asm volatile("s_waitcnt vmcnt(0)" ::: "memory");  // pre-gfx12 store wait
+  else if (drain == 3) halo_ar_wait_stores();
   __syncthreads();
   if (tid == 0) {
     if (drain == 2) __threadfence_system();
     arn_store_rel(&peer_flags[b], sq);
     unsigned long long z = 0;
     // A handshake that cannot complete is a lockstep violation; trap rather than use stale bytes.
-    while (halo_ar_seq_behind(arn_load_acq(&my_flags[b]), sq)) {
+    while (halo_ar_seq_behind(__hip_atomic_load(&my_flags[b], __ATOMIC_RELAXED,
+                                                __HIP_MEMORY_SCOPE_SYSTEM), sq)) {
       if (++z > HALO_ARN_SPIN_MAX) __builtin_trap();
     }
   }
