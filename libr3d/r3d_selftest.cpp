@@ -3654,6 +3654,83 @@ static void check_router_gemm_m16_numerics()
     check_router_gemm_m16_body();
 }
 
+/* The fused and standalone routers share selection. Check ties independently of both. */
+static void check_router_ties() {
+#ifdef RAD_HAVE_HIP
+    using namespace moenum;
+    auto fn = (Launch)dlsym(g_h, "r3d_rad_moe_router_topk_bf16");
+    if (!fn) { fail("router top-k entry point missing"); return; }
+    for (int ne : {37, 129, 512}) {
+        Dev dv;
+        constexpr int tk = 32;
+        std::vector<uint16_t> logits(2 * ne, 0);
+        std::vector<int32_t> want;
+        for (int e = 0; e < tk; ++e) want.push_back(e);
+        // Equal winners across lanes and across successive 32-expert chunks.
+        for (int e = 0; e < ne; ++e) if (e % 3 == 0) logits[ne + e] = f32_to_bf16(1.0f);
+        for (int pass = 0; pass < 2; ++pass)
+            for (int e = 0; e < ne && want.size() < 2 * tk; ++e)
+                if ((e % 3 != 0) == pass) want.push_back(e);
+        RadTensor t[] = {dense(dv.put_vec(logits), RAD_BF16, 2, ne),
+                         dense(dv.alloc(2 * tk * sizeof(int32_t)), RAD_I32, 2, tk),
+                         dense(dv.alloc(2 * tk * sizeof(uint16_t)), RAD_BF16, 2, tk)};
+        const std::vector<RadParam> p = {pi("n_expert", ne), pi("top_k", tk), pi("norm", 1)};
+        if (launch_sync(fn, t, 3, p) || Dev::get_vec<int32_t>(t[1].data, 2 * tk) != want)
+            fail("router top-k ties at %d experts", ne);
+        else ok("router top-k ties at %d experts", ne);
+    }
+#endif
+}
+
+/* Cover both sides of the three-pass cutoff, including a partial final wave. Check the
+ * permutation itself: matching expert counts alone would miss unstable placement. */
+static void check_moe_scatter_order() {
+#ifdef RAD_HAVE_HIP
+    using namespace moenum;
+    auto fn = (Launch)dlsym(g_h, "r3d_rad_moe_scatter_inv");
+    if (!fn) { fail("moe_scatter_inv entry point missing"); return; }
+    for (int ne : {37, 512}) for (int n : {1024, 1025, 2335}) {
+        Dev dv;
+        constexpr int base = 17;
+        std::vector<int32_t> ids(n), sorted(n, -1), inv(n, -1), off(ne + 1), cnt(ne);
+        for (int i = 0; i < n; ++i) {
+            // A hot expert spanning every wave, two protected experts, and off-rank ids.
+            ids[i] = base + (i % 13 == 0 ? -1 : i % 17 == 0 ? ne :
+                             i % 3 == 0 ? 2 : (i * 73) % ne);
+        }
+        std::vector<int> order;
+        for (int e = 0; e < ne; ++e) if (e != 2 && e != 31) order.push_back(e);
+        order.push_back(2);
+        order.push_back(31);
+        int live = 0;
+        for (int e = 0; e < ne; ++e) {
+            off[e] = live;
+            for (int i = 0; i < n; ++i) if (ids[i] == base + order[e]) {
+                inv[i] = live;
+                sorted[live++] = i;
+            }
+            cnt[e] = live - off[e];
+        }
+        off[ne] = live;
+        const RadTensor t[] = {vec(dv.put_vec(ids), RAD_I32, n),
+                               vec(dv.alloc(n * sizeof(int32_t)), RAD_I32, n),
+                               vec(dv.alloc((ne + 1) * sizeof(int32_t)), RAD_I32, ne + 1),
+                               vec(dv.alloc(ne * sizeof(int32_t)), RAD_I32, ne),
+                               vec(dv.alloc(n * sizeof(int32_t)), RAD_I32, n)};
+        const std::vector<RadParam> p = {pi("n_expert", ne), pi("expert_base", base),
+                                         ps("protect", "2,31")};
+        const size_t bytes = ((n + 255) / 256) * ne * sizeof(int32_t);
+        const int rc = launch_sync(fn, t, 5, p, dv.alloc(bytes), bytes);
+        if (rc || Dev::get_vec<int32_t>(t[1].data, n) != sorted ||
+            Dev::get_vec<int32_t>(t[2].data, ne + 1) != off ||
+            Dev::get_vec<int32_t>(t[3].data, ne) != cnt ||
+            Dev::get_vec<int32_t>(t[4].data, n) != inv)
+            fail("moe_scatter_inv order: %d slots, %d experts, rc=%d", n, ne, rc);
+        else ok("moe_scatter_inv stable order: %d slots, %d experts", n, ne);
+    }
+#endif
+}
+
 static void check_moe_band_overrun() {
     std::printf("== moe router/gather: runtime row count vs band upper bound\n");
 #ifndef RAD_HAVE_HIP
@@ -5798,6 +5875,54 @@ static void check_index_ops_numerics() {
                 if (rret != 0) { fail("%s: the reference returned %d", what, rret); continue; }
                 verify_i32(what, got, want);
             }
+#endif
+}
+
+/* With zero queries and V equal to the physical slot number, every answer is the
+ * mean of the visible slots. A 19-row sequence crosses a 16-row workgroup boundary. */
+static void check_attn_windows() {
+#ifdef RAD_HAVE_HIP
+    using namespace moenum;
+    const RadKernelInfo* k = nullptr;
+    for (int i = 0; i < rows(); ++i)
+        if (row_at(i) && !std::strcmp(row_at(i)->name, "attn_paged_bf16_decode")) k = row_at(i);
+    if (!k || !k->launch) { fail("missing h128 decode"); return; }
+    constexpr int hd = 128, nh = 8, len = 19, nr = 2 * len;
+    Dev dv;
+    std::vector<uint16_t> q(nr * nh * hd), kv(64 * 2 * hd);
+    for (int j = 0; j < 64; ++j)
+        std::fill_n(kv.begin() + (2 * j + 1) * hd, hd, f32_to_bf16((float)j));
+    const std::vector<int32_t> bt = {0, 1, 2, 3}, su = {21, 32};
+    RadTensor t[8]{};
+    t[0] = dense(dv.put_vec(q), RAD_BF16, nr, nh * hd);
+    t[0].rank = 3; t[0].shape[1] = nh; t[0].shape[2] = hd;
+    t[0].stride[1] = hd; t[0].stride[2] = 1;
+    t[7] = t[0]; t[7].data = dv.alloc(q.size() * sizeof(uint16_t));
+    t[1] = dense(dv.put_vec(kv), RAD_BF16, 4, 16 * 2 * hd);
+    t[1].rank = 4; t[1].shape[1] = 1; t[1].shape[2] = 16; t[1].shape[3] = 2 * hd;
+    t[1].stride[1] = 16 * 2 * hd; t[1].stride[2] = 2 * hd; t[1].stride[3] = 1;
+    t[2] = dense(dv.put_vec(bt), RAD_I32, 2, 2);
+    t[3] = vec(dv.put_vec(su), RAD_I32, 2);
+    for (int causal : {0, 1}) for (int window : {0, 5}) {
+        const std::vector<RadParam> p = {pi("q_len", len), pi("gqa", nh), pi("head_dim", hd),
+                                         pi("causal", causal), pi("window", window)};
+        const int rc = launch_sync(k->launch, t, 8, p);
+        auto got = Dev::get_vec<uint16_t>(t[7].data, q.size());
+        int bad = 0;
+        for (int r = 0; r < nr; ++r) {
+            const int seq = r / len, ctx = su[seq], pos = ctx - len + r % len;
+            int sum = 0, count = 0;
+            for (int j = 0; j < ctx; ++j) {
+                if ((causal && j > pos) || (window && std::abs(j - pos) >= window)) continue;
+                sum += seq * 32 + j;
+                ++count;
+            }
+            const auto want = f32_to_bf16((float)sum / count);
+            for (int d = 0; d < nh * hd; ++d) bad += got[r * nh * hd + d] != want;
+        }
+        if (rc || bad) fail("h128 causal=%d window=%d rc=%d mismatches=%d", causal, window, rc, bad);
+        else ok("h128 causal=%d window=%d exact visible means", causal, window);
+    }
 #endif
 }
 
@@ -9631,7 +9756,7 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "--halo") && i + 1 < argc) g_halo_path = argv[++i];
         else if (!std::strcmp(argv[i], "--rgrow") && i + 1 < argc) g_rgrow = argv[++i];
         else if (!std::strcmp(argv[i], "--help")) {
-            std::printf("usage: r3d_selftest <path>/libr3d.so [--case <row[,row...]>|ar_two_rank|kv_i4r] [--jobs N] [--batch N]\n");
+            std::printf("usage: r3d_selftest <path>/libr3d.so [--case <row[,row...]>|ar_two_rank|kv_i4r|attn_h128|attn_h256|moe_routing] [--jobs N] [--batch N]\n");
             return 0;
         } else if (!path) path = argv[i];
     }
@@ -9698,6 +9823,8 @@ int main(int argc, char** argv) {
         check_logits_head_layout();
         check_shapes();
         check_moe_band_overrun();
+        check_moe_scatter_order();
+        check_router_ties();
         check_moe_numerics();
         check_moe_i8a8_numerics();
         check_router_gemm_numerics();
@@ -9721,6 +9848,7 @@ int main(int argc, char** argv) {
         check_attn_decode_h128_gqa4();
         check_rope_axial_numerics();
         check_attn_depth();
+        check_attn_windows();
         check_attn_decode_h256_i8();
         check_kv_i4r();
         check_attn_qrow_tree_numerics();
@@ -9822,6 +9950,21 @@ int main(int argc, char** argv) {
         return (failed || g_fail) ? 1 : 0;
     }
 
+    if (!std::strcmp(g_case, "moe_routing")) {
+        check_moe_band_overrun();
+        check_moe_scatter_order();
+        check_router_ties();
+        check_router_gemm_numerics();
+        check_router_gemm_m64_numerics();
+        dlclose(h);
+        return g_fail ? 1 : 0;
+    }
+    if (!std::strcmp(g_case, "attn_h128")) {
+        check_attn_depth();
+        check_attn_windows();
+        dlclose(h);
+        return g_fail ? 1 : 0;
+    }
     /* --case attn_h256: the by-value h256 attention set alone. */
     if (!std::strcmp(g_case, "attn_h256")) {
         check_attn_decode_h256_i8();

@@ -30,8 +30,8 @@
  * One grid covers a ragged batch because the clamp described under "the width of a workgroup" is
  * per sequence: sequence s gets `ceil(len_s / rows_per_tile)` tiles, and its last tile's slots past
  * `len_s` compute a duplicate that stores nothing. `map_seq` lays out the rows by walking the
- * descriptor once per workgroup; a rectangular batch is the same walk with len_s = q_len and
- * cu[s] = s * q_len, so both forms share one mapping, mask, walk and store. The causal mask, the
+ * descriptor once per workgroup; a rectangular batch uses direct indexing with len_s = q_len and
+ * start = s * q_len, so both forms share one mapping, mask, walk and store. The causal mask, the
  * window, the block-table walk and the descales all key off the row's sequence, as the reference's
  * `s = seq_of(cus, n_seq, tok)` does.
  *
@@ -360,7 +360,7 @@ __device__ __forceinline__ long long ld_ix(const int* p, size_t i) { return p[i]
  * `seqused[s] - len_s + i`. Without one, the same walk with len_s = q_len and cu[s] = s * q_len,
  * the reference's rectangular reading.
  *
- * A grid row is resolved by subtracting each sequence's tile count from blockIdx.x until the
+ * A ragged grid row is resolved by subtracting each sequence's tile count from blockIdx.x until the
  * remainder fits: n_seq loads and subtractions once per workgroup, against a walk of nblk blocks
  * with two barriers each. The launcher reads no device memory, so the grid is sized on a bound and
  * a grid row past the batch's last tile gets tile < 0 and returns without staging.
@@ -374,9 +374,15 @@ struct RowMap { int s, tile, start, i0, len, span; };
 __device__ __forceinline__ RowMap map_seq(const Args& A, const int tpb, int g)
 {
     const int n = A.n_seq;
+    if (!A.cu) {
+        const int nt = (A.q_len + tpb - 1) / tpb;
+        const int s = nt == 1 ? g : g / nt;
+        const int start = s * A.q_len;
+        return RowMap{ s, g - s * nt, start, start, A.q_len, A.q_len };
+    }
     for (int s = 0; s < n; ++s) {
-        const int c0 = A.cu ? (int)ld_ix(A.cu, (size_t)s) : s * A.q_len;
-        const int c1 = A.cu ? (int)ld_ix(A.cu, (size_t)(s + 1)) : c0 + A.q_len;
+        const int c0 = (int)ld_ix(A.cu, (size_t)s);
+        const int c1 = (int)ld_ix(A.cu, (size_t)(s + 1));
         const int start = (s == 0 && c0 > 0) ? 0 : c0;
         const int nr = c1 - start;
         const int nt = nr > 0 ? (nr + tpb - 1) / tpb : 0;      /* tpb is a template constant */
@@ -397,9 +403,10 @@ __device__ __forceinline__ RowMap map_seq(const Args& A, const int tpb, int g)
  * needs it because a partial's slice count is the sequence's block count. */
 __device__ __forceinline__ int seq_of_row(const Args& A, int r)
 {
+    if (!A.cu) return A.q_len == 1 ? r : r / A.q_len;
     const int n = A.n_seq;
     for (int s = 0; s < n; ++s) {
-        const int c1 = A.cu ? (int)ld_ix(A.cu, (size_t)(s + 1)) : (s + 1) * A.q_len;
+        const int c1 = (int)ld_ix(A.cu, (size_t)(s + 1));
         if (r < c1 || s + 1 >= n) return s;
     }
     return n - 1;
@@ -485,15 +492,17 @@ __device__ __forceinline__ void stage(Args const& A, uint32_t* sK, uint32_t* sV,
 
 /* ------------------------------------------------------------------ the walks */
 
-/* The keys a lane may see: j is a candidate for the wave, the predicate is per lane. */
-__device__ __forceinline__ bool visible(int j, long long pos, int causal, int window)
+/* Intersect the lane's visibility interval with [0, jend) once for both walks. Keep the
+ * position arithmetic wide until after clipping, including for rows before position zero. */
+struct KeyRange { int begin, end; };
+
+__device__ __forceinline__ KeyRange visible_keys(long long pos, bool causal, int window, int jend)
 {
-    if (causal && (long long)j > pos) return false;
-    if (window > 0) {
-        const long long d = pos - j;
-        if (causal ? (d >= window) : (d >= window || d <= -window)) return false;
-    }
-    return true;
+    const long long lo = window > 0 ? pos - window + 1 : 0;
+    const long long hi = causal ? pos + 1 : window > 0 ? pos + window : jend;
+    const int begin = lo <= 0 ? 0 : lo >= jend ? jend : (int)lo;
+    const int end = hi <= 0 ? 0 : hi >= jend ? jend : (int)hi;
+    return {begin, end};
 }
 
 __device__ __forceinline__ float score_of(const uint32_t* qf, const uint32_t* kp, float scale)
@@ -701,6 +710,9 @@ void attn_kernel(const Args A)
     if (SPLIT) {
         const int tps = (nblk + A.splits - 1) / A.splits;
         const int s0 = slice * tps;
+        // The reducer only visits ceil(nblk / tps) slices. Window-masked slices inside
+        // that range must still publish empty partials.
+        if (s0 >= nblk) return;
         const int s1 = s0 + tps < nblk ? s0 + tps : nblk;
         if (b0 < s0) b0 = s0;
         if (b1 > s1) b1 = s1;
@@ -729,8 +741,9 @@ void attn_kernel(const Args A)
     for (int d = 0; d < kHeadDim; ++d) acc[d] = 0.0f;
     float sum = 0.0f, mx = -INFINITY;
 
-    /* Walk one: the scores' maximum. Blocks entirely behind every row of the workgroup need no
-     * mask, and the ones straddling a row's position mask per lane. */
+    const KeyRange keys = visible_keys(pos, CAUSAL, A.window, jend_all);
+
+    /* Walk one: the scores' maximum. Only the inner loop varies by lane. */
     for (int b = b0; b < b1; ++b) {
         const int blk = (int)ld_ix(A.bt, (size_t)s * (size_t)A.bt_rs + (size_t)b * (size_t)A.bt_cs);
         group_barrier();
@@ -738,19 +751,12 @@ void attn_kernel(const Args A)
         group_barrier();
         if (blk < 0) continue;
         const int j0 = b * kBlock;
-        const int nu = j0 + kBlock <= jhi ? kBlock : (jhi > j0 ? jhi - j0 : 0);
-        const bool nomask = !CAUSAL && A.window <= 0;
-        if (nomask) {
-            for (int u = 0; u < nu; ++u) {
-                const float sc = score_of(qf, sK + u * kPitch, A.scale);
-                if (sc > mx) mx = sc;
-            }
-        } else {
-            for (int u = 0; u < nu; ++u) {
-                if (!visible(j0 + u, pos, CAUSAL, A.window)) continue;
-                const float sc = score_of(qf, sK + u * kPitch, A.scale);
-                if (sc > mx) mx = sc;
-            }
+        // Keep u uniform so the whole wave broadcasts the same LDS words.
+        const int stop = jhi - j0 < kBlock ? jhi - j0 : kBlock;
+        for (int u = 0; u < stop; ++u) {
+            if (j0 + u < keys.begin || j0 + u >= keys.end) continue;
+            const float sc = score_of(qf, sK + u * kPitch, A.scale);
+            if (sc > mx) mx = sc;
         }
     }
 
@@ -768,10 +774,10 @@ void attn_kernel(const Args A)
         group_barrier();
         if (blk < 0 || !(mx > -INFINITY)) continue;
         const int j0 = b * kBlock;
-        const int nu = j0 + kBlock <= jhi ? kBlock : (jhi > j0 ? jhi - j0 : 0);
-        const bool nomask = !CAUSAL && A.window <= 0;
-        for (int u = 0; u < nu; ++u) {
-            if (!nomask && !visible(j0 + u, pos, CAUSAL, A.window)) continue;
+        // Keep u uniform so the whole wave broadcasts the same LDS words.
+        const int stop = jhi - j0 < kBlock ? jhi - j0 : kBlock;
+        for (int u = 0; u < stop; ++u) {
+            if (j0 + u < keys.begin || j0 + u >= keys.end) continue;
             const float w = exp_ref(score_of(qf, sK + u * kPitch, A.scale) - mx);
             sum += w;
             const uint32_t* vp = sV + u * kPitch;

@@ -12,7 +12,7 @@
  *     is no cross-wave sync whose ordering the compiler can scramble;
  *   * a separate LDS slot per top_k round: the loop never reuses a slot, so a read-after-write
  *     across iterations cannot be folded (the max and the sum use their own slots, rounds 0 and 1).
- * Every wave reduction is an LDS pass, not a DPP butterfly (a DPP exchange miscompiles here).
+ * On gfx1100 the integer minima use wave shuffles (r3d_router_min.h).
  *
  * Verified: single-row (equal, distinct, random) and multi-row (M >= 2) all pick the right ids and
  * weights.
@@ -23,6 +23,7 @@
 #include <cstdint>
 
 #include "r3d.h"
+#include "r3d_router_min.h"
 #include "r3d_args.h"
 #include "r3d_launch.h"
 #include "r3d_codecs.h"
@@ -47,9 +48,7 @@ __device__ __forceinline__ uint16_t topk_key_raw(uint32_t key) {
     return (uint16_t)((k & 0x8000u) ? (k & 0x7FFFu) : ~k);
 }
 
-/* One row, one wave (the block is a single wave). `wmin` holds 32 slots per round: round 0 the
- * max, round 1 the sum, rounds 2..(1+top_k) the per-round minimums. A separate slot per round so
- * the loop never reuses one (gfx1102). */
+/* One row per wave. The first two scratch rows hold the max and sum inputs. */
 template <int MAXOWN>
 __device__ __forceinline__ void r3d_router_topk_row(
     const unsigned short* __restrict__ lg, int32_t* __restrict__ ids,
@@ -105,13 +104,7 @@ __device__ __forceinline__ void r3d_router_topk_row(
             const uint32_t t = P - key[i];
             d = d < t ? d : t;
         }
-        // Wave minimum through LDS, round (2 + r): a fresh slot each round.
-        const uint32_t base = (2 + r) * kW;
-        wmin[base + lane] = d;
-        R3D_BARRIER();
-        uint32_t mn = 0xFFFFFFFFu;
-#pragma unroll
-        for (int i = 0; i < kW; ++i) mn = mn < wmin[base + i] ? mn : wmin[base + i];
+        const uint32_t mn = r3d_router::round_min(d, wmin, lane, r);
         const uint32_t best = P - mn;
         if ((best & 0xFFFFu) == 0u) break;
         if (lane == r) mykey = best;
@@ -137,7 +130,7 @@ __global__ __launch_bounds__(kW) void r3d_router_topk_kernel(
     unsigned short* __restrict__ w, uint32_t M, uint32_t n_expert, uint32_t top_k,
     uint32_t lg_ld, int norm)
 {
-    __shared__ uint32_t wmin[kW * (2 + kW)];   // a slot per round, top_k <= kW
+    __shared__ uint32_t wmin[r3d_router::kScratch];
     const uint32_t lane = threadIdx.x;
     const uint32_t m = blockIdx.x;             // one block per row
     r3d_router_topk_row<MAXOWN>(lg, ids, w, m, n_expert, top_k, lg_ld, norm, lane, wmin);
@@ -155,7 +148,7 @@ __global__ __launch_bounds__(kW) void r3d_router_topk_kernel(
  * the lower id, as in router_topk.
  *
  * The selection key is 64-bit (the 32-bit select's monotone bits, the low 32 the complemented id),
- * so a 64-bit LDS slot per round. The scores are staged in LDS so the weight is read back without a
+ * so the wave minimum compares all 64 bits. The scores are staged in LDS so the weight is read back without a
  * global reload. */
 template <int MAXOWN>
 __device__ __forceinline__ void r3d_router_sigmoid_topk_row(
@@ -174,7 +167,7 @@ __device__ __forceinline__ void r3d_router_sigmoid_topk_row(
         const bool ok = e < n_expert;
         const float lgt = ok ? bf16_to_f32(row[e]) : -INFINITY;
         const float sc = 1.0f / (1.0f + __expf(-lgt));
-        s_score[lane * MAXOWN + i] = sc;
+        s_score[e] = sc;
         const float sel = ok ? (sc + bias[e]) : -INFINITY;
         const uint32_t bits = __builtin_bit_cast(uint32_t, sel);
         const uint32_t u = (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
@@ -189,12 +182,7 @@ __device__ __forceinline__ void r3d_router_sigmoid_topk_row(
             const uint64_t t = P - key[i];
             d = d < t ? d : t;
         }
-        const uint64_t base = (uint64_t)(2 + r) * kW;
-        wmin[base + lane] = d;
-        R3D_BARRIER();
-        uint64_t mn = ~0ull;
-#pragma unroll
-        for (int i = 0; i < kW; ++i) mn = mn < wmin[base + i] ? mn : wmin[base + i];
+        const uint64_t mn = r3d_router::round_min(d, wmin, lane, r);
         const uint64_t best = P - mn;
         if (best == 0ull) break;
         if (lane == r) mykey = best;
@@ -203,7 +191,10 @@ __device__ __forceinline__ void r3d_router_sigmoid_topk_row(
     }
 
     const uint32_t id = (uint32_t)(~mykey & 0xFFFFFFFFull);
-    const float sc = s_score[(id % kW) * MAXOWN + (id / kW)];
+    // Publish the scores even when selection uses only shuffles. Unselected lanes
+    // have no valid id and must not index LDS with the complemented zero key.
+    R3D_BARRIER();
+    const float sc = lane < nsel ? s_score[id] : 0.0f;
     // Sum the kept scores over lanes 0..nsel-1 (a wave reduce).
     wmin[lane] = (uint64_t)__builtin_bit_cast(uint32_t, sc);
     R3D_BARRIER();
@@ -226,7 +217,7 @@ __global__ __launch_bounds__(kW) void r3d_router_sigmoid_topk_kernel(
     int32_t* __restrict__ ids, unsigned short* __restrict__ w,
     uint32_t M, uint32_t n_expert, uint32_t top_k, uint32_t lg_ld, float scale, int norm)
 {
-    __shared__ uint64_t wmin[kW * (2 + kW)];
+    __shared__ uint64_t wmin[r3d_router::kScratch];
     __shared__ float s_score[kW * MAXOWN];
     const uint32_t lane = threadIdx.x;
     const uint32_t m = blockIdx.x;
