@@ -1321,7 +1321,7 @@ extern "C" int RAD_AR_FN(rad_ar_gather_2rank)(const RadArgs* a, RadStream s) {
 #if RAD_AR_EXTENDED
                                 c.acq, wdp, wsp, in->my_stage);
 #else
-                                c.acq, wdp, wsp);
+                                c.acq, wdp, wsp, RAD_AR_FN(geti_or)(a, "chain", 0) != 0 ? 1L : 0L);
 #endif
         RAD_AR_TRY_END("ar_gather_2rank")
         return RAD_OK;
