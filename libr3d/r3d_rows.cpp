@@ -3711,8 +3711,8 @@ extern "C" int rad_kernel_chain(int i) {
         /* 2-rank exact all-reduce, fused HC writes, and cache prefetch beside collectives */
         "ar_oneshot_2rank_exact", "ar_hc_write", "ar_gather_hc_write",
         "ar_hc_write_host", "ar_gather_hc_write_host", "prefetch",
-        /* unquantised bf16 experts at decode heights (r3d_moe_gemm_bf16.hip) */
-        "moe_gemm_bf16",
+        /* unquantised bf16 experts and fused gated int8 experts at decode heights */
+        "moe_gemm_bf16", "moe_gemm_i8a8_gated",
     };
     for (const char* p : kChained)
         if (std::strcmp(k->name, p) == 0) return 2;
