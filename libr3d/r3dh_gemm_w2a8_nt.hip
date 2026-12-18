@@ -194,6 +194,95 @@ __device__ __forceinline__ void r3dh_gemm_w2a8_kernel_body(
   }
 }
 
+/* Fast M<=4 decode path for w2a8 (e.g. MTP draft lm_head, N=124160, K=2048):
+ * Stages A[0..M-1, 0..K-1] once per block in LDS (2-8 KiB at K=2048), splits each 128-K group
+ * across the two half-waves (lanes 0..15 load `lo` and dot k+0..3, k+4..7, k+16..19, k+20..23;
+ * lanes 16..31 load `hi` and dot k+8..11, k+12..15, k+24..27, k+28..31) using v_dot4_i32_i8,
+ * prefetches the next group's weights/scale, and sums the two halves with one __shfl_xor.
+ * Exact same int32 group sum and fmaf(sum, sc, acc) order as mmai8 -> bit-for-bit identical. */
+template <int MR, class CH = HaloUnchained>
+__global__ __launch_bounds__(256)
+void r3dh_gemm_w2a8_dec_kernel(
+    const signed char* __restrict__ A, const float* __restrict__ Ascale,
+    const unsigned* __restrict__ Wq, const unsigned* __restrict__ Ws,
+    __hip_bfloat16* __restrict__ C, int M, int K, int N) {
+  if (CH::on) r3dh_chain_wait();
+  extern __shared__ unsigned sA[];
+  const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
+  const int c = lane & 15, p = lane >> 4;
+  const int k16 = K >> 4;
+  const int total16 = M * k16;
+  for (int i = tid; i < total16; i += 256)
+    ((uint4*)sA)[i] = ((const uint4*)A)[i];
+  __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+  __builtin_amdgcn_s_barrier();
+  __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+
+  const int t = blockIdx.x * 8 + wave;
+  const int n = t * 16 + c;
+  if (n < N) {
+    const int kpb = K / R3DH_GEMM_W2A8_GROUP;
+    const int k4  = K >> 2;
+    constexpr unsigned MASK = 0x03030303u, BIAS = 0x80808080u;
+    float acc[MR];
+#pragma unroll
+    for (int m = 0; m < MR; ++m) acc[m] = 0.f;
+
+    auto fetch_w = [&](int g, unsigned& d_out, uint4& w_out) {
+      d_out = Ws[((size_t)(t * kpb + g)) * 16 + c];
+      const size_t wbase = ((size_t)(t * kpb + g) * WAVE32 + c) * 4 + (size_t)p * 64;
+      w_out = *(const uint4*)(Wq + wbase);
+    };
+
+    if (kpb > 0) {
+      unsigned d_cur, d_nxt;
+      uint4 w_cur, w_nxt;
+      fetch_w(0, d_cur, w_cur);
+      for (int g = 0; g < kpb; ++g) {
+        if (g + 1 < kpb) fetch_w(g + 1, d_nxt, w_nxt);
+        const float sc = __half2float(__ushort_as_half((unsigned short)(d_cur & 0xffffu)));
+        const int zero = (int)(-__half2float(__ushort_as_half((unsigned short)(d_cur >> 16))) - 1024.0f);
+        const unsigned zb = 0x80808080u - (unsigned)zero * 0x01010101u;
+        const unsigned ws[4] = { w_cur.x, w_cur.y, w_cur.z, w_cur.w };
+        int part[MR];
+#pragma unroll
+        for (int m = 0; m < MR; ++m) part[m] = 0;
+#pragma unroll
+        for (int dsel = 0; dsel < 4; ++dsel) {
+          const unsigned wd = ws[dsel];
+          const int b0 = (int)((( wd        & MASK) + zb) ^ BIAS);
+          const int b1 = (int)((((wd >> 2)  & MASK) + zb) ^ BIAS);
+          const int b2 = (int)((((wd >> 4)  & MASK) + zb) ^ BIAS);
+          const int b3 = (int)((((wd >> 6)  & MASK) + zb) ^ BIAS);
+          const int koff = g * 32 + p * 2 + dsel * 8;
+#pragma unroll
+          for (int m = 0; m < MR; ++m) {
+            const int mr = m < M ? m : M - 1;
+            const unsigned* ak = sA + (size_t)mr * k4 + koff;
+            part[m] = __builtin_amdgcn_sudot4(true, (int)ak[0], true, b0, part[m], false);
+            part[m] = __builtin_amdgcn_sudot4(true, (int)ak[1], true, b1, part[m], false);
+            part[m] = __builtin_amdgcn_sudot4(true, (int)ak[4], true, b2, part[m], false);
+            part[m] = __builtin_amdgcn_sudot4(true, (int)ak[5], true, b3, part[m], false);
+          }
+        }
+#pragma unroll
+        for (int m = 0; m < MR; ++m) {
+          const int sum = part[m] + __shfl_xor(part[m], 16, 32);
+          acc[m] = fmaf((float)sum, sc, acc[m]);
+        }
+        d_cur = d_nxt;
+        w_cur = w_nxt;
+      }
+    }
+    if (p == 0) {
+#pragma unroll
+      for (int m = 0; m < MR; ++m)
+        if (m < M) C[(size_t)m * N + n] = (__hip_bfloat16)(acc[m] * Ascale[m]);
+    }
+  }
+  if (CH::on) r3dh_chain_done();
+}
+
 /* r3dh_gemm_w2a8_kernel's chained form (r3dh_chain.h): the body above, bracketed so every block waits once and adds once. */
 template <int MT, int NPW, class CH = HaloUnchained>
 __global__ __launch_bounds__(R3DH_W2A8_BOUNDS(MT, NPW))
@@ -229,6 +318,22 @@ static void gemm_w2a8_impl(long a, long ascale, long wq, long ws, long c, int M,
   auto Zp = (const unsigned*)ws;
   auto Cp = (__hip_bfloat16*)c;
   hipStream_t st = (hipStream_t)stream;
+  if (M <= 4 && SK == 1 && (size_t)M * (size_t)K <= 32768u &&
+      (K % 128) == 0 && ((uintptr_t)Ap & 15u) == 0) {
+    dim3 g1((unsigned)((ntiles + 7) / 8));
+    const size_t ds = (size_t)M * (size_t)K;
+    auto launch_dec = [&](auto tag) {
+      using CH = decltype(tag);
+      switch (M) {
+        case 1: r3dh_gemm_w2a8_dec_kernel<1, CH><<<g1, 256, ds, st>>>(Ap, Sp, Wp, Zp, Cp, M, K, N); break;
+        case 2: r3dh_gemm_w2a8_dec_kernel<2, CH><<<g1, 256, ds, st>>>(Ap, Sp, Wp, Zp, Cp, M, K, N); break;
+        case 3: r3dh_gemm_w2a8_dec_kernel<3, CH><<<g1, 256, ds, st>>>(Ap, Sp, Wp, Zp, Cp, M, K, N); break;
+        default: r3dh_gemm_w2a8_dec_kernel<4, CH><<<g1, 256, ds, st>>>(Ap, Sp, Wp, Zp, Cp, M, K, N); break;
+      }
+    };
+    if (r3dh_chain_flag()) launch_dec(r4dchain{}); else launch_dec(HaloUnchained{});
+    return;
+  }
 #define LAUNCH2(MT, NP) hipLaunchKernelGGL((r3dh_chain_flag() ? r3dh_gemm_w2a8_kernel<MT, NP, r4dchain> : r3dh_gemm_w2a8_kernel<MT, NP, HaloUnchained>), \
     grid, block, smem, st, Ap, Sp, Wp, Zp, Cp, M, K, N, WV, SK)
 #define LAUNCH2_MB4(NP) switch (MB) { \
