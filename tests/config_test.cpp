@@ -341,9 +341,8 @@ TEST(the_pool_size_flags_are_gone_and_say_what_replaced_them) {
 }
 
 TEST(the_prefix_cache_disk_flags_are_gone_and_the_host_size_was_renamed) {
-    /* The prefix cache has no disk tier. A launch line naming the disk tier, or the host tier's
-     * old flag name, is refused. */
-    for (const char* f : { "--prefix-cache-host-mib", "--prefix-cache-disk-mib", "--prefix-cache-dir" }) {
+    /* Old flag names are refused; the new runtime NVMe disk spill flags parse cleanly. */
+    for (const char* f : { "--prefix-cache-host-mib", "--prefix-cache-dir" }) {
         Config c;
         CHECK_EQ(parse({ f, "4096" }, &c), RAD_E_INVAL);
     }
@@ -351,6 +350,14 @@ TEST(the_prefix_cache_disk_flags_are_gone_and_the_host_size_was_renamed) {
     CHECK_EQ(parse({}, &d), RAD_OK);
     CHECK_EQ(d.prefix_cache_mib, 0ll);
     CHECK_EQ(d.prefix_cache_ttl, 3600ll);              /* an hour */
+    CHECK_EQ(d.prefix_cache_disk_mib, 0ll);
+    CHECK_EQ(d.prefix_cache_disk_queue_mib, 256ll);
+    Config dk;
+    CHECK_EQ(parse({ "--prefix-cache-disk-dir", "/tmp/kv", "--prefix-cache-disk-mib", "4096",
+                     "--prefix-cache-disk-queue-mib", "128" }, &dk), RAD_OK);
+    CHECK_EQ(dk.prefix_cache_disk_dir, std::string("/tmp/kv"));
+    CHECK_EQ(dk.prefix_cache_disk_mib, 4096ll);
+    CHECK_EQ(dk.prefix_cache_disk_queue_mib, 128ll);
     Config z;
     CHECK_EQ(parse({ "--prefix-cache-ttl", "0" }, &z), RAD_OK);
     CHECK_EQ(z.prefix_cache_ttl, 0ll);                 /* never */
@@ -806,6 +813,9 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--diagnose-corpus", { "/c.jsonl", "--diagnose", "/d" } },
         { "--diagnose-baseline", { "/b.json", "--diagnose", "/d" } },
         { "--load-workers", { "48" } },
+        { "--prefix-cache-disk-dir", { "/tmp/rad-kv-disk" } },
+        { "--prefix-cache-disk-mib", { "4096" } },
+        { "--prefix-cache-disk-queue-mib", { "256" } },
     };
     return v;
 }
