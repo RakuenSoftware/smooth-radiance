@@ -102,6 +102,10 @@ public:
      * RAD_ALIGN_UNIT, and keeps behaviour independent of the filesystem. */
     static constexpr int64_t alignment() { return 4096; }
 
+    /* Probe whether the block device backing `path` is rotational (HDD):
+     * returns 1 for HDD, 0 for SSD/NVMe, -1 if unknown (e.g. tmpfs/overlay/no sysfs). */
+    static int disk_is_rotational(const char* path);
+
 private:
     int  bounce_ready();
 

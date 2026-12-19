@@ -48,6 +48,7 @@ endif()
 set(R3D_UNITS
   # RDNA3-specific rmsnorm_quant_fp8 (wave32 e4m3x2_pack).
   "r3d_model_bf16|"
+  "r3d_vhead_screen|"
   # qk_norm_rope on a per-head grid: one block a (token, head), libgeneric's neox body.
   "r3d_qk_norm_rope|"
   # A weight's leading bytes read into the on-die cache beside a collective; writes nothing.

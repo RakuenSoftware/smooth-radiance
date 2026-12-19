@@ -15,6 +15,7 @@
 #include <linux/io_uring.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
+#include <sys/sysmacros.h>
 #endif
 
 namespace rad {
@@ -22,10 +23,10 @@ namespace {
 
 /* Bounce buffer size; allocated on first misaligned use only. */
 constexpr int64_t kBounceBytes = 1 << 20;
-/* Large aligned O_DIRECT reads are split into async 1 MiB io_uring pieces (depth up to 32)
- * so NVMe multi-queue bandwidth is saturated without extra threads. */
+/* Large aligned O_DIRECT reads are split into async 1 MiB io_uring pieces (512-entry ring,
+ * depth up to 128) so NVMe multi-queue bandwidth is saturated without extra threads. */
 constexpr int64_t kAsyncPieceBytes = 1 << 20;
-constexpr int     kAsyncMaxBatch   = 32;
+constexpr int     kAsyncMaxBatch   = 128;
 
 inline void record_dio_bytes(int64_t bytes) {
     if (bytes <= 0) return;
@@ -42,6 +43,7 @@ inline void record_dio_bytes(int64_t bytes) {
 struct DioRing {
     int            fd        = -1;
     bool           tried     = false;
+    bool           sqpoll    = false;
     unsigned       entries   = 0;
     void*          sq_mmap   = nullptr;
     size_t         sq_bytes  = 0;
@@ -51,6 +53,7 @@ struct DioRing {
     size_t         sqe_bytes = 0;
     unsigned*      sq_tail   = nullptr;
     unsigned*      sq_mask   = nullptr;
+    unsigned*      sq_flags  = nullptr;
     unsigned*      sq_array  = nullptr;
     unsigned*      cq_head   = nullptr;
     unsigned*      cq_tail   = nullptr;
@@ -65,6 +68,7 @@ struct DioRing {
         if (sq_mmap && sq_mmap != MAP_FAILED) ::munmap(sq_mmap, sq_bytes);
         if (fd >= 0) ::close(fd);
         fd = -1;
+        sqpoll = false;
         sq_mmap = cq_mmap = nullptr;
         sqes = nullptr;
     }
@@ -74,7 +78,30 @@ struct DioRing {
         if (tried) return false;
         tried = true;
         io_uring_params p{};
-        const long rfd = ::syscall(__NR_io_uring_setup, 64u, &p);
+        long rfd = -1;
+        /* Privileged smoothLLM OS fast path: try SQPOLL (2 ms idle) for zero-syscall NVMe
+         * submission, falling back cleanly to 512-entry SINGLE_ISSUER|COOP_TASKRUN or plain ring. */
+        const char* sqp_env = std::getenv("RADIANCE_IO_URING_SQPOLL");
+        const bool try_sqp = (!sqp_env || sqp_env[0] != '0');
+#if defined(IORING_SETUP_SQPOLL)
+        if (try_sqp) {
+            p.flags = IORING_SETUP_SQPOLL;
+            p.sq_thread_idle = 2;
+            rfd = ::syscall(__NR_io_uring_setup, 512u, &p);
+            if (rfd >= 0) sqpoll = true;
+        }
+#endif
+        if (rfd < 0) {
+            p = io_uring_params{};
+#if defined(IORING_SETUP_SINGLE_ISSUER) && defined(IORING_SETUP_COOP_TASKRUN)
+            p.flags = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_COOP_TASKRUN;
+            rfd = ::syscall(__NR_io_uring_setup, 512u, &p);
+#endif
+            if (rfd < 0) {
+                p = io_uring_params{};
+                rfd = ::syscall(__NR_io_uring_setup, 512u, &p);
+            }
+        }
         if (rfd < 0) return false;
         fd = (int)rfd;
         entries = p.sq_entries;
@@ -104,6 +131,7 @@ struct DioRing {
         auto* cb = static_cast<uint8_t*>(cq_mmap);
         sq_tail  = reinterpret_cast<unsigned*>(sb + p.sq_off.tail);
         sq_mask  = reinterpret_cast<unsigned*>(sb + p.sq_off.ring_mask);
+        sq_flags = reinterpret_cast<unsigned*>(sb + p.sq_off.flags);
         sq_array = reinterpret_cast<unsigned*>(sb + p.sq_off.array);
         cq_head  = reinterpret_cast<unsigned*>(cb + p.cq_off.head);
         cq_tail  = reinterpret_cast<unsigned*>(cb + p.cq_off.tail);
@@ -143,12 +171,17 @@ struct DioRing {
             if (queued == 0) break;
             __atomic_store_n(sq_tail, tail, __ATOMIC_RELEASE);
 
-            unsigned to_submit = queued;
+            unsigned to_submit = sqpoll ? 0u : queued;
             unsigned got = 0;
             int err = RAD_OK;
             while (got < queued) {
+                unsigned eflags = IORING_ENTER_GETEVENTS;
+#if defined(IORING_SQ_NEED_WAKEUP) && defined(IORING_ENTER_SQ_WAKEUP)
+                if (sqpoll && (__atomic_load_n(sq_flags, __ATOMIC_ACQUIRE) & IORING_SQ_NEED_WAKEUP))
+                    eflags |= IORING_ENTER_SQ_WAKEUP;
+#endif
                 const long rc = ::syscall(__NR_io_uring_enter, fd, to_submit,
-                                          queued - got, IORING_ENTER_GETEVENTS,
+                                          queued - got, eflags,
                                           nullptr, (size_t)0);
                 if (rc < 0) {
                     if (errno == EINTR) continue;
@@ -506,6 +539,31 @@ int DirectFile::write_at(const void* src, int64_t off, int64_t bytes) {
     const int64_t want = std::max(old_size, off + bytes);
     if (size() > want && ::ftruncate(fd_, (off_t)want) != 0) return RAD_E_IO;
     return RAD_OK;
+}
+
+int DirectFile::disk_is_rotational(const char* path) {
+#if defined(__linux__)
+    if (!path || !path[0]) return -1;
+    struct stat st{};
+    if (::stat(path, &st) != 0) return -1;
+    char sys_path[128];
+    std::snprintf(sys_path, sizeof sys_path, "/sys/dev/block/%u:%u/queue/rotational",
+                  major(st.st_dev), minor(st.st_dev));
+    FILE* f = std::fopen(sys_path, "r");
+    if (!f) {
+        std::snprintf(sys_path, sizeof sys_path, "/sys/dev/block/%u:%u/../queue/rotational",
+                      major(st.st_dev), minor(st.st_dev));
+        f = std::fopen(sys_path, "r");
+    }
+    if (!f) return -1;
+    int v = -1;
+    if (std::fscanf(f, "%d", &v) != 1) v = -1;
+    std::fclose(f);
+    return (v == 0 || v == 1) ? v : -1;
+#else
+    (void)path;
+    return -1;
+#endif
 }
 
 }  /* namespace rad */

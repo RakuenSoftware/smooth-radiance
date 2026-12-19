@@ -11,6 +11,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 
 namespace rad {
 
@@ -22,7 +25,9 @@ enum class MemoryPressure : uint8_t {
 
 struct PsiSample {
     double         some_avg10 = 0.0;   /* /proc/pressure/memory `some avg10` (0..100) */
+    double         full_avg10 = 0.0;   /* /proc/pressure/memory `full avg10` (0..100) */
     int64_t        avail_bytes = -1;   /* /proc/meminfo `MemAvailable`, or -1 if unread */
+    int64_t        cma_free_b  = -1;   /* /proc/meminfo `CmaFree`, or -1 if unread */
     MemoryPressure level = MemoryPressure::None;
 };
 
@@ -53,12 +58,24 @@ public:
         return (end && end != a + 6) ? v : -1.0;
     }
 
-    /* Pure parser for `/proc/meminfo` `MemAvailable:` line; returns bytes or -1. */
-    static int64_t parse_mem_available_bytes(const char* text) {
-        if (!text) return -1;
-        const char* p = std::strstr(text, "MemAvailable:");
+    /* Pure parser for `/proc/pressure/memory` `full avg10=` content; returns >= 0.0 or -1.0. */
+    static double parse_psi_full_avg10(const char* text) {
+        if (!text) return -1.0;
+        const char* p = std::strstr(text, "full ");
+        if (!p) return -1.0;
+        const char* a = std::strstr(p, "avg10=");
+        if (!a) return -1.0;
+        char* end = nullptr;
+        const double v = std::strtod(a + 6, &end);
+        return (end && end != a + 6) ? v : -1.0;
+    }
+
+    /* Pure parser for `/proc/meminfo` `Key:` kB line; returns bytes or -1. */
+    static int64_t parse_meminfo_kb_key(const char* text, const char* key) {
+        if (!text || !key) return -1;
+        const char* p = std::strstr(text, key);
         if (!p) return -1;
-        p += 13;
+        p += std::strlen(key);
         while (*p == ' ' || *p == '\t') ++p;
         char* end = nullptr;
         const long long kb = std::strtoll(p, &end, 10);
@@ -66,12 +83,54 @@ public:
         return (int64_t)kb * 1024;
     }
 
-    MemoryPressure classify(double some_avg10, int64_t avail_bytes) const {
-        if ((some_avg10 >= cfg_.critical_avg10) ||
+    /* Pure parser for `/proc/meminfo` `MemAvailable:` line; returns bytes or -1. */
+    static int64_t parse_mem_available_bytes(const char* text) {
+        return parse_meminfo_kb_key(text, "MemAvailable:");
+    }
+
+    static int64_t parse_cma_free_bytes(const char* text) {
+        return parse_meminfo_kb_key(text, "CmaFree:");
+    }
+
+    /* Pure parser for `/proc/buddyinfo`: sums ready order >= 9 (>= 2 MiB) free blocks
+     * in bytes so callers avoid THP synchronous compaction stalls (Basalt memory_advise.cpp). */
+    static int64_t parse_buddyinfo_ready_2m_bytes(const char* text) {
+        if (!text) return 0;
+        int64_t total_2m = 0;
+        const char* p = text;
+        while (*p) {
+            const char* nl = std::strchr(p, '\n');
+            const size_t len = nl ? (size_t)(nl - p) : std::strlen(p);
+            const char* z = std::strstr(p, "zone ");
+            if (z && (size_t)(z - p) < len) {
+                /* Skip "zone <Name>" then parse up to 11 order counts (orders 0..10). */
+                const char* q = z + 5;
+                while ((size_t)(q - p) < len && (*q == ' ' || *q == '\t')) ++q;
+                while ((size_t)(q - p) < len && *q != ' ' && *q != '\t') ++q;
+                int order = 0;
+                while ((size_t)(q - p) < len && order < 16) {
+                    while ((size_t)(q - p) < len && (*q == ' ' || *q == '\t')) ++q;
+                    if ((size_t)(q - p) >= len) break;
+                    char* end = nullptr;
+                    const long long cnt = std::strtoll(q, &end, 10);
+                    if (!end || end == q) break;
+                    if (order >= 9 && cnt > 0) total_2m += cnt * (1LL << (order - 9));
+                    q = end;
+                    ++order;
+                }
+            }
+            if (!nl) break;
+            p = nl + 1;
+        }
+        return total_2m * (2LL << 20);
+    }
+
+    MemoryPressure classify(double some_avg10, int64_t avail_bytes, double full_avg10 = 0.0) const {
+        if ((some_avg10 >= cfg_.critical_avg10) || (full_avg10 >= 15.0) ||
             (avail_bytes >= 0 && avail_bytes < cfg_.critical_avail_b)) {
             return MemoryPressure::Critical;
         }
-        if ((some_avg10 >= cfg_.moderate_avg10) ||
+        if ((some_avg10 >= cfg_.moderate_avg10) || (full_avg10 >= 5.0) ||
             (avail_bytes >= 0 && avail_bytes < cfg_.moderate_avail_b)) {
             return MemoryPressure::Moderate;
         }
@@ -97,15 +156,21 @@ public:
             std::fclose(f);
             const double v = parse_psi_some_avg10(buf);
             if (v >= 0.0) s.some_avg10 = v;
+            const double fv = parse_psi_full_avg10(buf);
+            if (fv >= 0.0) s.full_avg10 = fv;
         }
         if (FILE* f = std::fopen("/proc/meminfo", "r")) {
             const size_t n = std::fread(buf, 1, sizeof(buf) - 1, f);
             buf[n] = '\0';
             std::fclose(f);
             s.avail_bytes = parse_mem_available_bytes(buf);
+            s.cma_free_b  = parse_cma_free_bytes(buf);
         }
 #endif
-        s.level = classify(s.some_avg10, s.avail_bytes);
+        s.level = classify(s.some_avg10, s.avail_bytes, s.full_avg10);
+#if defined(__GLIBC__)
+        if (s.level == MemoryPressure::Critical) ::malloc_trim(0);
+#endif
         last_ = s;
         return s;
     }
