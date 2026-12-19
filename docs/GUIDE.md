@@ -1,22 +1,19 @@
 # User & Operator Guide
 
-This guide covers installing, configuring, tuning, querying and operating Radiance. For multi-model fleet scheduling see [`docs/MULTIMODEL.md`](MULTIMODEL.md); for CLI tools see [`docs/TOOLS.md`](TOOLS.md); for Docker see [`docs/DOCKER.md`](DOCKER.md).
+This guide covers installing, configuring, tuning, querying and operating Radiance. For multi-model fleet scheduling see [`docs/MULTIMODEL.md`](MULTIMODEL.md); for CLI tools see [`docs/TOOLS.md`](TOOLS.md).
 
 ---
 
 ## 1. Install & Build
 
-### Docker (Recommended)
+### Bare-Metal APT Package (Recommended for SmoothLLM)
 
 ```sh
-docker pull stilldeadcode/radiance
-git clone https://codeberg.org/StillDeadcode/radiance.git
-cp -r radiance/deploy/compose ~/radiance-compose && cd ~/radiance-compose
-cp .env.example .env
-docker compose -f tp2.yaml up -d
+./scripts/build-deb.sh
+sudo apt install ./dist/smooth-radiance_*.deb
 ```
 
-See [`docs/DOCKER.md`](DOCKER.md) for standalone `docker run` flags, seccomp profiles and custom `GPU_TARGETS`.
+This installs binaries, plugins, recipes, and ABI headers under `/opt/radiance` with `/usr/bin` symlinks. Export `GPU_MAX_ALLOC_PERCENT=100` and `GPU_MAX_HEAP_SIZE=100` when serving so ROCm allows full VRAM allocations.
 
 ### From Source
 
@@ -41,7 +38,7 @@ When running directly from a build directory, point `RADIANCE_HOME` at the plugi
 export RADIANCE_HOME=$PWD/build/radiance_home
 ```
 
-> **ROCm 10.1 note:** LLVM 24's VOPD pairing is disabled by default for build determinism; the Docker image patches LLVM and enables `-DRAD_HIP_VOPD_REPEATABLE=ON`.
+> **ROCm 10.1 note:** LLVM 24's VOPD pairing is disabled by default for build determinism; pass `-DRAD_HIP_VOPD_REPEATABLE=ON` only with a patched LLVM 24.
 
 ---
 

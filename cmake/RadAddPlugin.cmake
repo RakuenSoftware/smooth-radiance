@@ -142,9 +142,8 @@ endfunction()
 # a pointer-keyed set. So two compiles can pair differently, giving different .text and speed.
 # LLVM 22 (ROCm 7.2) has no such cache and is repeatable.
 #
-# The docker image patches libLLVM to drop the cache after every fusion
-# (docker/llvm-vopd-pairing.patch) and sets RAD_HIP_VOPD_REPEATABLE=ON. Any other LLVM 24 gets VOPD
-# disabled, which costs 1.4 to 3.5% on the fp8 prefill tiles.
+# Unless RAD_HIP_VOPD_REPEATABLE=ON (for a patched LLVM 24), VOPD pairing is disabled on LLVM 24,
+# which costs 1.4 to 3.5% on the fp8 prefill tiles.
 function(rad_hip_repeatable tgt)
   if(CMAKE_HIP_COMPILER_ID STREQUAL "Clang" AND CMAKE_HIP_COMPILER_VERSION VERSION_GREATER_EQUAL 24
      AND NOT RAD_HIP_VOPD_REPEATABLE)

@@ -18,21 +18,48 @@ Support development on [Patreon](https://patreon.com/StillDeadCode).
 
 ---
 
-## Quick Start (Docker)
+## Quick Start (Bare-Metal APT Package for SmoothLLM)
 
-The host needs Docker and an `amdgpu` kernel driver supporting ROCm 10.1 (no host ROCm install required). Enable **Above 4G Decoding** and **Resizable BAR** in firmware for full performance.
+Smooth Radiance is packaged as a bare-metal Debian/Ubuntu `.deb` package (`smooth-radiance`) for ingestion by SmoothLLM—no Docker required.
 
-The [`stilldeadcode/radiance`](https://hub.docker.com/r/stilldeadcode/radiance) image bundles kernels for `gfx1201`, `gfx12-generic`, `gfx11-generic`, `gfx1150` and `gfx1151`:
+The host needs an `amdgpu` kernel driver and ROCm installed under `/opt/rocm` (or `ROCM_PATH`). Enable **Above 4G Decoding** and **Resizable BAR** in firmware for full performance.
+
+### Build the `.deb` Package
+
+Install the build dependencies on Debian/Ubuntu:
 
 ```sh
-docker pull stilldeadcode/radiance
-git clone https://codeberg.org/StillDeadcode/radiance.git
-cp -r radiance/deploy/compose ~/radiance-compose && cd ~/radiance-compose
-cp .env.example .env                 # set RADIANCE_MODELS, RADIANCE_API_KEY, device GIDs
-docker compose -f tp2.yaml up -d     # tp1.yaml for 1 card, tp2.yaml for 2, tp4.yaml for 4
+sudo apt-get update
+sudo apt-get install -y dpkg-dev debhelper cmake ninja-build pkg-config g++ gawk \
+  libavformat-dev libavcodec-dev libavutil-dev libswscale-dev libswresample-dev \
+  libopenblas-dev
 ```
 
-Each compose file serves multiple models behind one port, loading and swapping them on demand ([`docs/MULTIMODEL.md`](docs/MULTIMODEL.md)). Edit the matching `tp*.radiance.yaml` to keep only the models you have. See [`docs/DOCKER.md`](docs/DOCKER.md) for standalone `docker run` and custom `docker/build.sh` targets.
+Build the package (defaults to `gfx1100` for dual RX 7900 XTX):
+
+```sh
+git clone https://github.com/RakuenSoftware/smooth-radiance.git && cd smooth-radiance
+./scripts/build-deb.sh                                   # gfx1100 (RX 7900 XTX)
+./scripts/build-deb.sh --preset smoothllm-gfx1100-gfx906 # RX 7900 XTX + MI50
+./scripts/build-deb.sh --targets auto                    # detect attached GPUs
+./scripts/build-deb.sh --no-hip                          # CPU host backend only
+```
+
+Or invoke `dpkg-buildpackage` directly:
+
+```sh
+RAD_GPU_TARGETS="gfx1100" dpkg-buildpackage -us -uc -b
+```
+
+Install the resulting `.deb`:
+
+```sh
+sudo apt install ./dist/smooth-radiance_*.deb
+```
+
+The package installs binaries, plugins, recipes, and ABI headers under `/opt/radiance` and symlinks all CLI binaries (`radiance`, `rad-convert`, `rad-info`, `rad-kbench`, `rad-tune`, `rad-sidecar`, `rad-schemas`, `rad-tokcheck`, `rad-yaml`, `rad-export`) into `/usr/bin`.
+
+> **GPU memory environment:** When launching `radiance` bare-metal (or from SmoothLLM), export `GPU_MAX_ALLOC_PERCENT=100` and `GPU_MAX_HEAP_SIZE=100` so ROCm allows allocations up to full VRAM.
 
 Send a request or open the web dashboard at `http://localhost:8000/`:
 
@@ -129,8 +156,9 @@ build/bin/rad-convert /srv/models/hf/google/gemma-4-31B-it -o gemma4-31b-q8-df.r
   --set quantization_config.quant_method=compressed-tensors \
   --draft-model /srv/models/hf/z-lab/gemma-4-31B-it-DFlash
 
-# Inside Docker (recipes live in /opt/radiance/share/radiance/recipes/)
-docker run --rm -v /srv/models:/models --entrypoint rad-convert stilldeadcode/radiance ...
+# Installed via APT (recipes live in /opt/radiance/share/radiance/recipes/)
+rad-convert /srv/models/hf/google/gemma-4-31B-it -o gemma4-31b-q8-df.rad \
+  --recipe /opt/radiance/share/radiance/recipes/gemma4-31b-dense-bf16-q8-df.recipe
 ```
 
 See [`docs/TOOLS.md`](docs/TOOLS.md) for all `rad-convert`, `rad-sidecar`, `rad-info`, `rad-kbench` and `rad-tune` options.
@@ -154,7 +182,6 @@ ctest --preset full   # host + gpu + out-of-tree plugin rebuild (oot)
 |---|---|
 | [`docs/GUIDE.md`](docs/GUIDE.md) | Configuration keys, memory/TP/context/speculation tuning, HTTP & WS API reference, operations |
 | [`docs/MULTIMODEL.md`](docs/MULTIMODEL.md) | Multi-model fleet serving, parking/eviction, pools, hot reload |
-| [`docs/DOCKER.md`](docs/DOCKER.md) | Docker image, compose files, `docker run` flags, custom builds |
 | [`docs/PREPARING_YOUR_RIG.md`](docs/PREPARING_YOUR_RIG.md) | Bare-metal setup guide for a multi-GPU AMD Linux host |
 | [`docs/TOOLS.md`](docs/TOOLS.md) | CLI tools (`rad-convert`, `rad-info`, `rad-kbench`, `rad-tune`, `rad-sidecar`, `rad-yaml`, etc.) and recipe syntax |
 | [`docs/ARCHITECTURES.md`](docs/ARCHITECTURES.md) | Supported model plugins, geometry and per-family notes |
@@ -174,4 +201,4 @@ ctest --preset full   # host + gpu + out-of-tree plugin rebuild (oot)
 
 ## License
 
-[Apache-2.0](LICENSE), copyright Deadcode and the radiance contributors. Keep [`NOTICE`](NOTICE) with any copy or derivative. Model weights retain their respective upstream licenses. The Docker image includes third-party libraries under their own licenses (listed in `/usr/share/doc/THIRD-PARTY` inside the image).
+[Apache-2.0](LICENSE), copyright Deadcode and the radiance contributors. Keep [`NOTICE`](NOTICE) with any copy or derivative. Model weights retain their respective upstream licenses.
