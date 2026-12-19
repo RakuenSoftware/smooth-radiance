@@ -25,6 +25,18 @@ inline int64_t gather_row() { return kSlot; }
 /* step l's first row in keys and in gath */
 inline int64_t step_row(int64_t l, int64_t wseqs) { return l * wseqs; }
 
+/* Exact Layer-20 prompt skip (Basalt): after the compressor layer (layer 20), layers 20..39
+ * attend only to each token's local sliding window (127 prior tokens) plus compressed latents.
+ * Any prompt token strictly before `n_tokens - (remaining_layers * (window - 1) + window)`
+ * cannot influence the final token's logits past the compressor layer, so prefill can drop
+ * [0, skip_start) with bitwise-identical final logits. Returns 0 when nothing can be skipped. */
+inline int64_t prompt_skip_start(int64_t n_tokens, int64_t remaining_layers = 20,
+                                 int64_t window = 128) {
+    if (n_tokens <= 0 || remaining_layers <= 0 || window <= 1) return 0;
+    const int64_t keep = remaining_layers * (window - 1) + window;
+    return n_tokens > keep ? (n_tokens - keep) : 0;
+}
+
 }  // namespace ds41walk
 
 #endif

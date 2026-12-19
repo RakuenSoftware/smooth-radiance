@@ -1340,6 +1340,32 @@ struct Config {
     std::string prefix_cache_disk_dir;
     int64_t prefix_cache_disk_mib       = 0;
     int64_t prefix_cache_disk_queue_mib = 256;
+    /* --prefix-cache-eviction lru|value: Basalt-style value scoring ((1+hits)/(1+idle_h))*tok/MiB
+     * vs pure LRU. */
+    std::string prefix_cache_eviction = "lru";
+    /* --mtp-window N: cap MTP drafter attention to the most recent N KV tokens (0 = unlimited). */
+    int64_t mtp_window = 0;
+    /* --draft-vocab N: restrict drafter LM head to top N vocab tokens (0 = full vocab). */
+    int64_t draft_vocab = 0;
+    /* --relaxed-drafting P: opt-in lossy speculative acceptance under sampling (T > 0, no
+     * grammar/logit_bias): accept draft if target probability p(d) >= P (0 = exact). */
+    double relaxed_drafting = 0.0;
+    /* --route-prior LAMBDA / --route-tail-skip R: opt-in lossy MoE routing under heavy spill. */
+    double  route_prior = 0.0;
+    int64_t route_tail_skip = 0;
+    /* --script-filter off|auto|ban-cjk|ban-latin: zero-cost-unhit script leakage guard. */
+    std::string script_filter = "off";
+    /* Thinking guardrails: separate thinking temperature (-1 = request temp), max fenced code
+     * blocks inside <think> (0 = off), and force tool call if a second <think> reopens. */
+    double  thinking_temperature = -1.0;
+    int64_t thinking_max_codeblocks = 0;
+    bool    force_call_on_reopen = false;
+    /* --grammar-draft-prune off|on: prune grammar-disallowed drafts & inject forced tokens. */
+    bool    grammar_draft_prune = true;
+    /* --swap-preempt off|on: save preempted KV+GDN state to RAM instead of recomputing. */
+    bool    swap_preempt = false;
+    /* --vision-dynamic: borrow vision encoder VRAM from elastic expert slab on demand. */
+    bool    vision_dynamic = false;
 
     /* Disaggregated prefill (docs/DISAGG.md): two engines of one model on disjoint cards, one
      * computing prompts and one generating, the computed prefix crossing in pinned host memory.

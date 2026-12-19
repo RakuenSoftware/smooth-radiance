@@ -3,7 +3,14 @@
 
 #include "mem/ckpt_store.h"
 #include "mem/disk_store.h"
+#include "mem/prefix.h"
 #include "mem/psi_guard.h"
+#include "sample/accept.h"
+#include "sample/grammar_draft.h"
+#include "sample/script_guard.h"
+#include "sample/vhead_screen.h"
+#include "sched/step_cost.h"
+#include "../arch/deepseek41/ds41_walk_geom.h"
 
 #include <cstdio>
 #include <cstring>
@@ -177,6 +184,141 @@ TEST(psi_memory_guard_parses_and_classifies) {
     CHECK(guard.classify(0.0, 1500LL << 20) == MemoryPressure::Moderate);
     CHECK(guard.classify(40.0, 8LL << 30) == MemoryPressure::Critical);
     CHECK(guard.classify(0.0, 512LL << 20) == MemoryPressure::Critical);
+}
+
+TEST(step_cost_moe_unique_experts_sublinear) {
+    StepCost lin(0.2);
+    StepCost moe(0.2);
+    moe.set_moe(128, 8);
+    CHECK(std::fabs(moe.cost(1) - 1.0) < 1e-9);
+    CHECK(std::fabs(lin.cost(1) - 1.0) < 1e-9);
+    /* At R=16, unique experts U(16) = 128*(1 - (120/128)^16) ~ 82.5 << 16*8 = 128,
+     * so MoE sublinear prior must be strictly below the linear prior. */
+    CHECK(moe.cost(16) < lin.cost(16));
+    CHECK(moe.cost(16) > moe.cost(1));
+}
+
+TEST(prefix_cache_eviction_score_prefers_high_hits_and_tokens) {
+    const uint64_t one_hour = 3600ull * 1000000000ull;
+    const double hot  = PrefixCache::eviction_score(10, 0, 2048, 1 << 20);
+    const double cold = PrefixCache::eviction_score(0, 5 * one_hour, 256, 1 << 20);
+    CHECK(hot > cold * 10.0);
+}
+
+TEST(ds41_prompt_skip_start_exact_bounds) {
+    CHECK_EQ(ds41walk::prompt_skip_start(2668, 20, 128), 0ll);
+    CHECK_EQ(ds41walk::prompt_skip_start(8192, 20, 128), 8192ll - (20ll * 127ll + 128ll));
+}
+
+TEST(accept_relaxed_accepts_high_prob_and_matches_exact_at_zero) {
+    const int32_t draft[4]  = { 10, 20, 30, 40 };
+    const int32_t target[5] = { 10, 99, 30, 40, 50 };
+    const float   probs[4]  = { 0.9f, 0.55f, 0.8f, 0.2f };
+    int32_t out[5] = {};
+    int32_t n_acc = 0;
+    /* Exact (threshold = 0): rejects at k=1 (20 != 99). */
+    CHECK_EQ(accept_relaxed(draft, 4, target, probs, 0.0f, out, &n_acc), RAD_OK);
+    CHECK_EQ(n_acc, 1);
+    CHECK_EQ(out[0], 10);
+    CHECK_EQ(out[1], 99);
+    /* Relaxed (threshold = 0.5): accepts k=1 because probs[1]=0.55 >= 0.5, then k=2, k=3 match! */
+    CHECK_EQ(accept_relaxed(draft, 4, target, probs, 0.5f, out, &n_acc), RAD_OK);
+    CHECK_EQ(n_acc, 4);
+    CHECK_EQ(out[1], 20);
+    CHECK_EQ(out[4], 50);
+}
+
+TEST(script_guard_and_thinking_guard) {
+    ScriptVocab sv;
+    sv.build({ "hello", "世界", "```", "code", "123" });
+    const uint8_t ban = ScriptVocab::banned_mask(ScriptFilterMode::Auto, "Write a Python script");
+    CHECK_EQ(ban, (uint8_t)kScriptCjk);
+    CHECK(!sv.is_disallowed(0, ban, false));
+    CHECK( sv.is_disallowed(1, ban, false));
+    /* BanLatin is suspended inside code spans/fences. */
+    CHECK( sv.is_disallowed(3, kScriptLatin, false));
+    CHECK(!sv.is_disallowed(3, kScriptLatin, true));
+
+    ThinkingGuard tg;
+    tg.thinking_temperature = 0.6;
+    tg.max_codeblocks = 1;
+    tg.force_call_on_reopen = true;
+    tg.tools_offered = true;
+    CHECK(std::fabs(tg.effective_temperature(0.2) - 0.2) < 1e-9);
+    tg.on_think_open();
+    CHECK(std::fabs(tg.effective_temperature(0.2) - 0.6) < 1e-9);
+    tg.on_text_piece("```python\nx=1\n```");
+    CHECK(tg.want_exit_think);
+    tg.on_think_close();
+    CHECK(!tg.want_force_tool);
+    tg.on_think_open();
+    CHECK(tg.want_force_tool);
+}
+
+TEST(grammar_draft_prune_and_extend) {
+    /* Suppose grammar allows sequence [1, 2], then forces deterministic [3, 4], then stops. */
+    const int32_t draft[4] = { 1, 2, 99, 100 };
+    int step = 0;
+    int32_t out[6] = {};
+    const auto res = grammar_prune_and_extend(
+        draft, 4, 6, 4,
+        [&](int32_t tok) { return (step == 0 && tok == 1) || (step == 1 && tok == 2); },
+        [&]() -> int32_t { return step == 2 ? 3 : (step == 3 ? 4 : -1); },
+        [&](int32_t) { ++step; },
+        out);
+    CHECK_EQ(res.n_kept, 2);
+    CHECK_EQ(res.n_forced, 2);
+    CHECK_EQ(res.n_total, 4);
+    CHECK_EQ(out[0], 1);
+    CHECK_EQ(out[1], 2);
+    CHECK_EQ(out[2], 3);
+    CHECK_EQ(out[3], 4);
+}
+
+TEST(bitplane_vhead_screen_is_100pct_lossless_topk) {
+    const int64_t V = 4096, K = 64;
+    std::vector<int8_t> W((size_t)(V * K));
+    std::vector<float>  S((size_t)V);
+    std::vector<float>  x((size_t)K);
+    uint64_t rng = 0x9E3779B97F4A7C15ull;
+    auto nxt = [&]() -> uint32_t {
+        rng = rng * 6364136223846793005ull + 1442695040888963407ull;
+        return (uint32_t)(rng >> 33);
+    };
+    for (int64_t i = 0; i < V * K; ++i) W[(size_t)i] = (int8_t)((int)(nxt() % 255u) - 127);
+    for (int64_t v = 0; v < V; ++v) S[(size_t)v] = 0.01f + 0.005f * (float)(nxt() % 100u) / 100.0f;
+    for (int64_t k = 0; k < K; ++k) x[(size_t)k] = ((float)(nxt() % 2001u) - 1000.0f) / 1000.0f;
+    /* Plant one clear high-scoring row so Stage 2 prunes almost all rows. */
+    for (int64_t k = 0; k < K; ++k) W[(size_t)(777 * K + k)] = (x[(size_t)k] >= 0.0f) ? 120 : -120;
+
+    BitPlaneVHead vh;
+    vh.pack(W.data(), S.data(), V, K);
+
+    /* Dense exact reference. */
+    std::vector<BitPlaneVHead::TopEntry> ref((size_t)V);
+    for (int64_t v = 0; v < V; ++v) {
+        double acc = 0.0;
+        for (int64_t k = 0; k < K; ++k) acc += (double)W[(size_t)(v * K + k)] * (double)x[(size_t)k];
+        ref[(size_t)v] = { (int32_t)v, (float)(acc * (double)S[(size_t)v]) };
+    }
+    std::sort(ref.begin(), ref.end(), [](const auto& a, const auto& b) {
+        return a.logit != b.logit ? a.logit > b.logit : a.id < b.id;
+    });
+
+    int64_t n_s2_top1 = 0, n_s2_top20 = 0;
+    const auto top1  = vh.screen_topk(x.data(), 1, &n_s2_top1);
+    const auto top20 = vh.screen_topk(x.data(), 20, &n_s2_top20);
+    CHECK_EQ(top1.size(), 1u);
+    CHECK_EQ(top1[0].id, ref[0].id);
+    CHECK(std::fabs(top1[0].logit - ref[0].logit) < 1e-4f);
+    CHECK(n_s2_top1 < 16);   /* pruned > 99.6% of rows! */
+
+    CHECK_EQ(top20.size(), 20u);
+    for (int i = 0; i < 20; ++i) {
+        CHECK_EQ(top20[(size_t)i].id, ref[(size_t)i].id);
+        CHECK(std::fabs(top20[(size_t)i].logit - ref[(size_t)i].logit) < 1e-4f);
+    }
+    CHECK(n_s2_top20 < V / 2);
 }
 
 }  /* namespace */

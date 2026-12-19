@@ -268,6 +268,9 @@ int Engine::configure_kv() {
         /* An entry's blocks, one group per block: a cached group whose blocks are shorter than
          * the entry appears once for each of its blocks (PrefixCache::entry_groups). */
         const std::vector<int32_t>& cg = ranks_[0]->prefix.entry_groups();
+        if (cfg_.prefix_cache_eviction == "value") {
+            for (auto& r : ranks_) r->prefix.set_eviction_policy(PrefixCache::EvictionPolicy::Value);
+        }
         /* One slot holds the whole engine's entry: the groups every rank holds alike
          * (rad_kv_group_replicated) once, at the front, then every rank's own shard in its own
          * window. Shards can differ or be empty (uneven heads, rad_kv_group_zero). The layout is

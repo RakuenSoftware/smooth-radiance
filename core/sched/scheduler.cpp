@@ -2948,6 +2948,24 @@ const RadBatch* Scheduler::step(int* status) {
         int64_t ckpt = -1;
         int64_t want;
         if (prefill && hold_prefill) { ++held_prefill_; ++i; continue; }
+        /* Basalt-style BYIELD skip-ahead: if a long chunked prefill has a shorter running
+         * prefill behind it (<= half its remaining prompt), yield up to 2 steps so the
+         * short interactive request gets its first token immediately without starving the long one. */
+        if (prefill && s.prefill_yields < 2) {
+            const int64_t my_rem = target - r.n_computed;
+            bool shorter_behind = false;
+            for (size_t j = i + 1; j < running_.size(); ++j) {
+                const SchedReq& o = *reqs_[(size_t)running_[j]];
+                if (!o.req || !o.running) continue;
+                const int64_t o_rem = o.seq_len() - o.req->n_computed;
+                if (o_rem > 0 && o_rem * 2 <= my_rem) { shorter_behind = true; break; }
+            }
+            if (shorter_behind) {
+                ++s.prefill_yields;
+                ++i;
+                continue;
+            }
+        }
         if (prefill) {
             const int64_t shares = share_step ? behind_pf + (admit_waits ? 1 : 0) : 0;
             const int64_t mixed_target_shares = mixed_target_active_ ? behind_pf + mixed_target_waits : 0;
