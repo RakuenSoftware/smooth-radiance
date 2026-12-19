@@ -1333,6 +1333,13 @@ struct Config {
      * from (then unlinked) at the next start, so a restart keeps the cache. Empty is off. Nothing
      * touches it while the server runs (PrefixCache::save). */
     std::string prefix_cache_save;
+    /* Runtime content-addressed NVMe disk tier beneath the host prefix cache (KvDiskStore).
+     * Evicted host KV blocks spill asynchronously to `prefix_cache_disk_dir` up to
+     * `prefix_cache_disk_mib` MiB, bounded by `prefix_cache_disk_queue_mib` MiB of write-queue RAM
+     * and a 4 GiB volume free-space floor. Empty dir or 0 MiB disables it. */
+    std::string prefix_cache_disk_dir;
+    int64_t prefix_cache_disk_mib       = 0;
+    int64_t prefix_cache_disk_queue_mib = 256;
 
     /* Disaggregated prefill (docs/DISAGG.md): two engines of one model on disjoint cards, one
      * computing prompts and one generating, the computed prefix crossing in pinned host memory.

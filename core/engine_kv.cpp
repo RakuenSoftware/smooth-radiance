@@ -299,6 +299,9 @@ int Engine::configure_kv() {
             tc.ckpt_bytes      = ck_slot_bytes;
             tc.ckpt_slots      = ck_store_.capacity();
             tc.block_tokens    = ranks_[0]->prefix.block_size();
+            tc.disk_dir             = cfg_.prefix_cache_disk_dir;
+            tc.disk_cap_bytes       = cfg_.prefix_cache_disk_mib << 20;
+            tc.disk_queue_cap_bytes = cfg_.prefix_cache_disk_queue_mib << 20;
 
             /* Policy on rank 0 (a session is not sharded); every rank moves its own shard. */
             IdleTiers& T = ranks_[0]->tiers;

@@ -48,9 +48,11 @@
  * be planned again or be erased until the engine reports the job.
  */
 #pragma once
+#include "mem/disk_store.h"
 #include "mem/hostarena.h"
 #include "mem/kv.h"
 #include "mem/prefix.h"
+#include "mem/psi_guard.h"
 #include "rad_core.h"
 
 #include <atomic>
@@ -108,11 +110,23 @@ public:
         /* Tokens one entry covers (the cache's block size), for the report and the warning when
          * the tier cannot hold a conversation. */
         int64_t block_tokens    = 0;
+        /* Optional runtime NVMe disk tier beneath HostArena (Basalt-style content-addressed spill). */
+        std::string disk_dir;
+        int64_t     disk_cap_bytes       = 0;
+        int64_t     disk_queue_cap_bytes = 256LL << 20;
+        int64_t     disk_min_free_bytes  = 4LL << 30;
     };
 
     int  configure(const Config& c);
     void close();
     bool host_on() const { return cfg_.host_cap_bytes > 0 && arena_.enabled(); }
+    bool disk_on() const { return disk_.enabled(); }
+    KvDiskStore& disk() { return disk_; }
+    const KvDiskStore& disk() const { return disk_; }
+    PsiMemoryGuard& psi_guard() { return psi_; }
+    bool restore_from_disk(const BlockHash& key, void* dst, int64_t bytes) {
+        return disk_.enabled() && disk_.get(KvDiskStore::Kind::KvBlock, key, dst, bytes);
+    }
     std::string report() const;
 
     /* PrefixCache published this entry with these blocks. A record without a host copy is queued
@@ -410,6 +424,8 @@ private:
 
     Config   cfg_;
     HostArena arena_;
+    KvDiskStore disk_;
+    PsiMemoryGuard psi_;
     std::unordered_map<BlockHash, Rec, BlockHashHash> recs_;
     /* Host-only records by value, begin() least valuable (LruOrder). Keyed by the clock, not
      * arrival order: a record arrives when its VRAM copy goes, which says nothing about its last

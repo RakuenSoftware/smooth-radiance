@@ -58,10 +58,24 @@ int IdleTiers::configure(const Config& c) {
             report_ += buf;
         }
     }
+    if (!cfg_.disk_dir.empty() && cfg_.disk_cap_bytes > 0) {
+        KvDiskStore::Config dc{};
+        dc.dir = cfg_.disk_dir;
+        dc.cap_bytes = cfg_.disk_cap_bytes;
+        dc.queue_cap_bytes = cfg_.disk_queue_cap_bytes;
+        dc.min_free_bytes = cfg_.disk_min_free_bytes;
+        RAD_TRY(disk_.open(dc));
+        std::snprintf(buf, sizeof buf,
+                      "\nkv tiers: disk spill tier active at %s (cap %s, async queue %s)",
+                      cfg_.disk_dir.c_str(), humanb(cfg_.disk_cap_bytes).c_str(),
+                      humanb(cfg_.disk_queue_cap_bytes).c_str());
+        report_ += buf;
+    }
     return RAD_OK;
 }
 
 void IdleTiers::close() {
+    disk_.close();
     std::lock_guard lk(mu_);
     reset();
 }
@@ -489,6 +503,37 @@ void IdleTiers::plan(int budget, std::vector<TierJob>* out) {
     } else {
         room_.clear();
     }
+
+    /* Proactive host RAM shedding under Linux PSI memory pressure (Basalt-style):
+     * when host memory is tight, spill cold unpinned host entries to the NVMe disk tier
+     * (if configured) and release host arena slots before the OS OOM killer intervenes. */
+    if (k < budget && it != host_lru_.end()) {
+        const MemoryPressure mp = psi_.poll().level;
+        int64_t psi_want = 0;
+        if (mp == MemoryPressure::Critical) {
+            psi_want = budget - k;
+        } else if (mp == MemoryPressure::Moderate &&
+                   arena_.used_slots() * 2 > arena_.capacity()) {
+            psi_want = std::max<int64_t>(1, (budget - k) / 2);
+        }
+        int64_t shed = 0;
+        for (; shed < psi_want && it != host_lru_.end();) {
+            auto ri = recs_.find(it->second);
+            if (ri == recs_.end()) { it = host_lru_.erase(it); continue; }
+            Rec& r = ri->second;
+            if (arena_.is_pinned(r.host_slot)) { ++it; continue; }
+            ++it;
+            TierJob j;
+            j.kind = TierJob::Kind::DropHost;
+            j.key = ri->first;
+            j.host_slot = r.host_slot;
+            j.bytes = cfg_.entry_bytes;
+            unlist(r);
+            r.pending = true;
+            out->push_back(std::move(j));
+            ++shed;
+        }
+    }
 }
 
 void IdleTiers::expired(uint64_t cutoff_ns, size_t max, std::vector<BlockHash>* out) const {
@@ -602,6 +647,10 @@ void IdleTiers::report(const TierJob& job, bool ok, uint64_t now_ns) {
             return;
 
         case TierJob::Kind::DropHost:
+            if (disk_.enabled() && r.host_slot >= 0 && cfg_.entry_bytes > 0) {
+                if (const void* p = arena_.at(r.host_slot))
+                    disk_.put_async(KvDiskStore::Kind::KvBlock, job.key, p, cfg_.entry_bytes);
+            }
             free_host(r);
             ++stats_.host_drops;
             recs_.erase(it);

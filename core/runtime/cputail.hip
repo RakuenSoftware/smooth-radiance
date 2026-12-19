@@ -47,7 +47,8 @@ __global__ __launch_bounds__(kPostThreads) void ct_post_k(
     rad::CtCtl* ctl, int layer, int wq0, int wq1, int wmax) {
     __shared__ int s_sorted[rad::kCtMaxSlots];
     __shared__ int s_w[33];
-    __shared__ int s_ok, s_skip;
+    __shared__ int s_hist[rad::kCtMaxRows + 1];
+    __shared__ int s_ok, s_skip, s_cutoff, s_rem, s_eff_cap;
     const int tid = threadIdx.x;
     /* Skip offloading if the tail is dead or a prior timed-out mailbox is still in flight on the
      * CPU workers; never overwrite `box` until `*done == ctl->ctr` is observed with acquire. */
@@ -81,7 +82,52 @@ __global__ __launch_bounds__(kPostThreads) void ct_post_k(
     if (!s_ok) host = 0;
     int n_host = 0;
     const int hpos = ct_scan(host, s_w, &n_host);
-    const int eff = host && hpos < cap && hpos < rad::kCtMaxJobs;
+    /* Dynamic PCIe-vs-CPU expert split: done[1..4] holds Q16 bus_share (0..65536) per batch
+     * regime (0 = off / use static `cap`). */
+    if (tid == 0) {
+        int ec = cap < rad::kCtMaxJobs ? cap : rad::kCtMaxJobs;
+        if (ec < 0) ec = 0;
+        const int reg = rad::ct_regime_for_rows(rows);
+        const uint32_t share_q16 = __hip_atomic_load(&done[1 + reg], __ATOMIC_RELAXED,
+                                                     __HIP_MEMORY_SCOPE_SYSTEM);
+        if (share_q16 > 0u && share_q16 <= 65536u && n_host > 0) {
+            const int dyn_cap = (int)(((uint64_t)n_host * (65536u - share_q16) + 32768u) >> 16);
+            if (dyn_cap < ec) ec = dyn_cap;
+        }
+        s_eff_cap = ec;
+    }
+    if (tid <= rad::kCtMaxRows) s_hist[tid] = 0;
+    __syncthreads();
+    const int eff_cap = s_eff_cap;
+    int eff = 0;
+    if (n_host <= eff_cap) {
+        eff = host && hpos < eff_cap;
+    } else if (eff_cap > 0) {
+        /* Token-multiplicity selection: offload the `eff_cap` host experts with the LOWEST
+         * token multiplicity `cnt` to the CPU, leaving high-multiplicity experts for the GPU
+         * where one PCIe transfer amortizes across many tokens. */
+        const int c = host ? (cnt < rad::kCtMaxRows ? cnt : rad::kCtMaxRows) : 0;
+        if (host) atomicAdd(&s_hist[c], 1);
+        __syncthreads();
+        if (tid == 0) {
+            int cum = 0, cut = rad::kCtMaxRows + 1, rem = 0;
+            for (int b = 1; b <= rad::kCtMaxRows; ++b) {
+                if (cum + s_hist[b] > eff_cap) {
+                    cut = b;
+                    rem = eff_cap - cum;
+                    break;
+                }
+                cum += s_hist[b];
+            }
+            s_cutoff = cut;
+            s_rem = rem;
+        }
+        __syncthreads();
+        const int cut = s_cutoff, rem = s_rem;
+        int cut_tot = 0;
+        const int cut_pos = ct_scan((host && c == cut) ? 1 : 0, s_w, &cut_tot);
+        eff = host && (c < cut || (c == cut && cut_pos < rem));
+    }
     int nj = 0, nl = 0, row0 = c0, lpos = 0;
     const int j = ct_scan(eff, s_w, &nj);
     if (check) {

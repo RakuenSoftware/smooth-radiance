@@ -643,7 +643,13 @@ void ct_worker(CtState& x, int id) {
                 const int64_t fc = x.wq[x.jobs[j].cls & 1];
                 x.bytes_tot += (uint64_t)(2 * fc * n_embd + (int64_t)n_embd * fc) * 33 / 32;
             }
-            x.busy_us += (double)(t1 - t0) * 1e-3;
+            const double layer_us = (double)(t1 - t0) * 1e-3;
+            x.busy_us += layer_us;
+            if (x.dynamic_split && x.done) {
+                const int reg = ct_regime_for_rows(x.rows);
+                const uint32_t q16 = x.split.observe(reg, layer_us);
+                __atomic_store_n(&x.done[1 + reg], q16, __ATOMIC_RELAXED);
+            }
             if (t1 - x.last_log_ns > 20000000000ull) {
                 x.last_log_ns = t1;
                 const double rel = x.hst->sum_r2 > 0 ? std::sqrt(x.hst->sum_d2 / x.hst->sum_r2) : 0;
@@ -681,6 +687,8 @@ void Ctx::ct_open(const uint64_t* lo, const uint64_t* hi, int n) {
     x->rank = rank_;
     x->nthr = std::clamp(env_int("RADIANCE_CPU_TAIL_THREADS", 7), 1, 32);
     x->cap = std::clamp(env_int("RADIANCE_CPU_TAIL_MAX", kCtMaxJobs), 0, kCtMaxJobs);
+    const bool user_fixed_cap = std::getenv("RADIANCE_CPU_TAIL_MAX") != nullptr;
+    x->dynamic_split = env_int("RADIANCE_CPU_TAIL_DYNAMIC", user_fixed_cap ? 0 : 1) != 0;
     x->check = env_int("RADIANCE_CPU_TAIL_CHECK", 0) != 0;
     x->idle_ns = (uint64_t)std::max(1, env_int("RADIANCE_CPU_TAIL_IDLE_MS", 50)) * 1000000ull;
     x->stall_layer = env_int("RADIANCE_CPU_TAIL_TEST_STALL", -1);
@@ -717,6 +725,10 @@ void Ctx::ct_open(const uint64_t* lo, const uint64_t* hi, int n) {
     }
     std::memset((void*)x->box, 0, sizeof(CtBox));
     std::memset(x->done, 0, 64);
+    if (x->dynamic_split) {
+        for (int r = 0; r < CtSplitController::kRegimes; ++r)
+            x->done[1 + r] = x->split.share_q16(r);
+    }
     std::memset(x->plane, 0, (size_t)kCtMaxSlots * kCtMaxEmbd * 2);
     std::memset((void*)x->maps, 0, (size_t)kCtMaxLayers * kCtMaxNe * 4 * 8);
     std::memset((void*)x->hst, 0, sizeof(CtStats));

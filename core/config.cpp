@@ -916,6 +916,19 @@ const std::vector<ConfigOpt>& config_opts() {
                 "                                    layout match, then delete it. Nothing is written while\n"
                 "                                    serving. Needs --prefix-cache-mib",
                 &Config::prefix_cache_save, "off"),
+        opt_str("--prefix-cache-disk-dir", "DIR",
+                "content-addressed NVMe disk tier directory for evicted host\n"
+                "                                    KV blocks (deduplicated, per-1 MiB checksummed, async\n"
+                "                                    writer with queue-hit reads). Needs --prefix-cache-disk-mib",
+                &Config::prefix_cache_disk_dir, "off"),
+        opt_int_z("--prefix-cache-disk-mib", "N",
+                "capacity in MiB of the runtime NVMe prefix cache disk tier\n"
+                "                                    (0 is off; keeps a 4 GiB volume free-space floor)",
+                &Config::prefix_cache_disk_mib, 0, INT32_MAX, "0 (off)"),
+        opt_int_z("--prefix-cache-disk-queue-mib", "N",
+                "RAM cap in MiB for the async NVMe prefix cache write queue\n"
+                "                                    (default 256)",
+                &Config::prefix_cache_disk_queue_mib, 0, INT32_MAX, "256"),
         opt_str("--prefill-model", "NAME",
                 "disaggregated prefill: prompts of this model are computed by\n"
                 "                                    the model NAME (the same container on other cards) and\n"

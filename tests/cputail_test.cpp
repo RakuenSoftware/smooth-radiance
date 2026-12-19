@@ -648,4 +648,55 @@ TEST(the_pool_handles_int8_min_weights_without_sign_flip) {
     CHECK(rel < 1e-2);
 }
 
+TEST(ct_select_host_experts_prefers_lowest_multiplicity) {
+    /* Experts 0..7: host flags and token counts. High-multiplicity experts (cnt=8, cnt=5)
+     * should stay on the GPU when cap=3, while cnt=1 and the first cnt=2 go to the CPU. */
+    const int32_t cnt[8]    = { 8, 5, 2, 1, 2, 1, 4, 3 };
+    const uint8_t is_host[8] = { 1, 1, 1, 1, 1, 0, 1, 1 };
+    uint8_t eff[8] = {};
+    const int sel = ct_select_host_experts(cnt, is_host, 8, 3, eff);
+    CHECK_EQ(sel, 3);
+    /* Selected: expert 3 (cnt=1), expert 2 (cnt=2), expert 4 (cnt=2). Expert 5 is non-host. */
+    CHECK_EQ(eff[0], 0);
+    CHECK_EQ(eff[1], 0);
+    CHECK_EQ(eff[2], 1);
+    CHECK_EQ(eff[3], 1);
+    CHECK_EQ(eff[4], 1);
+    CHECK_EQ(eff[5], 0);
+    CHECK_EQ(eff[6], 0);
+    CHECK_EQ(eff[7], 0);
+
+    /* Fast path: cap >= n_host selects all host experts with cnt > 0. */
+    const int sel_all = ct_select_host_experts(cnt, is_host, 8, 16, eff);
+    CHECK_EQ(sel_all, 7);
+    CHECK_EQ(eff[5], 0);
+    CHECK_EQ(eff[0], 1);
+
+    /* cap = 0 selects none. */
+    CHECK_EQ(ct_select_host_experts(cnt, is_host, 8, 0, eff), 0);
+}
+
+TEST(ct_split_controller_adapts_bus_share_per_regime) {
+    CtSplitController ctrl;
+    CHECK_EQ(ct_regime_for_rows(1), 0);
+    CHECK_EQ(ct_regime_for_rows(4), 1);
+    CHECK_EQ(ct_regime_for_rows(8), 2);
+    CHECK_EQ(ct_regime_for_rows(16), 3);
+
+    /* Simulate a quadratic cost curve with optimum at bus_share = 0.60 in regime 1 (starts 0.25). */
+    auto sim_us = [](float s) {
+        const double d = (double)s - 0.60;
+        return 100.0 + 400.0 * d * d;
+    };
+    for (int step = 0; step < 300; ++step) {
+        const float s = ctrl.bus_share(1);
+        ctrl.observe(1, sim_us(s));
+    }
+    const float learned = ctrl.bus_share(1);
+    std::printf("  CtSplitController regime 1 learned bus_share=%.2f (optimum 0.60)\n", learned);
+    CHECK(learned >= 0.50f && learned <= 0.70f);
+    /* Regime 0 was untouched. */
+    CHECK(std::fabs(ctrl.bus_share(0) - 0.0f) < 1e-6f);
+}
+
 RAD_TEST_MAIN()
