@@ -476,7 +476,7 @@ CacheHit PrefixCache::lookup(const std::vector<int32_t>& tokens,
 
 CacheHit PrefixCache::probe_hit(const std::vector<int32_t>& tokens,
                                 const std::vector<MMContentKey>& mm,
-                                const HitCap* cap) const {
+                                const HitCap* cap, bool include_host) const {
     CacheHit hit;
     if (!enabled_ || tokens.empty()) return hit;
 
@@ -489,7 +489,14 @@ CacheHit PrefixCache::probe_hit(const std::vector<int32_t>& tokens,
     for (; matched < n_full; ++matched) {
         auto it = map_.find(hs[(size_t)matched]);
         if (it == map_.end()) { departed = true; break; }
-        if (!it->second.in_lru) break;
+        if (!it->second.in_lru) {
+            /* A host-only entry is still a hit for a read-only coverage probe: restore() would
+             * bring it back before lookup() in admission. Keep it out of the default probe, whose
+             * callers act on VRAM-resident chains. */
+            if (!include_host || !tiers_ || !tiers_->host_on() ||
+                !tiers_->resident_off_device(hs[(size_t)matched]))
+                break;
+        }
         if (!same_tokens(it->second, tokens.data() + matched * block_size_)) break;
         last_entry = &it->second;
     }

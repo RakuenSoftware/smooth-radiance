@@ -79,6 +79,9 @@ namespace server {
 
 namespace {
 
+/* The `response_format` values a response may take. */
+const std::vector<std::string> kSpeechFormats = { "wav", "pcm" };
+
 void put_le(std::string* s, uint32_t v, int bytes) {
     for (int i = 0; i < bytes; ++i) s->push_back((char)((v >> (8 * i)) & 0xff));
 }
@@ -514,6 +517,28 @@ std::string Server::library_voice(const json& body) const {
     return std::filesystem::is_regular_file(wav, ec) ? wav.string() : std::string();
 }
 
+/* An audio model's capabilities on /v1/models and /server_info: what it makes, the longest audio a
+ * request (each piece of a cut input) may ask for, whether instructions are taken or required, the
+ * voices a `voice` may name (the model's own, or the library's that GET /v1/audio/voices lists),
+ * the references it clones a voice from and the formats a response comes in. Without `duration`
+ * the model ends the piece itself, at most the longest. */
+void Server::audio_caps(json& caps) const {
+    const AudioGenInfo& info = deps_.audio->info();
+    if (!info.kind.empty()) caps["audio_kind"] = info.kind;
+    caps["audio_max_seconds"] =
+        (double)info.max_frames * (double)info.frame_rate_den / (double)info.frame_rate_num;
+    caps["audio_instructions"] = !info.tmpl.empty();
+    caps["audio_instructions_required"] = info.tmpl_plain.empty();
+    bool voice = false;
+    for (const std::string* t : { &info.tmpl, &info.tmpl_plain, &info.tmpl_ref,
+                                  &info.tmpl_ref_instruct })
+        voice = voice || t->find("{voice}") != std::string::npos;
+    caps["audio_voice"] = voice;
+    caps["audio_voice_library"] = !opt_.voice_dir.empty() && !info.tmpl_ref.empty();
+    caps["audio_max_references"] = info.tmpl_ref.empty() ? 0 : info.ref_max;
+    caps["audio_response_formats"] = kSpeechFormats;
+}
+
 /* The library's voices, as audio.cpp lists its own: `{"voices": [names]}`, each a `<name>.wav`
  * with a transcript, sorted. A model's own voices are its names, not listed; a model that clones
  * no voice takes none from the library. */
@@ -588,9 +613,9 @@ HttpResponse Server::handle_speech(const HttpRequest& req) {
     const bool sse = stream || sfmt == "sse", raw = sfmt == "audio";
     if (str("response_format", &fmt) < 0) fmt = "?";
     if (fmt.empty()) fmt = sse ? "pcm" : "wav";
-    if (fmt != "wav" && fmt != "pcm") {
+    if (std::find(kSpeechFormats.begin(), kSpeechFormats.end(), fmt) == kSpeechFormats.end()) {
         ApiError e = err_unsupported("response_format", "this server writes wav or pcm");
-        e.supported = { "wav", "pcm" };
+        e.supported = kSpeechFormats;
         return error_response(e, req.peer);
     }
     if (sse && fmt != "pcm")

@@ -755,6 +755,12 @@ HttpResponse Server::handle_stats(const HttpRequest&) {
             e["flex_bytes"]    = (double)s.experts.flex_bytes;
             e["flex_capacity"] = (double)s.experts.flex_capacity;
             e["starved_pool"] = s.experts.starved_pool;
+            e["pool_claims"]         = s.experts.pool_claims;
+            e["pool_returns"]        = s.experts.pool_returns;
+            e["pool_starved_full"]   = s.experts.pool_starved_full;
+            e["pool_squeezes"]       = s.experts.pool_squeezes;
+            e["pool_gap_bytes"]      = s.experts.pool_gap_bytes;
+            e["pool_claimed_bytes"]  = s.experts.pool_claimed_bytes;
             e["quarantined"] = s.experts.quarantined;
             e["stage_layers"]   = s.experts.stage_layers;
             e["staged_units"]   = s.experts.staged_units;

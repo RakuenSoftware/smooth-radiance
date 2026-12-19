@@ -398,6 +398,14 @@ typedef struct RadBatch {
     /* An image filter's pass (rad_declare_image_filter; `gen` is RAD_GEN_PASS_FILTER): its
      * payload. Null on every other step. */
     const struct RadFilterBatch* filt_b;
+
+    /* ---- appended in ABI 51 (a language model that cross-attends over the item) ----
+     * The per-sequence bounds of mm_embd's rows, [n_seq + 1] device, for an encoder that declared
+     * `cross` (RadEncoderDecl::cross): sequence s's clip rows are [mm_cu[s], mm_cu[s + 1]), staged
+     * whole on every step the sequence runs, so a cross-attention reaches all of them at every
+     * position and a sequence with no item has an empty range. On such a step mm_rows is null --
+     * the rows replace no token -- and n_mm_rows is the total. Null otherwise. */
+    const int32_t* mm_cu;
 } RadBatch;
 
 /* What a generator pass carries beside the step batch's own fields, which keep their meanings:
@@ -852,10 +860,12 @@ typedef struct RadShapeGenBatch {
  *
  *   FILTER   `n_tok` is tile * tile, `pixels` [tile, tile * 3] f32 device: the tile's RGB values
  *            in [0, 1], row-major, its halo included (the picture's edge rows and columns repeated
- *            where the tile overhangs it), already resized up for a PRESCALED filter. The plugin
- *            writes the tile's result, [out, out * 3] f32 RGB (out = tile * scale, or tile when
- *            PRESCALED), into its declared `image_out`, which the core reads back and crops to
- *            the tile's centre or blends (RadImageFilterDecl::blend). */
+ *            where the tile overhangs it), already resized up for a PRESCALED filter (the whole
+ *            picture resized to the tile for RESIZE). The plugin writes the tile's result,
+ *            [out, out * 3] f32 RGB (out = tile * scale, or tile when PRESCALED or RESIZE; a mask
+ *            filter's [out, out], RadImageFilterDecl::output), into its declared `image_out`,
+ *            which the core reads back and crops to the tile's centre or blends
+ *            (RadImageFilterDecl::blend). */
 typedef struct RadFilterBatch {
     const float* pixels;
     int32_t      tile;
@@ -1077,10 +1087,12 @@ int32_t* rad_route_counts(RadCtx* c, int layer, int64_t n_expert);
  * `parts` names, for each of the next layer's experts, the weights its unit is made of (at most
  * four, e.g. the gate-up matrix and its scales and the down matrix and its scales), as the routed
  * GEMMs read them through weight tables; 0 where an expert has fewer or none. An expert is
- * prefetched only where each of its weights is in exactly one table and all of them sit in one pool
- * slot. The arrays must outlive the context; the core reads the routing counts only to rank and
- * count, never to choose an expert's bytes. `layer` is the next layer's index as rad_route_report
- * and rad_expert_prefetch_step name it; `router` is its router, [n_expert, n_embd] bf16. */
+ * prefetched only where each of its weights is in one or two tables (two ops may read one run, e.g.
+ * a fused and an unfused form of a projection; every entry naming the slot is redirected) and they
+ * sit in one pool slot. The arrays must outlive the context; the core reads the routing counts only
+ * to rank and count, never to choose an expert's bytes. `layer` is the next layer's index as
+ * rad_route_report and rad_expert_prefetch_step name it; `router` is its router, [n_expert, n_embd]
+ * bf16. */
 typedef struct RadPrefetchNext {
     int               layer;
     rad_weight        router;

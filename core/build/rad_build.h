@@ -141,7 +141,9 @@ public:
     int         declare_generator(const RadGeneratorDecl* d);
     int         declare_restoration(const RadRestorationDecl* d);
     int         declare_audio_generator(const RadAudioGenDecl* d);
+    int         audio_kind(int32_t kind);
     int         declare_video_generator(const RadVideoGenDecl* d);
+    int         gen_recommend(int64_t min_steps, int64_t max_steps, double min_cfg, double max_cfg);
     int         declare_shape_generator(const RadShapeGenDecl* d);
     int         declare_image_filter(const RadImageFilterDecl* d);
     void        note_v       (const char* f, va_list ap);
@@ -184,6 +186,9 @@ public:
      * (a ring, a peer's buffers), and libavx's n-gram gather refuses a process that cannot create
      * an io_uring ring, which must not stop a sandboxed conversion. */
     void set_instances(bool on) { instances_ = on; }
+    /* Synthetic declare tests that supply encodings from recipes without a checkpoint file set
+     * rank == 0 on WeightSource so decl_weight() takes the declared logical shape. Off in serving. */
+    void set_allow_unsized_sources(bool on) { allow_unsized_sources_ = on; }
 
     /* Runtime LoRA (core/lora/): the HF module leaves an adapter may target. Set before the plugin
      * declares, so a fused GEMM over a targeted weight (the gated gate_up fold), which leaves no
@@ -231,6 +236,7 @@ private:
     Program prog_;
     const Program* ref_ = nullptr;
     bool instances_ = true;
+    bool allow_unsized_sources_ = false;
 
     std::vector<std::string> errors_;
     int  status_ = RAD_OK;

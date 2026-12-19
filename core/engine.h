@@ -1005,6 +1005,16 @@ private:
         ~Readback();
     };
     Readback             readback_;
+    /* Pinned landing buffer for an encoder pass's output rows (and aux planes). A device-to-host
+     * copy into pageable memory bounces through the runtime's staging buffer and stalls the step
+     * loop, the reason Readback above is pinned. Reused across passes. */
+    struct PinnedBytes {
+        void* p = nullptr;
+        int64_t bytes = 0;
+        void* reserve(int64_t want);
+        ~PinnedBytes();
+    };
+    PinnedBytes enc_readback_;
     /* Embedding program (rad_declare_pooled): no sampler; a step's answer is the pooled buffer's
      * first n_seq rows. `pooled_host_` is their pinned landing area, [max_seqs, pooled_dim_] f32;
      * collect_pooled copies them behind the step and hands each row to its sink after the

@@ -39,7 +39,7 @@ int Ctx::init(const CtxDesc& d) {
     /* A host gather's rows on the mapped tier are read ahead unless --row-prefetch off
      * (runtime/rowprefetch.h). The scratch is sized once, off the step path. */
     row_prefetch_on_ = d.row_prefetch;
-    rowpf_.reserve(4096);
+    rowpf_.reserve(4096, row_prefetch_on_);
 
     /* The rank owns one device. Set it here so allocation lands on the right card, and again from
      * the rank thread in bind_thread() because the backend's current device is thread-local. */
@@ -470,6 +470,7 @@ int Ctx::bind_ops() {
             if (all_host) dom = RAD_DOMAIN_HOST;
         }
         op_domain_[i].store((uint8_t)dom, std::memory_order_relaxed);
+        if (oi.optional_declined || oi.lora_declined) continue;
 
         if (dom == RAD_DOMAIN_HOST) {
             int s = check_domain((rad_op)i, RAD_DOMAIN_HOST);
@@ -727,7 +728,10 @@ int Ctx::route_report_impl(int layer, const RadRouting* r, bool copy) {
                 if (layer < route_lo_) route_lo_ = layer;
                 if (layer > route_hi_) route_hi_ = layer;
             }
+            const uint8_t pf =
+                (batch_ && batch_->phase == RAD_PHASE_PREFILL && batch_->n_tok > 0) ? 1u : 0u;
             s.reports[bank] = again ? s.reports[bank] + 1 : 1;
+            s.prefill[bank] = again ? (uint8_t)(s.prefill[bank] & pf) : pf;
             s.step[bank] = step;
 
             /* RADIANCE_DEBUG_ROUTING=<layer>: prints that layer's histogram for the first steps.
@@ -817,6 +821,12 @@ int Ctx::last_histogram_reports(int layer, int bank) const {
     if (layer < 0 || (size_t)layer >= route_.size()) return 0;
     if (bank < 0 || bank >= kRouteBanks) return 0;
     return route_[(size_t)layer].reports[bank];
+}
+
+bool Ctx::last_histogram_prefill(int layer, int bank) const {
+    if (layer < 0 || (size_t)layer >= route_.size()) return false;
+    if (bank < 0 || bank >= kRouteBanks) return false;
+    return route_[(size_t)layer].prefill[bank] != 0;
 }
 
 const RadRouting* Ctx::last_routing(int layer) const {
@@ -1040,7 +1050,7 @@ int Ctx::lane_join(int from, int to) {
  * passes, which are never recorded (below). `ckpt_cut` and `ckpt_cu`: a pass carrying them is never recorded.
  * `vl_mask`: an image span is never recorded.
  */
-static_assert(sizeof(void*) != 8 || sizeof(RadBatch) == 552,
+static_assert(sizeof(void*) != 8 || sizeof(RadBatch) == 560,
               "RadBatch changed: check that Ctx::pass_key reads every new field a pass depends on");
 static_assert(sizeof(void*) != 8 || sizeof(RadKVGroupBatch) == 88,
               "RadKVGroupBatch changed: check that Ctx::pass_key reads every new field");
@@ -1049,7 +1059,7 @@ uint64_t Ctx::pass_key(const RadBatch* b) const {
     /* Not recordable: encoder passes are shaped by their media, and passes carrying encoder rows
      * issue the scatter only when they have some (and the second attention over a run read both
      * ways, n_bidi, only on such a pass). */
-    if (b->enc || b->n_mm_rows > 0 || b->n_bidi > 0 || b->vl_mask) return 0;
+    if (b->enc || b->n_mm_rows > 0 || b->mm_cu || b->n_bidi > 0 || b->vl_mask) return 0;
     /* Auxiliary vision planes are consumed only with media rows, excluded above. */
     /* A plugin with no pass-key callback cannot key a launch that splits its KV by the live
      * context, so a prefill or mixed pass of a program holding such a launcher is not recorded.

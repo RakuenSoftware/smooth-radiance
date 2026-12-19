@@ -210,8 +210,12 @@ public:
      *
      * `weight` is how many of the layer's routing passes this histogram stands for (see
      * Ctx::last_histogram_reports): 1 for a non-speculative step, n_spec for a draft head. It
-     * scales the credit, not the decay, because every layer still decays exactly once a step. */
-    void observe(int32_t layer, const int32_t* counts, int32_t n_expert, float weight = 1.0f);
+     * scales the credit, not the decay, because every layer still decays exactly once a step.
+     *
+     * When `prefill` is true (a pure prefill pass), only routing telemetry is updated: heat is
+     * neither decayed nor credited so long prompts do not wash out the decode hot set. */
+    void observe(int32_t layer, const int32_t* counts, int32_t n_expert, float weight = 1.0f,
+                 bool prefill = false);
     /* The same, sparse: distinct expert ids and their counts. `counts` may be null for one each. */
     void observe_ids(int32_t layer, const int32_t* experts, const int32_t* counts, int32_t n);
     /* Starts fetching a histogram observe() will read. A row the card copied into host memory
@@ -269,6 +273,9 @@ public:
     int step(std::vector<Swap>* out);
     void abandon(const Swap& s);
 
+    /* True when `unit` is a non-busy, non-pinned VRAM resident whose layer is above
+     * `layer_floor_frac` -- used by Mover's near-middle eviction tie-break. */
+    bool can_demote_unit(int32_t unit) const;
     float heat(int32_t unit) const { return heat_[(size_t)pos_[(size_t)unit]]; }
     /* Resident units in this unit's layer: the tie-break every residency decision needs (see
      * `res_count_`). `pick` uses it on an exact heat tie, and so must anything else that chooses. */

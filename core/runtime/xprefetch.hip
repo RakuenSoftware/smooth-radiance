@@ -90,10 +90,10 @@ __global__ __launch_bounds__(256) void xp_logits(const uint16_t* __restrict__ h,
 #pragma clang diagnostic pop
 
 /* One block. Counts whether the step routed the group's previous records, takes each row's top-k
- * with softmax probabilities, keeps distinct experts whose entries all sit in one pinned pool slot,
- * scores each by its highest probability (x1.5 if the previous pass routed it at this layer), and
- * writes the kXpSlots best as jobs, then the mailbox number. xp_step has already restored the
- * previous records' entries. */
+ * with softmax probabilities, keeps distinct experts whose entries sit in one pinned pool slot
+ * (xp_unit_slot), scores each by its highest probability (x1.5 if the previous pass routed it at
+ * this layer), and writes the kXpSlots best as jobs, then the mailbox number. xp_step has already
+ * restored the previous records' entries. */
 constexpr float kXpPrevBoost = 0.5f;
 __global__ __launch_bounds__(256) void xp_plan(const float* __restrict__ lg, uint32_t rows, uint32_t ne,
                                                uint32_t k, void** const* __restrict__ map,
@@ -105,7 +105,7 @@ __global__ __launch_bounds__(256) void xp_plan(const float* __restrict__ lg, uin
     __shared__ int      s_e[NC];
     __shared__ float    s_pr[NC];
     __shared__ int      s_pool[NC];
-    __shared__ uint64_t s_p[NC];
+    __shared__ uint64_t s_p[NC];       /* the start of the candidate's pool slot */
     __shared__ float    s_sc[NC];      /* the candidate's score, or -1 */
     __shared__ int      s_sel[rad::kXpSlots];
     __shared__ int      s_n;
@@ -167,27 +167,11 @@ __global__ __launch_bounds__(256) void xp_plan(const float* __restrict__ lg, uin
         s_pool[o] = -1;
         s_p[o] = 0;
         if (e >= 0 && (uint32_t)e < ne) {
-            void** ent = map[(size_t)e * rad::kXpParts];
-            if (ent) {
-                const uint64_t p = (uint64_t)*(void* volatile*)ent;
-                s_p[o] = p;
-                int pi = -1;
-                for (int i = 0; i < pools.n; ++i)
-                    if (p >= pools.lo[i] && p < pools.hi[i]) { pi = i; break; }
-                /* All entries of the unit must sit in one pool slot: the mover patches tables one
-                 * at a time, so skip a unit caught between two of its patches. */
-                if (pi >= 0) {
-                    const uint64_t lo = pools.lo[pi], st = pools.stride[pi];
-                    const uint64_t base = lo + ((p - lo) / st) * st;
-                    for (int q = 1; q < rad::kXpParts && pi >= 0; ++q) {
-                        void** eq = map[(size_t)e * rad::kXpParts + q];
-                        if (!eq) continue;
-                        const uint64_t v = (uint64_t)*(void* volatile*)eq;
-                        if (v < base || v >= base + st) pi = -1;
-                    }
-                }
-                s_pool[o] = pi;
-            }
+            /* The unit's entries must sit in one pool slot: the mover patches tables one at a
+             * time, so skip a unit caught between two of its patches. */
+            uint64_t base = 0;
+            s_pool[o] = rad::xp_unit_slot(map + (size_t)e * rad::kXpEnts, pools, &base);
+            s_p[o] = base;
         }
     }
     __syncthreads();
@@ -222,10 +206,9 @@ __global__ __launch_bounds__(256) void xp_plan(const float* __restrict__ lg, uin
     }
     __syncthreads();
     const int n = s_n;
-    for (int t = (int)tid; t < n * rad::kXpParts; t += (int)blockDim.x) {
-        const int j = t / rad::kXpParts, q = t % rad::kXpParts, o = s_sel[j], e = s_e[o], pi = s_pool[o];
-        const uint64_t lo = pools.lo[pi], st = pools.stride[pi];
-        const uint64_t base = lo + ((s_p[o] - lo) / st) * st;
+    for (int t = (int)tid; t < n * rad::kXpEnts; t += (int)blockDim.x) {
+        const int j = t / rad::kXpEnts, q = t % rad::kXpEnts, o = s_sel[j], e = s_e[o], pi = s_pool[o];
+        const uint64_t st = pools.stride[pi], base = s_p[o];
         const uint64_t dst = ring + (uint64_t)j * rs;
         if (q == 0) {
             /* System-scope stores write through to host memory, so the tag needs only their
@@ -237,10 +220,13 @@ __global__ __launch_bounds__(256) void xp_plan(const float* __restrict__ lg, uin
             rec[j].cnt = cnt;
             rec[j].place = place ? place[e] : -1;
         }
-        void** ent = map[(size_t)e * rad::kXpParts + q];
-        rec[j].ent[q] = ent;
-        if (ent) {
-            const uint64_t old = (uint64_t)*(void* volatile*)ent;
+        /* Only an entry that names the slot is redirected; another table's entry of the same weight
+         * that names something else (its op not issued since a move, or ever) is left as it is. */
+        void** ent = map[(size_t)e * rad::kXpEnts + q];
+        const uint64_t old = ent ? (uint64_t)*(void* volatile*)ent : 0;
+        const bool in = ent && rad::xp_in_slot(old, base, st);
+        rec[j].ent[q] = in ? ent : nullptr;
+        if (in) {
             rec[j].oldv[q] = (void*)old;
             rec[j].newv[q] = (void*)(dst + (old - base));
         }
@@ -267,18 +253,19 @@ __global__ __launch_bounds__(256) void xp_plan(const float* __restrict__ lg, uin
 __global__ __launch_bounds__(128) void xp_step(const rad::XpRec* __restrict__ rrec, const int32_t* __restrict__ rn,
                                                const rad::XpRec* __restrict__ prec, const int32_t* __restrict__ pn,
                                                const uint32_t* done, uint32_t seq) {
+    static_assert(rad::kXpSlots * rad::kXpEnts <= 128, "one thread an entry of a group's records");
     const int t = (int)threadIdx.x;
-    if (rrec && t < *rn * rad::kXpParts) {
-        const rad::XpRec& r = rrec[t / rad::kXpParts];
-        const int q = t % rad::kXpParts;
+    if (rrec && t < *rn * rad::kXpEnts) {
+        const rad::XpRec& r = rrec[t / rad::kXpEnts];
+        const int q = t % rad::kXpEnts;
         if (r.ent[q])
             atomicCAS((unsigned long long*)r.ent[q], (unsigned long long)r.newv[q], (unsigned long long)r.oldv[q]);
     }
     if (!prec) return;
     if (__hip_atomic_load((uint32_t*)done, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) != seq) return;
-    if (t >= *pn * rad::kXpParts) return;
-    const rad::XpRec& r = prec[t / rad::kXpParts];
-    const int q = t % rad::kXpParts;
+    if (t >= *pn * rad::kXpEnts) return;
+    const rad::XpRec& r = prec[t / rad::kXpEnts];
+    const int q = t % rad::kXpEnts;
     if (r.ent[q])
         atomicCAS((unsigned long long*)r.ent[q], (unsigned long long)r.oldv[q], (unsigned long long)r.newv[q]);
 }

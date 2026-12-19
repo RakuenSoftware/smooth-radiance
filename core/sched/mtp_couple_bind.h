@@ -49,8 +49,9 @@ inline int mtp_couple_bind_rounds(const MtpCoupleBindPoint& p, const RadMtpCoupl
     for (int rd = 1; rd <= done; ++rd) {
         const RadMtpCoupleState& st = rb[(size_t)(rd - 1) * (size_t)rb_stride];
         const bool malformed = sampled && st.status == -1;
+        const bool ok_status = sampled ? (st.status == 1 || malformed) : (st.status == 0 || st.status == 2);
         if (std::memcmp(&st.draw, &d, sizeof d) || st.round != rd || st.x != S.tok[rd] ||
-            (st.status != (sampled ? 1 : 0) && !malformed) ||
+            !ok_status ||
             (sampled && !malformed && !rad_mtp_couple_state_valid(st, vocab))) {
             *why = "MTP coupled: sequence " + std::to_string(d.seq) + " round " +
                    std::to_string(rd) + " returned status " + std::to_string(st.status) +

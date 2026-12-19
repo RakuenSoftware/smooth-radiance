@@ -893,24 +893,26 @@ int ref_conv2d_nhwc(const RadArgs* a, RadStream) {
  * [cout, cin k k]: x is [Hin, Win * cin] (rows at their own pitch), y [Ho * Wo, cin * k * k], and
  * row oy * Wo + ox, column (ci k + i) k + j holds the value conv2d_nhwc multiplies weight
  * [o, ci, i, j] by -- x at the tap's position read through `up` and `pad` as conv2d_nhwc reads it,
- * 0 in the padding. The output size follows from x's; y must have exactly Ho * Wo rows. A copy:
+ * 0 in the padding. With `dil` the taps are dil pixels apart (torch's dilation) and the padding is
+ * dil times as wide. The output size follows from x's; y must have exactly Ho * Wo rows. A copy:
  * the values are stored as they are (rounded only when y is narrower than x). */
 int ref_im2col_nhwc(const RadArgs* a, RadStream) {
     if (!have(a, 2)) return RAD_E_INVAL;
     const RadTensor *x = &a->t[0], *y = &a->t[1];
     const int64_t cin = p_int(a, "cin", 0), k = p_int(a, "k", 0);
-    const int64_t stride = p_int(a, "stride", 1), up = p_int(a, "up", 1);
+    const int64_t stride = p_int(a, "stride", 1), up = p_int(a, "up", 1), dil = p_int(a, "dil", 1);
     const char* pad = p_str(a, "pad", "same");
     const bool down = pad && !std::strcmp(pad, "down");
     const bool causal = pad && !std::strcmp(pad, "causal");
-    if (cin <= 0 || k <= 0 || stride <= 0 || up <= 0) return RAD_E_SHAPE;
+    if (cin <= 0 || k <= 0 || stride <= 0 || up <= 0 || dil <= 0) return RAD_E_SHAPE;
     if (x->rank != 2 || x->shape[1] % cin) return RAD_E_SHAPE;
     const int64_t Hin = x->shape[0], Win = x->shape[1] / cin, kk = cin * k * k;
     if (Hin <= 0 || Win <= 0) return RAD_E_SHAPE;
-    const int64_t Hv = Hin * up, Wv = Win * up;
-    const int64_t pt = down ? 0 : causal ? k - 1 : k / 2, pb = down ? 1 : causal ? 0 : k / 2;
-    const int64_t pl = down ? 0 : k / 2, pr = down ? 1 : k / 2;
-    const int64_t Ho = (Hv + pt + pb - k) / stride + 1, Wo = (Wv + pl + pr - k) / stride + 1;
+    const int64_t Hv = Hin * up, Wv = Win * up, ke = dil * (k - 1) + 1;
+    const int64_t pt = down ? 0 : causal ? ke - 1 : dil * (k / 2);
+    const int64_t pb = down ? 1 : causal ? 0 : dil * (k / 2);
+    const int64_t pl = down ? 0 : dil * (k / 2), pr = down ? 1 : dil * (k / 2);
+    const int64_t Ho = (Hv + pt + pb - ke) / stride + 1, Wo = (Wv + pl + pr - ke) / stride + 1;
     if (Ho <= 0 || Wo <= 0 || rows_of(y, kk) != Ho * Wo) return RAD_E_SHAPE;
     const int64_t xr = x->stride[0], xs = laststride(x), ys = laststride(y);
     REF_PAR_FOR(Ho * Wo * kk)
@@ -919,15 +921,48 @@ int ref_im2col_nhwc(const RadArgs* a, RadStream) {
             const int64_t yb = rowoff(y, oy * Wo + ox, kk);
             for (int64_t ci = 0; ci < cin; ++ci)
                 for (int64_t i = 0; i < k; ++i) {
-                    const int64_t iy = oy * stride + i - pt;
+                    const int64_t iy = oy * stride + i * dil - pt;
                     for (int64_t j = 0; j < k; ++j) {
-                        const int64_t ix = ox * stride + j - pl;
+                        const int64_t ix = ox * stride + j * dil - pl;
                         const bool in = iy >= 0 && iy < Hv && ix >= 0 && ix < Wv;
                         const float v = in ? ldt(x, (iy / up) * xr + ((ix / up) * cin + ci) * xs)
                                            : 0.0f;
                         stt(y, yb + ((ci * k + i) * k + j) * ys, v);
                     }
                 }
+        }
+    return RAD_OK;
+}
+
+/* ------------------------------------------------------------------ max_pool_nhwc */
+/* torch's MaxPool2d(k, stride, ceil_mode=True) with no padding over an image held channels
+ * innermost: x [Hin, Win * cin] (rows at their own pitch), y [Ho * Wo, cin] with
+ * Ho = ceil((Hin - k) / stride) + 1 and likewise Wo; a window that overhangs the input's bottom or
+ * right edge is clipped to it (ceil mode starts every window inside the input). A copy of each
+ * window's largest value. */
+int ref_max_pool_nhwc(const RadArgs* a, RadStream) {
+    if (!have(a, 2)) return RAD_E_INVAL;
+    const RadTensor *x = &a->t[0], *y = &a->t[1];
+    const int64_t cin = p_int(a, "cin", 0), k = p_int(a, "k", 0), st = p_int(a, "stride", 0);
+    if (cin <= 0 || k <= 0 || st <= 0) return RAD_E_SHAPE;
+    if (x->rank != 2 || x->shape[1] % cin) return RAD_E_SHAPE;
+    const int64_t Hin = x->shape[0], Win = x->shape[1] / cin;
+    if (Hin < k || Win < k) return RAD_E_SHAPE;
+    const int64_t Ho = (Hin - k + st - 1) / st + 1, Wo = (Win - k + st - 1) / st + 1;
+    if (rows_of(y, cin) != Ho * Wo) return RAD_E_SHAPE;
+    const int64_t xr = x->stride[0], xs = laststride(x), ys = laststride(y);
+    REF_PAR_FOR(Ho * Wo * cin * k * k)
+    for (int64_t oy = 0; oy < Ho; ++oy)
+        for (int64_t ox = 0; ox < Wo; ++ox) {
+            const int64_t yb = rowoff(y, oy * Wo + ox, cin);
+            const int64_t y1 = std::min(oy * st + k, Hin), x1 = std::min(ox * st + k, Win);
+            for (int64_t c = 0; c < cin; ++c) {
+                float m = -INFINITY;
+                for (int64_t iy = oy * st; iy < y1; ++iy)
+                    for (int64_t ix = ox * st; ix < x1; ++ix)
+                        m = std::max(m, ldt(x, iy * xr + (ix * cin + c) * xs));
+                stt(y, yb + c * ys, m);
+            }
         }
     return RAD_OK;
 }

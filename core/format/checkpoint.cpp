@@ -253,12 +253,13 @@ int meta_from_config_json(const std::string& dir, MetaOwn* out) {
 
     flatten_json(j, "", out);
 
-    /* Alias text_config.X (or llm_config.X) to a bare X where no bare X exists, so plugins read
-     * the same free-form keys (e.g. `partial_rotary_factor`) with or without a vision tower. A
-     * bare key wins where both exist. */
+    /* Alias text_config.X (or llm_config.X, lm_config.X, or an encoder-decoder's decoder_config.X)
+     * to a bare X where no bare X exists, so plugins read the same free-form keys
+     * (e.g. `partial_rotary_factor`) with or without a tower or separate text config. A bare key
+     * wins where both exist. */
     {
         const size_t n = out->keys.size();
-        for (const char* pre : { "text_config.", "llm_config." }) {
+        for (const char* pre : { "text_config.", "llm_config.", "lm_config.", "decoder_config." }) {
             const size_t len = std::strlen(pre);
             for (size_t i = 0; i < n; ++i) {
                 const std::string& k = out->keys[i];
@@ -273,10 +274,11 @@ int meta_from_config_json(const std::string& dir, MetaOwn* out) {
     }
 
     auto gs = [&](const char* k) -> const char* { return out->get(k); };
-    /* text_config first, then llm_config, then the top level. */
+    /* text_config first, then llm_config, then lm_config, then the top level. */
     auto nested = [&](const char* k) -> const char* {
         const char* v = gs((std::string("text_config.") + k).c_str());
         if (!v) v = gs((std::string("llm_config.") + k).c_str());
+        if (!v) v = gs((std::string("lm_config.") + k).c_str());
         return v ? v : gs(k);
     };
     auto gi = [&](const char* k, int64_t dflt) -> int64_t {
@@ -289,10 +291,16 @@ int meta_from_config_json(const std::string& dir, MetaOwn* out) {
     };
 
     /* HuggingFace's model_type minus underscores is the architecture id, matching GGUF's spelling
-     * (`qwen3_5` is `qwen35`). */
-    if (const char* mt = gs("model_type")) {
+     * (`qwen3_5` is `qwen35`). Checkpoints without model_type (VoxCPM2) name it in `architecture`. */
+    if (const char* mt = gs("model_type") ? gs("model_type") : gs("architecture")) {
         out->arch.clear();
         for (const char* p = mt; *p; ++p) if (*p != '_') out->arch += *p;
+        /* Relic uses Qwen3's config class, but has its own causal attention schedule.
+         * Select it before the Qwen3 retrieval metadata pass. */
+        if (std::strcmp(mt, "qwen3") == 0) {
+            const char* ar = gs("architectures");
+            if (ar && std::strcmp(ar, "Y2kSwaForCausalLM") == 0) out->arch = "relicy2k";
+        }
         /* LFM2-VL names the wrapper, not the text model; one plugin serves LFM2 with or without
          * its tower. `model_type` stays in the free-form keys. */
         if (out->arch == "lfm2vl") out->arch = "lfm2";
@@ -304,6 +312,12 @@ int meta_from_config_json(const std::string& dir, MetaOwn* out) {
         /* Inkling 2's loop checkpoint (`inkling2_loop`) is the one plugin's model: its loop is
          * read from loop_config, the schedule the rest of the family runs. */
         if (out->arch == "inkling2loop") out->arch = "inkling2";
+        /* Mistral Large 5 (NemoChonk Nano and Flash, `MistralLarge5ForCausalLM`) is one plugin, so
+         * a config whose model_type is only `mistral` still names it by its architecture. */
+        if (out->arch == "mistral") {
+            const char* ar = gs("architectures");
+            if (ar && std::strcmp(ar, "MistralLarge5ForCausalLM") == 0) out->arch = "mistrallarge5";
+        }
         /* ERNIE-5.5 MoE (`ernie5_5_moe`) strips underscores to `ernie55moe`, served by `ernie55`. */
         if (out->arch == "ernie55moe") out->arch = "ernie55";
         /* DeepSeek-V4.1 (`deepseek_v41`) strips underscores to `deepseekv41`, served by
@@ -313,6 +327,9 @@ int meta_from_config_json(const std::string& dir, MetaOwn* out) {
          * same tensor names, gated residual, n-gram layer, QSA indexer and MTP head; only the
          * geometry, which the qwen4exp plugins read from the config, differs. */
         if (out->arch == "qwen4moe") out->arch = "qwen4exp";
+        /* Matilda Quokka 1 (`quokka`) is Qwen3.5's text model with one f32 affine map on the
+         * residual stream after layer `relay_after_layer`, which the qwen35 plugins apply. */
+        if (out->arch == "quokka") out->arch = "qwen35";
         /* Ming-3.0-tts (BailingMM's dense form): `dense` names only its talker's kind, a Qwen2.5
          * language model; the flow head's config marks the speech generator around it. */
         if (out->arch == "dense") {
@@ -374,6 +391,92 @@ int meta_from_config_json(const std::string& dir, MetaOwn* out) {
     return RAD_OK;
 }
 
+/* ---------------------------------------------------------------- params.json
+ *
+ * Mistral's native release (`consolidated*.safetensors` + `params.json` + `tekken.json`) states
+ * its geometry in Mistral's own spelling, with no config.json: `dim`, `n_layers`, `n_heads`,
+ * `n_kv_heads`, `head_dim`, `hidden_dim`, `vocab_size`, `norm_eps`, `rope_theta`, and a `moe`
+ * block. Every key is flattened by dotted path as config.json's are (`moe.num_experts`,
+ * `gdp.num_householder`, `hybrid_layer_pattern`, `vision_encoder.*`, `quantization.*`), and the
+ * typed fields are read from the Mistral names (vLLM's own mapping:
+ * vllm/transformers_utils/configs/mistral.py, adapt_config_dict). The arch id is not stated; it is
+ * recognised from the blocks a family alone carries, and `--arch` overrides it. `quantization` is
+ * deliberately not `quantization_config`: the release's MXFP8 block describes the trainer's
+ * numerics, while the stored trunk is BF16 (the MistralLarge5 specification), so the descriptor stays
+ * "" and each weight states its own encoding (detect_import, Import::MistralMx). */
+int meta_from_params_json(const std::string& dir, MetaOwn* out) {
+    const std::string path = dir + "/params.json";
+    Json j;
+    std::string why;
+    const int rc = read_checkpoint_json(path, &j, &why);
+    if (rc == RAD_E_NOTFOUND) return RAD_E_NOTFOUND;
+    if (rc != RAD_OK) {
+        RAD_ERR("%s: %s", path.c_str(), why.c_str());
+        return rc;
+    }
+    if (!j.is_object()) {
+        RAD_ERR("%s: not a JSON object", path.c_str());
+        return RAD_E_FORMAT;
+    }
+    flatten_json(j, "", out);
+    out->set("mistral.params_json", "1");      /* provenance: the meta came from params.json */
+
+    auto gi = [&](const char* k, int64_t dflt) -> int64_t {
+        const char* v = out->get(k);
+        return v && *v ? strtoll(v, nullptr, 10) : dflt;
+    };
+    auto gf = [&](const char* k, double dflt) -> double {
+        const char* v = out->get(k);
+        return v && *v ? strtod(v, nullptr) : dflt;
+    };
+
+    /* NemoChonk (Mistral's hybrid: gated delta product `M`, sparse attention `*`, latent MoE `E`,
+     * dense `-`, over a 3-stream wide residual). Its params.json is the only place the family is
+     * named, by these blocks together (the MistralLarge5 specification). */
+    const bool mistrallarge5 = out->has("hybrid_layer_pattern") && out->has("gdp.num_householder") &&
+                           out->has("residual.wide_residual.num_residuals");
+    out->arch = mistrallarge5 ? "mistrallarge5" : "mistral";
+    out->set("model_type", out->arch);
+    if (!mistrallarge5)
+        RAD_INFO("%s: a Mistral params.json of no family recognised here; arch 'mistral' "
+                 "(pass --arch to name the plugin)", path.c_str());
+
+    RadModelMeta& m = out->m;
+    m.n_layers  = gi("n_layers", 0);
+    m.n_embd    = gi("dim", 0);
+    m.n_head    = gi("n_heads", 0);
+    m.n_head_kv = gi("n_kv_heads", m.n_head);
+    m.head_dim  = gi("head_dim", m.n_head ? m.n_embd / m.n_head : 0);
+    /* n_ff is the dense FFN's width: `hidden_dim`, which vLLM's adapt_config_dict maps to
+     * intermediate_size (vllm-fork transformers_utils/configs/mistral.py, "hidden_dim":
+     * "intermediate_size"), as meta_from_config_json reads it. One routed expert's width
+     * (`moe.expert_hidden_dim`, vLLM's moe_intermediate_size) stays in the free-form table, where
+     * the mistrallarge5 plugin reads it for ff_exp. NemoChonk-Nano: n_ff 12288, experts 4096. */
+    m.n_expert        = gi("moe.num_experts", 0);
+    m.n_expert_used   = gi("moe.num_experts_per_tok", 0);
+    m.n_expert_shared = m.n_expert ? gi("moe.num_shared_experts", 0) : 0;
+    m.n_ff            = gi("hidden_dim", 0);
+    m.n_vocab     = gi("vocab_size", 0);
+    m.n_ctx_train = gi("max_position_embeddings", 0);
+    m.rms_eps     = (float)gf("norm_eps", 1e-5);
+    m.rope_theta  = (float)gf("rope_theta", 10000.0);
+    m.rope_scale  = 1.0f;
+
+    /* A Pixtral tower (`vision_encoder`): the core finds a checkpoint's tower by
+     * `vision_config.patch_size` / `vision_config.image_size` (rad-convert declares the encoder,
+     * the engine sizes its pass), so the two are mirrored under that spelling. The plugin and the
+     * processor read the block itself (arch/mistrallarge5/rad_block_vision.h,
+     * mm::VisionConfig::from_meta). */
+    if (gi("vision_encoder.hidden_size", 0) > 0) {
+        if (const char* v = out->get("vision_encoder.patch_size")) out->set("vision_config.patch_size", v);
+        if (const char* v = out->get("vision_encoder.image_size")) out->set("vision_config.image_size", v);
+    }
+
+    out->quant = quant_descriptor(*out);
+    out->finish();
+    return RAD_OK;
+}
+
 /* The quantisation descriptor, which with the architecture selects the plugin (spec §2.4): the
  * quant_method plus its fmt ("fp8_e4m3"), so the checkpoint, not a flag, distinguishes fp8 from
  * bf16 releases. transformers' fine-grained FP8 states no fmt (Qwen3.8-Flash-Next-FP8's config)
@@ -405,7 +508,7 @@ std::string quant_descriptor(const MetaOwn& m) {
     return q;
 }
 
-int meta_from_gguf(GgufFile& g, MetaOwn* out) {
+int meta_from_gguf(GgufFile& g, MetaOwn* out, const std::vector<const GgufFile*>& parts) {
     if (!g.get_str("general.architecture", &out->arch)) {
         RAD_ERR("the GGUF has no general.architecture, so no architecture plugin can be chosen");
         return RAD_E_FORMAT;
@@ -424,6 +527,11 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out) {
     auto gf = [&](const char* suffix, double dflt) -> double {
         double v = 0;
         return g.get_f64(a + "." + suffix, &v) ? v : dflt;
+    };
+    auto tensor = [&](std::string_view name) -> const GgufTensor* {
+        const GgufTensor* t = g.tensor(name);
+        for (size_t i = 0; !t && i < parts.size(); ++i) t = parts[i]->tensor(name);
+        return t;
     };
 
     RadModelMeta& m = out->m;
@@ -486,7 +594,7 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out) {
     if (a == "hy_v3") {
         /* GGUF keeps reserved vocabulary rows beyond the tokenizer string array. The model matrices
          * are authoritative for the row count (Hy-Memory has 120832 rows and 120818 strings). */
-        const GgufTensor* emb = g.tensor("token_embd.weight");
+        const GgufTensor* emb = tensor("token_embd.weight");
         if (emb && emb->n_dims >= 2) m.n_vocab = emb->ne[1];
 
         int64_t gating = 0, norm = 0;
@@ -496,15 +604,15 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out) {
         g.get_f64("hy_v3.expert_weights_scale", &route_scale);
         const int64_t expert_width = gi("expert_feed_forward_length", 0);
         const int64_t shared_width = gi("expert_shared_feed_forward_length", 0);
-        out->kv("qk_norm", g.tensor("blk.0.attn_q_norm.weight") &&
-                             g.tensor("blk.0.attn_k_norm.weight") ? "1" : "0");
+        out->kv("qk_norm", tensor("blk.0.attn_q_norm.weight") &&
+                             tensor("blk.0.attn_k_norm.weight") ? "1" : "0");
         out->kv("moe_router_use_sigmoid", gating == 2 ? "1" : "0");
-        out->kv("moe_router_enable_expert_bias", g.tensor("blk.1.exp_probs_b") ? "1" : "0");
+        out->kv("moe_router_enable_expert_bias", tensor("blk.1.exp_probs_b") ? "1" : "0");
         out->kv("enable_moe_fp32_combine", shared_width > 0 ? "1" : "0");
         out->kv("route_norm", norm ? "1" : "0");
         out->kv("router_scaling_factor", fmt("%.17g", route_scale));
-        out->kv("first_k_dense_replace", g.tensor("blk.0.ffn_gate.weight") &&
-                                           g.tensor("blk.1.ffn_gate_inp.weight") ? "1" : "0");
+        out->kv("first_k_dense_replace", tensor("blk.0.ffn_gate.weight") &&
+                                           tensor("blk.1.ffn_gate_inp.weight") ? "1" : "0");
         out->kv("num_shared_experts", shared_width > 0 ? "1" : "0");
         out->kv("expert_hidden_dim", fmt("%lld", (long long)expert_width));
         out->kv("moe_intermediate_size", fmt("%lld", (long long)(2 * expert_width)));
@@ -606,7 +714,7 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out) {
         out->kv("qwen4exp.make_ngram_vocab_size_divisible_by", fmt("%lld", (long long)ngram_div));
         if (ngram_base > 0)
             out->kv("qwen4exp.ngram_vocab_size_base", fmt("%lld", (long long)ngram_base));
-        if (const GgufTensor* table = g.tensor("per_layer_token_embd.weight");
+        if (const GgufTensor* table = tensor("per_layer_token_embd.weight");
             table && table->n_dims >= 2 && table->ne[1] % ngram_div != 0) {
             RAD_ERR("per_layer_token_embd.weight has %lld rows, not a multiple of the PLE "
                     "divisor %lld", (long long)table->ne[1], (long long)ngram_div);
@@ -743,26 +851,124 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out) {
 
 /* ================================================================== the checkpoint */
 
-int Checkpoint::open_gguf(const std::string& path) {
-    RAD_TRY(gguf_.open(path.c_str()));
-    kind_ = Gguf;
-    for (const GgufTensor& t : gguf_.tensors()) {
+int Checkpoint::add_gguf_tensors(const GgufFile& g) {
+    for (const GgufTensor& t : g.tensors()) {
+        /* One file lists a name once (GgufFile refuses it twice); a split's parts must too. */
+        if (index_.count(t.name)) {
+            const GgufFile* had = &gguf_;
+            for (const auto& p : gguf_parts_)
+                if (p.get() != &g && p->tensor(t.name)) had = p.get();
+            RAD_ERR("%s: '%s' is also in %s; a tensor of a GGUF split is in one part",
+                    g.path().c_str(), t.name.c_str(), had->path().c_str());
+            return RAD_E_FORMAT;
+        }
         SrcTensor s;
         s.name  = t.name;
         s.ggml  = t.ggml_type;
         s.rad_dtype = gguf_to_rad_dtype(t.ggml_type);
         /* GGUF is fastest-first; everything from here on is row-major. */
         for (int d = (int)t.n_dims - 1; d >= 0; --d) s.shape.push_back(t.ne[d]);
-        s.data  = gguf_.tensor_data(t);
+        s.data  = g.tensor_data(t);
         s.bytes = (int64_t)t.bytes;
         if (!s.data) {
-            RAD_ERR("%s: '%s' has no readable extent", path.c_str(), t.name.c_str());
+            RAD_ERR("%s: '%s' has no readable extent", g.path().c_str(), t.name.c_str());
             return RAD_E_FORMAT;
         }
         index_.emplace(s.name, tensors_.size());
         tensors_.push_back(std::move(s));
     }
-    RAD_TRY(meta_from_gguf(gguf_, &meta_));
+    return RAD_OK;
+}
+
+/* gguf-split writes a model as <prefix>-00001-of-0000M.gguf .. <prefix>-0000M-of-0000M.gguf: the
+ * first part holds every metadata key, and each part states split.no (from 0), split.count (M)
+ * and split.tensors.count (the tensors of all parts) and holds some of the tensors (the first part
+ * may hold none). Given the first part, the others are opened beside it by name and their tensors
+ * join the namespace, so open_gguf's metadata and layouts see the whole model. A part other than
+ * the first named, a missing part, a part whose split keys disagree with the first's, a tensor in
+ * two parts and a total other than split.tensors.count are refused. A file whose split.count is
+ * absent or below 2 is read alone, as before. */
+int Checkpoint::open_gguf_parts(const std::string& path) {
+    int64_t count = 0, no = -1, total = -1;
+    if (!gguf_.get_i64("split.count", &count) || count <= 1) return RAD_OK;
+    if (!gguf_.get_i64("split.no", &no) || !gguf_.get_i64("split.tensors.count", &total)) {
+        RAD_ERR("%s: split.count %lld without split.no and split.tensors.count; a GGUF split's "
+                "parts state all three", path.c_str(), (long long)count);
+        return RAD_E_FORMAT;
+    }
+    auto suffix = [&](int64_t part) {
+        return fmt("-%05lld-of-%05lld.gguf", (long long)part, (long long)count);
+    };
+    const std::string mine = suffix(no + 1);
+    const bool named = no >= 0 && no < count && path.ends_with(mine);
+    const std::string prefix = named ? path.substr(0, path.size() - mine.size()) : "";
+    if (no != 0) {
+        const std::string first = named ? prefix + suffix(1) : "*" + suffix(1);
+        RAD_ERR("%s is part %lld of a %lld-part GGUF split; give its first part, %s, and the "
+                "others are read beside it", path.c_str(), (long long)(no + 1), (long long)count,
+                first.c_str());
+        return RAD_E_INVAL;
+    }
+    if (!named) {
+        RAD_ERR("%s is the first part of a %lld-part GGUF split, but its name does not end in %s, "
+                "so its other parts cannot be found", path.c_str(), (long long)count,
+                mine.c_str());
+        return RAD_E_INVAL;
+    }
+    size_t n = gguf_.tensors().size();
+    std::string parts = fmt("%s (%zu)", std::filesystem::path(path).filename().c_str(), n);
+    for (int64_t i = 1; i < count; ++i) {
+        const std::string p = prefix + suffix(i + 1);
+        std::error_code ec;
+        if (!std::filesystem::exists(p, ec)) {
+            RAD_ERR("%s: part %lld of this %lld-part GGUF split, %s, is missing", path.c_str(),
+                    (long long)(i + 1), (long long)count, p.c_str());
+            return RAD_E_NOTFOUND;
+        }
+        gguf_parts_.push_back(std::make_unique<GgufFile>());
+        GgufFile& g = *gguf_parts_.back();
+        RAD_TRY(g.open(p.c_str()));
+        int64_t g_no = -1, g_count = -1, g_total = total;
+        g.get_i64("split.no", &g_no);
+        g.get_i64("split.count", &g_count);
+        g.get_i64("split.tensors.count", &g_total);
+        if (g_no != i || g_count != count || g_total != total) {
+            RAD_ERR("%s: split.no %lld, split.count %lld and split.tensors.count %lld, but as part "
+                    "%lld of %s's split it should state %lld, %lld and %lld", p.c_str(),
+                    (long long)g_no, (long long)g_count, (long long)g_total, (long long)(i + 1),
+                    path.c_str(), (long long)i, (long long)count, (long long)total);
+            return RAD_E_FORMAT;
+        }
+        std::string other;
+        size_t n_other = 0;
+        for (const GgufKV& kv : g.kv())
+            if (!kv.key.starts_with("split.")) other += (n_other++ ? ", " : "") + kv.key;
+        if (n_other)
+            RAD_INFO("%s: %zu key(s) besides split.* are not read (the first part's are): %s",
+                     p.c_str(), n_other, other.c_str());
+        RAD_TRY(add_gguf_tensors(g));
+        n += g.tensors().size();
+        parts += fmt(", %s (%zu)", std::filesystem::path(p).filename().c_str(),
+                     g.tensors().size());
+    }
+    if ((int64_t)n != total) {
+        RAD_ERR("%s: split.tensors.count is %lld, but the %lld parts of its GGUF split hold %zu "
+                "tensors", path.c_str(), (long long)total, (long long)count, n);
+        return RAD_E_FORMAT;
+    }
+    RAD_INFO("%s: a %lld-part GGUF split, read as one checkpoint of %zu tensors: %s",
+             path.c_str(), (long long)count, n, parts.c_str());
+    return RAD_OK;
+}
+
+int Checkpoint::open_gguf(const std::string& path) {
+    RAD_TRY(gguf_.open(path.c_str()));
+    kind_ = Gguf;
+    RAD_TRY(add_gguf_tensors(gguf_));
+    RAD_TRY(open_gguf_parts(path));
+    std::vector<const GgufFile*> parts;
+    for (const auto& p : gguf_parts_) parts.push_back(p.get());
+    RAD_TRY(meta_from_gguf(gguf_, &meta_, parts));
     if (meta_.arch == "bailinghybrid") RAD_TRY(bailingmoe3_layouts());
     if (meta_.arch == "qwen4exp") RAD_TRY(qwen4exp_layouts());
     return RAD_OK;
@@ -2410,6 +2616,157 @@ int Checkpoint::open_dat(bool torch) {
     return RAD_OK;
 }
 
+/* U^2-Net (xuebinqin/U-2-Net's u2net.pth, u2netp.pth and their retrainings) or IS-Net
+ * (xuebinqin/DIS's isnet.pth, isnet-general-use.pth: the same stages behind a stride-2 conv_in,
+ * the mask read from side1 alone) as one torch.save or safetensors file, the module names kept
+ * under u2net. Every REBNCONV's BatchNorm is folded into its convolution here, in f32
+ * (u2net.<stage>.<rebnconv>.weight [out, in * 9] and .bias); side1..6, outconv and conv_in are kept
+ * as they are, flattened the same way (IS-Net's side2..6 are training-only and dropped). A
+ * `module.` prefix (a DataParallel save) is dropped. The stages' middle and output channels go to
+ * u2net.<stage>.mid / .out, an IS-Net's conv_in width to u2net.conv_in (0 for U^2-Net), and
+ * u2net.side, the side the picture is resized to, is the side the model was trained at: 320 for
+ * U^2-Net, 1024 for IS-Net (--set u2net.side=N to change it). */
+static bool u2net_names(const std::vector<std::string>& names) {
+    bool a = false, b = false;
+    for (std::string n : names) {
+        if (n.starts_with("module.")) n = n.substr(7);
+        a = a || n == "stage1.rebnconvin.conv_s1.weight";
+        b = b || n == "outconv.weight" || n == "conv_in.weight";
+    }
+    return a && b;
+}
+
+int Checkpoint::open_u2net(bool torch) {
+    RAD_TRY(load_single_file(torch));
+    std::unordered_map<std::string, const SrcTensor*> src;
+    for (const SrcTensor& t : tensors_)
+        src[t.name.starts_with("module.") ? t.name.substr(7) : t.name] = &t;
+    auto get = [&](const std::string& n) -> const SrcTensor* {
+        auto it = src.find(n);
+        return it == src.end() ? nullptr : it->second;
+    };
+    auto f32 = [](const SrcTensor* t) {
+        std::vector<float> v((size_t)t->numel());
+        for (size_t i = 0; i < v.size(); ++i)
+            v[i] = rad_load_f32((const uint8_t*)t->data, t->rad_dtype, (int64_t)i);
+        return v;
+    };
+    std::vector<SrcTensor> out;
+    auto put = [&](const std::string& name, std::vector<int64_t> shape, std::vector<float> d) {
+        SrcTensor v;
+        v.name = "u2net." + name;
+        v.rad_dtype = RAD_F32;
+        v.shape = std::move(shape);
+        v.owned = std::move(d);
+        v.bytes = (int64_t)v.owned.size() * 4;
+        out.push_back(std::move(v));
+    };
+    /* A convolution (and its BatchNorm when `bn`): weight [o, ...] flattened to [o, per]. */
+    auto conv = [&](const std::string& c, const std::string& to, const char* bn) -> int {
+        const SrcTensor *w = get(c + ".weight"), *b = get(c + ".bias");
+        if (!w || !b || w->shape.size() != 4 || w->shape[0] <= 0 || b->numel() != w->shape[0]) {
+            RAD_ERR("%s: %s is missing or not a biased 2-D convolution", path_.c_str(), c.c_str());
+            return RAD_E_FORMAT;
+        }
+        std::vector<float> W = f32(w), B = f32(b);
+        const int64_t o = w->shape[0], per = w->numel() / o;
+        if (bn) {
+            const std::string n = std::string(bn);
+            const SrcTensor *g = get(n + ".weight"), *be = get(n + ".bias");
+            const SrcTensor *mu = get(n + ".running_mean"), *var = get(n + ".running_var");
+            if (!g || !be || !mu || !var || g->numel() != o || be->numel() != o ||
+                mu->numel() != o || var->numel() != o) {
+                RAD_ERR("%s: %s's BatchNorm is incomplete", path_.c_str(), c.c_str());
+                return RAD_E_FORMAT;
+            }
+            const std::vector<float> G = f32(g), BE = f32(be), MU = f32(mu), VAR = f32(var);
+            for (int64_t i = 0; i < o; ++i) {
+                const float sc = (float)((double)G[i] / std::sqrt((double)VAR[i] + 1e-5));
+                for (int64_t j = 0; j < per; ++j) W[i * per + j] *= sc;
+                B[i] = (B[i] - MU[i]) * sc + BE[i];
+            }
+        }
+        put(to + ".weight", { o, per }, std::move(W));
+        put(to + ".bias", { o }, std::move(B));
+        return RAD_OK;
+    };
+    struct Stage { const char* name; int depth; };
+    static const Stage kStages[] = { { "stage1", 7 }, { "stage2", 6 }, { "stage3", 5 },
+                                     { "stage4", 4 }, { "stage5", 4 }, { "stage6", 4 },
+                                     { "stage5d", 4 }, { "stage4d", 4 }, { "stage3d", 5 },
+                                     { "stage2d", 6 }, { "stage1d", 7 } };
+    std::vector<std::pair<std::string, std::string>> kv;
+    for (const Stage& st : kStages) {
+        const std::string s = st.name;
+        std::vector<std::string> mods = { "rebnconvin" };
+        for (int k = 1; k <= st.depth; ++k) mods.push_back("rebnconv" + std::to_string(k));
+        for (int k = st.depth - 1; k >= 1; --k)
+            mods.push_back("rebnconv" + std::to_string(k) + "d");
+        for (const std::string& md : mods) {
+            const std::string c = s + "." + md;
+            RAD_TRY(conv(c + ".conv_s1", c, (c + ".bn_s1").c_str()));
+        }
+        kv.emplace_back("u2net." + s + ".mid",
+                        std::to_string(get(s + ".rebnconv1.conv_s1.weight")->shape[0]));
+        kv.emplace_back("u2net." + s + ".out",
+                        std::to_string(get(s + ".rebnconvin.conv_s1.weight")->shape[0]));
+    }
+    const bool isnet = get("conv_in.weight") != nullptr;
+    for (int i = 1; i <= (isnet ? 1 : 6); ++i) {
+        const std::string side = "side" + std::to_string(i);
+        RAD_TRY(conv(side, side, nullptr));
+    }
+    RAD_TRY(isnet ? conv("conv_in", "conv_in", nullptr) : conv("outconv", "outconv", nullptr));
+    /* Read before tensors_ is rebuilt below (src and its pointers die with it). */
+    const SrcTensor* first = get(isnet ? "conv_in.weight" : "stage1.rebnconvin.conv_s1.weight");
+    const int64_t in_ch = first->shape[1];
+    const int64_t out1 = get("stage1.rebnconvin.conv_s1.weight")->shape[0];
+    const int64_t mid1 = get("stage1.rebnconv1.conv_s1.weight")->shape[0];
+    const SrcTensor* oc = get(isnet ? "side1.weight" : "outconv.weight");
+    const bool one_out = oc->shape[0] == 1 && (isnet || oc->shape[1] == 6);
+    const bool conv_in_ok = !isnet || (first->shape[2] == 3 && first->shape[3] == 3 &&
+                                       first->shape[0] ==
+                                           get("stage1.rebnconvin.conv_s1.weight")->shape[1]);
+    if (in_ch != 3 || !one_out || !conv_in_ok) {
+        RAD_ERR("%s: a U^2-Net of %lld input channels and %lld outputs; served are RGB in and one "
+                "mask out", path_.c_str(), (long long)in_ch, (long long)oc->shape[0]);
+        return RAD_E_UNSUPPORTED;
+    }
+    tensors_.clear();
+    index_.clear();
+    for (SrcTensor& v : out) {
+        index_.emplace(v.name, tensors_.size());
+        tensors_.push_back(std::move(v));
+    }
+    for (SrcTensor& v : tensors_) v.data = v.owned.data();
+
+    meta_.arch = "u2net";
+    meta_.set("radiance.text", "none");
+    const size_t slash = path_.find_last_of('/');
+    meta_.name = slash == std::string::npos ? path_ : path_.substr(slash + 1);
+    meta_.kv("u2net.in", "3");
+    meta_.kv("u2net.conv_in", isnet ? std::to_string(first->shape[0]) : "0");
+    meta_.kv("u2net.side", isnet ? "1024" : "320");
+    for (const auto& [k, v] : kv) meta_.kv(k, v);
+    {
+        RadModelMeta& m = meta_.m;
+        m.n_layers = (int64_t)tensors_.size() / 2;
+        m.n_embd = out1;
+        m.head_dim = m.n_embd;
+        m.n_head = m.n_head_kv = 1;
+        m.n_ff = mid1;
+        m.n_vocab = 1;
+        m.n_ctx_train = 320 * 320;
+        m.rms_eps = 1e-5f;
+        m.rope_theta = 10000.0f;
+        m.rope_scale = 1.0f;
+    }
+    meta_.finish();
+    RAD_INFO("%s: U^2-Net, %lld convolutions, stage1 %lld middle and %lld output channels",
+             path_.c_str(), (long long)tensors_.size() / 2, (long long)mid1, (long long)out1);
+    return RAD_OK;
+}
+
 /* SeedVR2 (ByteDance-Seed's one-step restorer) as ComfyUI-SeedVR2 ships its DiT: one safetensors of
  * E4M3 values without scales (seedvr2_ema_3b_fp8_e4m3fn.safetensors), the VAE
  * (ema_vae_fp16.safetensors) and the fixed positive prompt (pos_emb.pt) added beside it with
@@ -2793,10 +3150,23 @@ int Checkpoint::open_safetensors(const std::string& path) {
             std::vector<std::string> names;
             for (const auto& t : probe.tensors()) names.push_back(t.name);
             if (dat_names(names)) return open_dat(false);
+            if (u2net_names(names)) return open_u2net(false);
             if (seedvr2_names(names)) return open_seedvr2();
             if (esrgan_names(names)) return open_esrgan(false);
             if (realplksr_names(names)) return open_realplksr(false);
         }
+    } else if (!is_index && !path_exists(dir_ + "/model.safetensors.index.json") &&
+               !path_exists(dir_ + "/model.safetensors") &&
+               (path_exists(dir_ + "/consolidated.safetensors.index.json") ||
+                path_exists(dir_ + "/consolidated.safetensors"))) {
+        /* Mistral's native release names its shards `consolidated-0000N-of-0000M.safetensors`
+         * under `consolidated.safetensors.index.json` (or one `consolidated.safetensors`). The
+         * HF names win where a repo ships both. */
+        if (path_exists(dir_ + "/consolidated.safetensors.index.json"))
+            RAD_TRY(shard_list(dir_, dir_ + "/consolidated.safetensors.index.json", true, &shards,
+                               &owner));
+        else
+            shards.push_back(dir_ + "/consolidated.safetensors");
     } else {
         RAD_TRY(shard_list(dir_, is_index ? path : dir_ + "/model.safetensors.index.json",
                            is_index, &shards, &owner));
@@ -2804,7 +3174,12 @@ int Checkpoint::open_safetensors(const std::string& path) {
     for (const auto& sh : shards) RAD_TRY(add_shard(sh, "", owner.empty() ? nullptr : &owner));
 
     const std::string& md = meta_dir_.empty() ? dir_ : meta_dir_;
-    RAD_TRY(meta_from_config_json(md, &meta_));
+    /* A Mistral-native release states its geometry in params.json and ships no config.json; a
+     * config.json, where both exist (an HF conversion beside the native files), wins. */
+    if (!path_exists(md + "/config.json") && path_exists(md + "/params.json"))
+        RAD_TRY(meta_from_params_json(md, &meta_));
+    else
+        RAD_TRY(meta_from_config_json(md, &meta_));
     RAD_TRY(meta_merge_generation_config(md, &meta_));
     RAD_TRY(meta_merge_preprocessor_configs(md, &meta_));
     /* Both Qwen3 retrieval releases advertise Qwen3ForCausalLM. Their sentence-transformers
@@ -2887,6 +3262,11 @@ int Checkpoint::open_safetensors(const std::string& path) {
     }
     if (meta_.arch == "raon1mini") RAD_TRY(raon_mhc_fuse());
     if (meta_.arch == "ming3tts") RAD_TRY(ming3tts_tables());
+    /* Matilda Quokka 1 saves the bare text model (`model.layers.*`): read it under the names the
+     * qwen35 plugins declare, the multimodal release's. */
+    if (const char* type = meta_.get("model_type"); type && std::strcmp(type, "quokka") == 0)
+        if (const int n = rename_prefix("model.", "model.language_model."); n < 0) return n;
+    if (meta_.arch == "voxcpm2") RAD_TRY(voxcpm2_tables());
     detect_import();
     retag_modelopt_blocks();
     meta_.finish();
@@ -3154,6 +3534,20 @@ void Checkpoint::detect_import() {
         return false;
     };
     const std::string qm = qc("quant_method");
+    /* Mistral's native release marks its packed experts in params.json's `converted` block, not in
+     * a quantization_config (its `quantization` block names the trainer's MXFP8 trunk numerics,
+     * while the trunk is stored BF16: the MistralLarge5 specification,). */
+    if (qm.empty()) {
+        const char* packed = meta_.get("converted.PackMxfp4RoutedExperts");
+        if (packed && std::strcmp(packed, "1") == 0) {
+            const char* fq = meta_.get("moe.experts_fake_quant");
+            if (!fq || std::strcmp(fq, "mxfp4") == 0) import_ = Import::MistralMx;
+            else
+                import_why_ = std::string("params.json packs the routed experts, but as '") + fq +
+                              "', not mxfp4, which is the one this reads";
+            return;
+        }
+    }
     if (qm == "fp8" && qc("expert_dtype") == "mxfp4") {
         /* ERNIE-5.5 mixed-precision checkpoint: MoE routed experts packed as I8 MXFP4 with
          * F8_E8M0 `_scale_inv` (group 32), trunk/MTP weights as 128x128 block F8_E4M3 with
@@ -3433,6 +3827,14 @@ void Checkpoint::detect_import() {
             if (k.starts_with("quantization_config.")) k = "imported_" + k;
 }
 
+/* Mistral's packed MXFP4 experts (Import::MistralMx): true when element 2j of a row is in a
+ * byte's low nibble and 2j+1 in its high one, which is RAD's fp4_e2m1 packing, so the bytes are
+ * the plane as shipped. the MistralLarge5 specification
+ * bytes without re-encoding (vLLM's dequantize_mxfp4_e8m0 and the FlashInfer EP LUT); Mistral's
+ * converter itself is not in the reference. If the golden comparison finds the other order, flip
+ * this one constant: import_piece then swaps every byte's nibbles. */
+constexpr bool kMistralMxfp4EvenLowNibble = true;
+
 namespace {
 
 /* Descriptor for 2D MXFP4 imported schemes (QuarkMx, ParoMx, ParoM2, ErnieMx I8, Fp8Mx I8):
@@ -3678,6 +4080,37 @@ int Checkpoint::import_piece(const std::string& name, const SrcTensor** codes,
                                         "_meta' beside its exponent plane, which the checkpoint's "
                                         "m2xfp4 grid stores the subgroup multipliers in");
         return register_mxfp4(w, e, mt);
+    }
+
+    if (im == Import::MistralMx) {
+        /* Mistral's packed MXFP4 routed experts (the MistralLarge5 specification): `X.weight` U8
+         * [N, K/2], codes along K, and `X.weight_scale` U8 [N, K/32], one e8m0 exponent per 32
+         * consecutive K of a row. Every other tensor -- the BF16 trunk, its F32 `qscale_weight`
+         * MX scales, the F32 router biases -- reads stock. */
+        const SrcTensor* w = find(name);
+        if (!w) return RAD_E_NOTFOUND;
+        if (w->rad_dtype == RAD_F8E4M3 && name.ends_with(".weight") &&
+            find(name.substr(0, name.size() - 6) + "qscale_weight"))
+            return refuse(RAD_E_UNSUPPORTED, "'" + name + "' is e4m3 beside an MX qscale_weight "
+                                             "(an MXFP8 trunk), which no kernel serves; this "
+                                             "release form stores the trunk in BF16");
+        if (w->rad_dtype != RAD_U8) return RAD_E_NOTFOUND;
+        const SrcTensor* e = find(name + "_scale");
+        if (!e)
+            return refuse(RAD_E_FORMAT, "'" + name + "' is packed U8 with no '" + name +
+                                        "_scale' e8m0 plane beside it");
+        RAD_TRY(check_mxfp4_2d(w, e, RAD_U8, "e8m0 exponent plane"));
+        if (kMistralMxfp4EvenLowNibble) return register_mxfp4(w, e, nullptr);
+        /* The other order: RAD's fp4_e2m1 holds element 2j in the low nibble, so swap each byte's
+         * nibbles into an owned copy (the whole tensor stays resident for the Checkpoint's life). */
+        sliced_.push_back(*w);
+        SrcTensor& c = sliced_.back();
+        const uint8_t* src = static_cast<const uint8_t*>(w->data);
+        c.owned_raw.resize((size_t)w->bytes);
+        for (int64_t i = 0; i < w->bytes; ++i)
+            c.owned_raw[(size_t)i] = (uint8_t)((src[i] >> 4) | (src[i] << 4));
+        c.data = c.owned_raw.data();
+        return register_mxfp4(&c, e, nullptr);
     }
 
     if (im == Import::ErnieMx) {
@@ -3973,7 +4406,7 @@ int Checkpoint::open(const std::string& path) {
     const bool torch = ends(".pth") || ends(".pt");
     const bool is_file = gguf || torch || ends(".safetensors") || ends("index.json");
     if (is_file) dir_ = slash == std::string::npos ? "." : path.substr(0, slash);
-    /* A lone torch.save file: upscaler checkpoints (ESRGAN, RealPLKSR, DAT). */
+    /* A lone torch.save file: image filter checkpoints (ESRGAN, RealPLKSR, DAT, U^2-Net). */
     if (torch) {
         TorchZipFile probe;
         std::string why;
@@ -3985,9 +4418,10 @@ int Checkpoint::open(const std::string& path) {
         for (const TorchTensor& t : probe.tensors()) names.push_back(t.name);
         if (dat_names(names)) return open_dat(true);
         if (realplksr_names(names)) return open_realplksr(true);
+        if (u2net_names(names)) return open_u2net(true);
         if (!esrgan_names(names)) {
-            RAD_ERR("%s: a torch.save file is read only as an upscaler (ESRGAN's RRDBNet, "
-                    "RealPLKSR or DAT), and this one is none of them", path.c_str());
+            RAD_ERR("%s: a torch.save file is read only as an image filter (ESRGAN's RRDBNet, "
+                    "RealPLKSR, DAT or U^2-Net), and this one is none of them", path.c_str());
             return RAD_E_UNSUPPORTED;
         }
         return open_esrgan(true);
@@ -4973,7 +5407,9 @@ static int resolve_derived(Checkpoint& ck, const std::vector<const RadNameMap*>&
         if (!a) return refuse(RAD_E_SHAPE, "a sub-tensor it names is not there");
     }
     const size_t rank = a->shape.size();
-    if (rank < 2 || rank > RAD_MAX_RANK)
+    /* Every mode but a folded batch norm works on a matrix; a batch norm's running mean, variance,
+     * gain and bias are vectors over the channels, and folding them leaves a vector. */
+    if ((rank < 2 && m.mode != RAD_MAP_BN) || rank > RAD_MAX_RANK)
         return refuse(RAD_E_SHAPE, "'" + a->name + "' has rank " + std::to_string(rank) +
                                    "; the map needs a matrix");
     int64_t n = 1;
@@ -5014,6 +5450,47 @@ static int resolve_derived(Checkpoint& ck, const std::vector<const RadNameMap*>&
         out->shape[rank - 1] = nc;
         out->why = "it is columns [" + std::to_string(c0) + ", " + std::to_string(c0 + nc) +
                    ") of '" + a->name + "', at convert -- a recipe rule stores it";
+    } else if (m.mode == RAD_MAP_BN) {
+        /* A batch norm the checkpoint ships in evaluation mode, folded into the per-channel affine
+         * it is: (x - mean) / sqrt(var + eps) * gain + bias is (x - mean') / std' with
+         * std' = std / gain and mean' = mean - bias * std / gain, so the model serves it with a
+         * channel norm and no eps. `concat_dim` picks which half this tensor is: 0 the mean', 1
+         * the std'. Every source is a vector over the same channels. */
+        const SrcTensor* v = ck.find(m.src[1]);
+        const SrcTensor* g = ck.find(m.src[2]);
+        const SrcTensor* b = ck.find(m.src[3]);
+        if (!v || !g || !b)
+            return refuse(RAD_E_NOTFOUND, "a batch norm folded from '" + std::string(m.src[0]) +
+                                          "', '" + m.src[1] + "', '" + m.src[2] + "' and '" +
+                                          m.src[3] + "', which " + ck.path() + " does not carry "
+                                                              "all of");
+        if (a->shape.size() != 1 || v->shape.size() != 1 || g->shape.size() != 1 ||
+            b->shape.size() != 1 || a->shape[0] != v->shape[0] || a->shape[0] != g->shape[0] ||
+            a->shape[0] != b->shape[0])
+            return refuse(RAD_E_SHAPE, "a batch norm's running mean, variance, gain and bias are "
+                                       "not one vector of the same length each");
+        std::vector<float> va((size_t)n), vg((size_t)n), vb((size_t)n);
+        if (piece_f32(*v, 0, n, va.data()) < 0 || piece_f32(*g, 0, n, vg.data()) < 0 ||
+            piece_f32(*b, 0, n, vb.data()) < 0)
+            return refuse(RAD_E_FORMAT, "a batch norm's variance, gain or bias cannot be read");
+        /* Zero is what a map written before RAD_MAP_BN had the field carries. */
+        const double eps = m.bn_eps > 0.0 ? m.bn_eps : 1e-5;
+        out->derived.resize((size_t)n);
+        for (int64_t i = 0; i < n; ++i) {
+            const double sd = std::sqrt((double)va[(size_t)i] + eps);
+            const double gain = (double)vg[(size_t)i];
+            if (gain == 0.0)
+                return refuse(RAD_E_SHAPE, "a batch norm's gain is zero at channel " +
+                                               std::to_string(i) + ", which folds to a division");
+            out->derived[(size_t)i] = m.concat_dim == 0
+                ? (float)((double)src[(size_t)i] - (double)vb[(size_t)i] * sd / gain)
+                : (float)(sd / gain);
+        }
+        out->rank = 1;
+        out->shape[0] = n;
+        out->trivial = false;
+        out->why = std::string("it is a batch norm folded from ") + m.src[0] + ", " + m.src[1] +
+                   ", " + m.src[2] + " and " + m.src[3] + ", at convert -- a recipe rule stores it";
     } else if (m.mode == RAD_MAP_TAP) {
         const int d = m.concat_dim;
         if (d < 0 || (size_t)d >= rank || rank < 3)
@@ -5119,8 +5596,14 @@ static int resolve_pad(Checkpoint& ck, const RadNameMap& m, bool optional, CkptW
         return refuse(RAD_E_NOTFOUND, "it needs checkpoint tensor " + names +
                                       ", which is not in " + ck.path());
     }
+    /* An imported checkpoint still ships some tensors plain (the DeepSeek-V4 release's BF16 vision
+     * patch weight beside its block-FP8 linears), so only a tensor with an imported form of its own
+     * is refused, not every tensor of an imported checkpoint. */
+    const SrcTensor* ic = nullptr;
+    const SrcTensor* is = nullptr;
+    std::string iwhy;
     if (a->rad_dtype == RAD_DT_INVALID || a->gptq_bits || a->ct_group || a->pbits ||
-        ck.imports_at(a->name) != Checkpoint::Import::None ||
+        ck.import_piece(a->name, &ic, &is, &iwhy) != RAD_E_NOTFOUND ||
         ck.find(a->name + "_scale_inv") || ck.find(a->name + "_scale") ||
         a->rad_dtype == RAD_F8E4M3 || a->rad_dtype == RAD_F8E5M2 ||
         rad_dtype_bits(a->rad_dtype) < 8) {
@@ -5174,7 +5657,7 @@ int ckpt_resolve(Checkpoint& ck, const Program& prog, const std::string& name, b
         return resolve_wnorm(ck, *maps.front(), optional, out, why);
     if (maps.front()->mode == RAD_MAP_TRANSPOSE || maps.front()->mode == RAD_MAP_EMA ||
         maps.front()->mode == RAD_MAP_TAP || maps.front()->mode == RAD_MAP_COLS ||
-        maps.front()->mode == RAD_MAP_MUL)
+        maps.front()->mode == RAD_MAP_MUL || maps.front()->mode == RAD_MAP_BN)
         return resolve_derived(ck, maps, optional, out, why);
     struct Src1 { const char* name; int index; int64_t rows; };
     std::vector<Src1> srcs;
@@ -6769,6 +7252,176 @@ int Checkpoint::ming3tts_tables() {
                 }
             }
             add_f32("ming.fbank_mel", { Nm, Kb }, std::move(M));
+        }
+    }
+    return RAD_OK;
+}
+
+/* VoxCPM2 (checkpoint.h). Every table matches OpenBMB/VoxCPM's reference inference:
+ *
+ *   voxcpm2.rope       [8192, 128]  MiniCPMLongRoPE cos | sin in f32 using `short_factor` (64
+ *                                   floats from lm_config.rope_scaling.short_factor; scaling_factor
+ *                                   is 1 because max_position_embeddings == original = 32768)
+ *   voxcpm2.dit_rope   [11, 128]    rows 0..10 of the same table, for LocalDiT (11 rows: 2 mu,
+ *                                   1 time, 4 cond, 4 x) and LocalEncoder (first 5 rows)
+ *   voxcpm2.dt         [9]          sway Euler step sizes bf16(t_span[k + 1] - t_span[k + 2]) for
+ *                                   the 9 non-zero CFG-Zero* steps (step 0 is zero-init)
+ *   voxcpm2.temb       [9, 1024]    time_mlp(sinusoid(t)) + delta_time_mlp(sinusoid(0)) per step
+ *   voxcpm2.sr_scale.I / .sr_bias.I [C] f32  bucket 3 (48 kHz) slice of AudioVAE V2's
+ *                                   decoder.sr_cond_model.{2..7}.{scale,bias}_embed.weight */
+int Checkpoint::voxcpm2_tables() {
+    auto bf = [](float v) -> float {
+        uint32_t u;
+        std::memcpy(&u, &v, 4);
+        if ((u & 0x7f800000u) != 0x7f800000u) u += 0x7fffu + ((u >> 16) & 1u);
+        u &= 0xffff0000u;
+        float r;
+        std::memcpy(&r, &u, 4);
+        return r;
+    };
+    auto add_f32 = [&](const std::string& name, std::vector<int64_t> shape, std::vector<float>&& v) {
+        if (index_.count(name)) return;
+        SrcTensor s;
+        s.name = name;
+        s.rad_dtype = RAD_F32;
+        s.shape = std::move(shape);
+        s.owned = std::move(v);
+        s.data = s.owned.data();
+        s.bytes = (int64_t)(s.owned.size() * sizeof(float));
+        index_.emplace(s.name, tensors_.size());
+        tensors_.push_back(std::move(s));
+    };
+
+    /* 1. MiniCPMLongRoPE tables (head_dim 128, half 64, theta from config, short_factor[64]). */
+    {
+        constexpr int64_t P = 8192, half = 64, D = 128;
+        const double theta = meta_.m.rope_theta > 0.0f ? (double)meta_.m.rope_theta : 10000.0;
+        double sf[half];
+        for (int i = 0; i < half; ++i) sf[i] = 1.0;
+        if (const char* s = meta_.get("lm_config.rope_scaling.short_factor")) {
+            const char* p = s;
+            int idx = 0;
+            while (*p && idx < half) {
+                while (*p == ' ') ++p;
+                if (!*p) break;
+                char* end = nullptr;
+                const double val = std::strtod(p, &end);
+                if (end == p || !(val > 0.0)) {
+                    RAD_ERR("voxcpm2: lm_config.rope_scaling.short_factor has a bad entry at %d",
+                            idx);
+                    return RAD_E_FORMAT;
+                }
+                sf[idx++] = val;
+                p = end;
+            }
+            if (idx != half) {
+                RAD_ERR("voxcpm2: lm_config.rope_scaling.short_factor has %d entries, expected %d",
+                        idx, (int)half);
+                return RAD_E_FORMAT;
+            }
+        }
+        std::vector<float> t((size_t)(P * D));
+        double inv[half];
+        for (int i = 0; i < half; ++i)
+            inv[i] = (1.0 / std::pow(theta, (double)(2 * i) / (double)D)) / sf[i];
+        for (int64_t p = 0; p < P; ++p)
+            for (int i = 0; i < half; ++i) {
+                const double a = (double)p * inv[i];
+                t[(size_t)(p * D + i)] = (float)std::cos(a);
+                t[(size_t)(p * D + half + i)] = (float)std::sin(a);
+            }
+        std::vector<float> dt(t.begin(), t.begin() + 11 * D);
+        add_f32("voxcpm2.rope", { P, D }, std::move(t));
+        add_f32("voxcpm2.dit_rope", { 11, D }, std::move(dt));
+    }
+
+    /* 2. LocalDiT 10-step sway Euler schedule (step 0 is CFG-Zero* zero-init; 9 active steps). */
+    {
+        constexpr int kSteps = 10, kActive = 9;
+        constexpr int64_t D = 1024, half = 512;
+        const double pi = 3.14159265358979323846;
+        float tspan[kSteps + 1];
+        for (int k = 0; k <= kSteps; ++k) {
+            const float lin = bf(1.0f - (float)k / (float)kSteps);
+            const float c = bf((float)std::cos(0.5 * pi * (double)lin));
+            tspan[k] = bf(lin + bf(c - 1.0f + lin));
+        }
+        std::vector<float> dts((size_t)kActive);
+        for (int k = 0; k < kActive; ++k) dts[(size_t)k] = bf(tspan[k + 1] - tspan[k + 2]);
+        add_f32("voxcpm2.dt", { kActive }, std::move(dts));
+
+        auto run_mlp = [&](const char* pre, const float* x, float* out) -> int {
+            const SrcTensor* w1 = find(std::string(pre) + "linear_1.weight");
+            const SrcTensor* b1 = find(std::string(pre) + "linear_1.bias");
+            const SrcTensor* w2 = find(std::string(pre) + "linear_2.weight");
+            const SrcTensor* b2 = find(std::string(pre) + "linear_2.bias");
+            if (!w1 || !b1 || !w2 || !b2 || w1->numel() != D * D || b1->numel() != D ||
+                w2->numel() != D * D || b2->numel() != D) {
+                RAD_ERR("voxcpm2: %slinear_{1,2}.{weight,bias} missing or not [1024, 1024]", pre);
+                return RAD_E_FORMAT;
+            }
+            std::vector<float> W1((size_t)(D * D)), B1((size_t)D);
+            std::vector<float> W2((size_t)(D * D)), B2((size_t)D), h((size_t)D);
+            RAD_TRY(piece_f32(*w1, 0, D * D, W1.data()));
+            RAD_TRY(piece_f32(*b1, 0, D, B1.data()));
+            RAD_TRY(piece_f32(*w2, 0, D * D, W2.data()));
+            RAD_TRY(piece_f32(*b2, 0, D, B2.data()));
+            for (int64_t o = 0; o < D; ++o) {
+                double acc = 0.0;
+                for (int64_t i = 0; i < D; ++i) acc += (double)x[i] * W1[(size_t)(o * D + i)];
+                const float v = bf((float)acc + B1[(size_t)o]);
+                h[(size_t)o] = bf(v / (1.0f + std::exp(-v)));
+            }
+            for (int64_t o = 0; o < D; ++o) {
+                double acc = 0.0;
+                for (int64_t i = 0; i < D; ++i) acc += (double)h[i] * W2[(size_t)(o * D + i)];
+                out[o] = bf((float)acc + B2[(size_t)o]);
+            }
+            return RAD_OK;
+        };
+        auto sinusoid = [&](float tv, float* out) {
+            const double step = std::log(10000.0) / (double)(half - 1);
+            for (int64_t i = 0; i < half; ++i) {
+                const double a = 1000.0 * (double)tv * std::exp(-(double)i * step);
+                out[i] = bf((float)std::sin(a));
+                out[half + i] = bf((float)std::cos(a));
+            }
+        };
+
+        std::vector<float> z_sin((size_t)D), dt_emb((size_t)D);
+        sinusoid(0.0f, z_sin.data());
+        RAD_TRY(run_mlp("feat_decoder.estimator.delta_time_mlp.", z_sin.data(), dt_emb.data()));
+
+        std::vector<float> temb((size_t)(kActive * D)), t_sin((size_t)D), t_out((size_t)D);
+        for (int k = 0; k < kActive; ++k) {
+            sinusoid(tspan[k + 1], t_sin.data());
+            RAD_TRY(run_mlp("feat_decoder.estimator.time_mlp.", t_sin.data(), t_out.data()));
+            for (int64_t o = 0; o < D; ++o)
+                temb[(size_t)(k * D + o)] = bf(t_out[(size_t)o] + dt_emb[(size_t)o]);
+        }
+        add_f32("voxcpm2.temb", { kActive, D }, std::move(temb));
+    }
+
+    /* 3. AudioVAE V2 48 kHz sample-rate conditioning (bucket 3 of [20000, 30000, 40000]). */
+    if (find("audiovae.state_dict.decoder.sr_cond_model.2.scale_embed.weight")) {
+        static const int kIdx[6] = { 2, 3, 4, 5, 6, 7 };
+        for (int idx : kIdx) {
+            for (int kind = 0; kind < 2; ++kind) {
+                const char* src_k = kind == 0 ? "scale_embed.weight" : "bias_embed.weight";
+                const char* dst_k = kind == 0 ? "sr_scale" : "sr_bias";
+                const std::string sn = "audiovae.state_dict.decoder.sr_cond_model." +
+                                       std::to_string(idx) + "." + src_k;
+                const SrcTensor* t = find(sn);
+                if (!t || t->shape.size() != 2 || t->shape[0] < 4 || t->shape[1] <= 0) {
+                    RAD_ERR("voxcpm2: %s missing or not [>=4, C]", sn.c_str());
+                    return RAD_E_FORMAT;
+                }
+                const int64_t C = t->shape[1];
+                std::vector<float> row((size_t)C);
+                RAD_TRY(piece_f32(*t, 3 * C, C, row.data()));
+                add_f32("voxcpm2." + std::string(dst_k) + "." + std::to_string(idx),
+                        { C }, std::move(row));
+            }
         }
     }
     return RAD_OK;

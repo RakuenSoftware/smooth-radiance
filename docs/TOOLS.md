@@ -42,6 +42,8 @@ Packs a `.gguf`, `.safetensors`, `index.json`, or Hugging Face checkpoint direct
 rad-convert <input> -o <model.rad> [options]
 ```
 
+A GGUF split (`<name>-00001-of-0000N.gguf` .. `<name>-0000N-of-0000N.gguf`, as `gguf-split` writes it) is given by its first part: the other parts are read from beside it and the split converts as one checkpoint. A missing part, a part whose `split.*` keys disagree with the first's, a tensor in two parts, or naming a part other than the first stops the conversion.
+
 **Common flags:**
 - `--recipe FILE` — Quantisation recipe file (see syntax below).
 - `--quant 'PATTERN=QUANTISER:k=v,...'` — Inline rule prepended ahead of `--recipe` (repeatable).
@@ -129,6 +131,13 @@ rad-schemas build/radiance_home/kernels/libref.so build/radiance_home/kernels/li
 
 # Verify tokenizer against reference & HF IDs
 rad-tokcheck tokenizer.json corpus.txt --hf-dir hf_ids/
+
+# A Mistral Tekken release (tekken.json only): convert, then check ids and decode round trip
+# against the independent tiktoken-style reference (tools/tekken_ref.py)
+python3 tools/tekken_to_hf.py tekken.json tok/
+python3 tools/tekken_ref.py tekken.json --selftest --corpus corpus/
+rad-tokcheck tok/tokenizer.json corpus/*.txt --hf-dir corpus/special --roundtrip --no-ref
+rad-tokcheck tok/tokenizer.json corpus/*.txt --hf-dir corpus/user --user --roundtrip --no-ref
 
 # Migrate legacy CLI flags to YAML
 rad-yaml --model model.rad --tp 2 --kv-cache-dtype i8 > radiance.yaml

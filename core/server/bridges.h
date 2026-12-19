@@ -14,6 +14,8 @@
 #pragma once
 #include "iface.h"
 #include "mem/kvtier.h"
+#include "mm/align.h"
+#include "text/tokenizer.h"
 #include "sink.h"
 
 #if !defined(RAD_SERVER_NO_ENGINE_BRIDGE) && \
@@ -404,6 +406,7 @@ public:
         if (id < 0 || id >= vocab_->n_tokens()) return std::string();
         return utf8_sanitize(vocab_->text(id));
     }
+    int32_t find(std::string_view text) const override { return vocab_->find(text); }
     std::string token_bytes(int32_t id) const override {
         if (id < 0 || id >= vocab_->n_tokens()) return std::string();
         return tok_.decode({ id }, /*render_special=*/true);
@@ -915,7 +918,14 @@ private:
  * image-only tower is refused with a reason instead of processed into unencodable patches. */
 class MultimodalBridge final : public IMultimodal {
 public:
-    MultimodalBridge(const mm::Processor* p, uint32_t modalities) : p_(p), mod_(modalities) {}
+    /* `at` is a tokeniser over the container's SECOND vocabulary, which spells the alignment
+     * labels, and `tok` the text model's, whose pieces are the words of a language written without
+     * spaces. Both are optional: a model whose encoder declares no alignment readback needs
+     * neither. */
+    MultimodalBridge(const mm::Processor* p, uint32_t modalities,
+                     mm::AudioConfig ac = mm::AudioConfig{}, const rad::Tokenizer* at = nullptr,
+                     const rad::Tokenizer* tok = nullptr)
+        : p_(p), mod_(modalities), ac_(ac), at_(at), tok_(tok) {}
 
     bool accepts(MediaKind k) const override {
         if (!p_ || !mm::decoder_available()) return false;
@@ -1017,9 +1027,34 @@ public:
         return p_->audio_from(samples, out, why);
     }
 
+    /* A model times words when it declares an alignment vocabulary and the container carries that
+     * vocabulary's tokenizer. Naming the family here would make a second CTC-head model a core
+     * edit; `align_word` and the tokenizer are what the declaration amounts to. */
+    bool aligns_words() const override {
+        return accepts(MediaKind::Audio) && !ac_.align_word.empty() && at_ != nullptr;
+    }
+
+    int align_words(const std::shared_ptr<mm::Item>& item, const std::string& text,
+                    int split, int64_t frames,
+                    std::vector<mm::AlignWord>* out, std::string* why) override {
+        if (!accepts(MediaKind::Audio)) { if (why) *why = "audio is not served"; return RAD_E_UNSUPPORTED; }
+        mm::AlignConfig cfg;
+        cfg.hop          = ac_.hop;
+        cfg.rate         = ac_.rate;
+        cfg.merge        = ac_.merge;
+        cfg.window       = ac_.align_window;
+        cfg.penalty      = ac_.align_penalty;
+        cfg.min_duration = ac_.align_min_duration;
+        cfg.blank        = at_ ? at_->vocab().find(ac_.align_word) : -1;
+        return mm::align_words(*item, text, split, frames, cfg, at_, tok_, out, why);
+    }
+
 private:
     const mm::Processor* p_;
     uint32_t             mod_;
+    mm::AudioConfig      ac_;
+    const rad::Tokenizer* at_  = nullptr;
+    const rad::Tokenizer* tok_ = nullptr;
 };
 
 }  /* namespace server */

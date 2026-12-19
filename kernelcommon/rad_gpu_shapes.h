@@ -740,6 +740,10 @@ extern "C" int RAD_SHAPES_FN(shape_dsa_index_store)(const RadParam* p, int n_p, 
         opd((uint32_t)RAD_F32, M),
         opd_idx(M, 0, pages * bs, -1, (uint32_t)RAD_OPD_F_IDX_UNIQUE),
         opd((uint32_t)RAD_U8, pages, 1, bs, n + 4),
+        opd_none(),
+        opd_none(),
+        opd_none(),
+        opd_none(),
     };
     RAD_SHAPE_PICK(list);
 }
@@ -2286,7 +2290,7 @@ extern "C" int RAD_SHAPES_FN(shape_gated_quant_fp8)(const RadParam* p, int n_p, 
 #if RAD_SHAPES_IS_R4D
     const int64_t g = pi(p, n_p, "group", RAD_SHAPES_SYM(I8_GROUP));
     const uint32_t D = dt_act(p, n_p, "dtype");
-    if (g != RAD_SHAPES_SYM(I8_GROUP)) return RAD_E_UNSUPPORTED;
+    if (g != RAD_SHAPES_SYM(I8_GROUP) && g != 32) return RAD_E_UNSUPPORTED;
 #else
     const int64_t g = pi(p, n_p, "group", RAD_SHAPES_SYM(FP8_BLOCK));
     const uint32_t D = dt_act(p, n_p, "dtype");

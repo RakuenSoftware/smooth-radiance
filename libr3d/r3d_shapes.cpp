@@ -1024,6 +1024,32 @@ int r3d_shape_attn_paged_i8_tree(const RadParam* p, int n_p, int operand, RadOpd
     R3D_PICK(list);
 }
 
+
+/* attn_paged_rel (Inkling 2's attention, r3dh_attn_rel.hip): attn_paged's operands, then r
+ * [q_len, n_head, d_rel] at q's dtype, rel_proj [d_rel, extent] f32 and sinks [q_len, n_head] f32,
+ * then out. (libr4d's and libhalo's, as shared, in this file's own helpers.) */
+int r3d_shape_attn_paged_rel(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    if (operand < 7) {
+        const uint32_t kv = rad_dtype_parse(gs(p, n_p, "kv_dtype"));
+        return kv == (uint32_t)RAD_I8 ? r3d_shape_attn_paged_i8(p, n_p, operand, out)
+                                      : r3d_shape_attn_paged(p, n_p, operand, out);
+    }
+    if (operand == 10) return r3d_shape_attn_paged(p, n_p, 7, out);
+    const int64_t q_len = gi(p, n_p, "q_len", 0);
+    const int64_t nh    = gi(p, n_p, "n_head", 0);
+    const int64_t dr    = gi(p, n_p, "d_rel", 0);
+    const int64_t ext   = gi(p, n_p, "extent", 0);
+    if (q_len <= 0 || nh <= 0 || dr <= 0 || ext <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t Q = act_dt(p, n_p);
+    const RadOpdDesc list[] = {
+        opd_none(), opd_none(), opd_none(), opd_none(), opd_none(), opd_none(), opd_none(),
+        opd(Q, q_len, nh, dr),
+        opd((uint32_t)RAD_F32, dr, ext),
+        opd((uint32_t)RAD_F32, q_len, nh)
+    };
+    R3D_PICK(list);
+}
+
 /* attn_paged_gate_had_quant (r3d_attn_decode_h256.hip's ghq entries): r3d_shape_attn_paged_i8's
  * eight operands, then the gate and the quantiser's two outputs over the same (token, head) rows. */
 int r3d_shape_attn_paged_ghq_i8(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
@@ -1292,3 +1318,94 @@ int r3d_shape_sample_typical(const RadParam* p, int n_p, int o, RadOpdDesc* out)
 int r3d_shape_sample_xtc(const RadParam* p, int n_p, int o, RadOpdDesc* out) {
     return r3d_shape_narrow(p, n_p, o, out);
 }
+
+/* ==================================================================== r3d_inkling.hip
+ *
+ * Inkling 2's drafter-side fusions, ported from libr4d: the same descriptions as libr4d's
+ * (kernelcommon/rad_gpu_shapes.h's r4d block, transcribed here because libhalo also includes that
+ * header and its gate must not move). M and the others read as the band's bound, as everywhere.
+ */
+
+extern "C" {
+
+int r3d_shape_loop_ctl(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0), rank = gi(p, n_p, "rank", 0);
+    if (M <= 0 || n <= 0 || rank <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t dt = act_dt(p, n_p);
+    const RadOpdDesc l[] = {
+        opd(dt, M, n),          /* x */
+        opd(dt, M, n),          /* msg */
+        opd(dt, rank, 2 * n),   /* w_down */
+        opd(dt, n, rank),       /* w_gain */
+        opd(dt, n, rank),       /* w_forget */
+        opd(dt, M, n),          /* y */
+    };
+    R3D_PICK(l);
+}
+
+int r3d_shape_loop_ctl_blend(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0);
+    if (M <= 0 || n <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t dt = act_dt(p, n_p);
+    const RadOpdDesc l[] = {
+        opd(dt, M, n),          /* x */
+        opd(dt, M, n),          /* msg */
+        opd(dt, M, n),          /* gp */
+        opd(dt, M, n),          /* fp */
+        opd(dt, M, n),          /* y */
+    };
+    R3D_PICK(l);
+}
+
+int r3d_shape_plane_copy(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0);
+    if (M <= 0 || n <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t dt = act_dt(p, n_p);
+    const RadOpdDesc l[] = {
+        opd(dt, M, n),          /* src */
+        opd(dt, M, n),          /* ref */
+        opd(dt, M, n),          /* dst */
+    };
+    R3D_PICK(l);
+}
+
+int r3d_shape_kv_clip_norm_store(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M   = gi(p, n_p, "M", 0);
+    const int64_t HD  = gi(p, n_p, "head_dim", 0);
+    const int64_t KVH = gi(p, n_p, "n_head_kv", 0);
+    const int64_t BS  = gi(p, n_p, "block_size", 0);
+    if (M <= 0 || HD <= 0 || KVH <= 0 || BS <= 0) return RAD_E_UNSUPPORTED;
+    bool is_i8 = false;
+    for (int i = 0; i < n_p; ++i)
+        if (std::strcmp(p[i].key, "kv_dtype") == 0 && p[i].kind == RAD_P_STR && p[i].sval)
+            is_i8 = std::strcmp(p[i].sval, "i8") == 0;
+    const int64_t kv_cols = is_i8 ? (2 * HD + 4) : (2 * HD);
+    const uint32_t kv_dt  = is_i8 ? (uint32_t)RAD_I8 : (uint32_t)RAD_BF16;
+    const RadOpdDesc l[] = {
+        opd((uint32_t)RAD_BF16, M, KVH * HD),   /* k */
+        opd((uint32_t)RAD_BF16, M, KVH * HD),   /* v */
+        opd((uint32_t)RAD_I32, M),              /* slot_mapping */
+        opd(kv_dt, 4, KVH, BS, kv_cols),        /* kv_cache */
+    };
+    R3D_PICK(l);
+}
+
+int r3d_shape_qr_l2_clip(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M  = gi(p, n_p, "M", 0);
+    const int64_t nq = gi(p, n_p, "nq", 0);
+    const int64_t nr = gi(p, n_p, "nr", 0);
+    if (M <= 0 || nq <= 0 || nr <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t dt = act_dt(p, n_p);
+    const RadOpdDesc l[] = {
+        opd(dt, M, nq),             /* xq */
+        opd(dt, nq),                /* wq */
+        opd(dt, M, nr),             /* xr */
+        opd(dt, nr),                /* wr */
+        opd(dt, M, nq),             /* yq */
+        opd(dt, M, nr),             /* yr */
+        opd((uint32_t)RAD_I32, M),  /* positions */
+    };
+    R3D_PICK(l);
+}
+
+}  /* extern "C" */

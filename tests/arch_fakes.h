@@ -154,6 +154,9 @@ struct RadBuilder {
     /* The image generator's declaration (rad_declare_generator), if any. */
     RadGeneratorDecl generator{};
     std::string      generator_name;
+    /* rad_gen_recommend's steps and guidance; steps 0 when not called. */
+    int64_t rec_steps[2] = { 0, 0 };
+    double  rec_cfg[2] = { -1.0, -1.0 };
 
     /* Adapter key names (rad_lora_root, rad_lora_alias): (native, spellings), and each alias as
      * (native, from, to, from_lo, from_hi, to_lo). Runtime targets (rad_lora_source_targeted):
@@ -399,6 +402,17 @@ extern "C" int rad_declare_generator(RadBuilder* b, const RadGeneratorDecl* d) {
     if (!b || !d || !d->image_out || b->logits || b->pooled) return RAD_E_INVAL;
     b->generator = *d;
     b->generator_name = d->name ? d->name : "";
+    return RAD_OK;
+}
+
+/* Recorded: a generator's recommended ranges. */
+extern "C" int rad_gen_recommend(RadBuilder* b, int64_t min_steps, int64_t max_steps,
+                                 double min_cfg, double max_cfg) {
+    if (!b || min_steps < 1 || max_steps < min_steps || max_cfg < min_cfg) return RAD_E_INVAL;
+    b->rec_steps[0] = min_steps;
+    b->rec_steps[1] = max_steps;
+    b->rec_cfg[0] = min_cfg;
+    b->rec_cfg[1] = max_cfg;
     return RAD_OK;
 }
 
@@ -1177,6 +1191,46 @@ std::vector<std::string> lint_step(const RadBuilder& b, const std::vector<const 
             }
             for (rad_buf h : wr) last_write[h] = pos;
         }
+    }
+    return bad;
+}
+
+/* The declared transients no issue of these passes writes, by name.
+ *
+ * lint_step cannot carry this: its cases look at what the issues DO, and most tests here hand-write
+ * a step that issues a subset of what the plugin declares, so "never written" is the normal case
+ * rather than a fault. A plugin whose real step() is under test is different -- there every declared
+ * transient should be written, and one that is not means the declaration and the issue disagree.
+ * That is how a boundary head's chain plane survived: the declaration named it, step() issued an
+ * older chain that wrote a different buffer, and the add then read the convolution's output where
+ * the reference's reads the block's input.
+ *
+ * An input buffer the caller fills and anything live over the whole program are excluded, as they
+ * are meant to have no write here. */
+std::vector<std::string> lint_unissued(const RadBuilder& b,
+                                       const std::vector<const RadCtx*>& passes) {
+    std::vector<std::string> bad;
+    const std::vector<Live> L = liveness(b);
+    std::vector<char> written(b.bufs.size() + 1, 0);
+    for (const RadCtx* c : passes) {
+        for (const RecIssue& is : c->issues) {
+            /* The operands THIS issue passed, not the op's declared ones: an issue that hands a
+             * different buffer than the declaration names is exactly the fault being looked for. */
+            for (const RadOperand& od : is.opd) {
+                if (od.kind != RAD_OPK_BUF) continue;
+                if (od.handle >= 1 && od.handle < (rad_buf)written.size()) {
+                    const RadBufDecl& d = b.bufs[od.handle - 1].d;
+                    if (d.kind == RAD_BUF_TRANSIENT || d.kind == 0) written[od.handle] = 1;
+                }
+            }
+        }
+        for (const auto& cp : c->copies)
+            if (cp.second >= 1 && cp.second < (rad_buf)written.size()) written[cp.second] = 1;
+    }
+    for (size_t i = 1; i <= b.bufs.size(); ++i) {
+        const rad_buf h = (rad_buf)i;
+        if (!L[h].transient || !L[h].planned || written[h]) continue;
+        bad.push_back(b.bufs[i - 1].name);
     }
     return bad;
 }

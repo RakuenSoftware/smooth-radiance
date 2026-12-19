@@ -1160,6 +1160,12 @@ static const RadConstraint cAttnDenseH80[] = {
 static const RadConstraint cAttnDenseH96[] = {
     C_EQ("head_dim", 96), C_EQ("gqa", 1), C_IN("dtype", "bf16"),
 };
+/* head_dim 160 without GQA: Cohere Transcribe 2's conformer, eight heads of 160 over a 1280-wide
+ * encoder. Its attention is bidirectional over cu_seqlens segments, which is the same shape as the
+ * vision towers' at 80 and 96 and so runs the same instantiation. */
+static const RadConstraint cAttnDenseH160[] = {
+    C_EQ("head_dim", 160), C_EQ("gqa", 1), C_IN("dtype", "bf16"),
+};
 static const RadConstraint cAttnVit[] = {
     C_EQ("head_dim", 72), C_EQ("gqa", 1), C_EQ("causal", 0), C_IN("dtype", "bf16"),
 };
@@ -3657,6 +3663,12 @@ ROW_DEV_NOTUNE("attn_dense_h96_bf16", "attn_dense", "attn",
     "head_dim 96, multi-head (no GQA), q/k/v/o at their own token pitches (column slices of a fused projection allowed)",
     D_11,
     HALO_PRIO_ONLY, cAttnDenseH96, halo_rad_attn_dense),
+
+ROW_DEV_NOTUNE("attn_dense_h160_bf16", "attn_dense", "attn",
+    D_14,
+    "head_dim 160, multi-head (no GQA), q/k/v/o at their own token pitches (column slices of a fused projection allowed)",
+    D_11,
+    HALO_PRIO_ONLY, cAttnDenseH160, halo_rad_attn_dense),
 
 ROW_DEV_NOTUNE("attn_dense_h256_bf16", "attn_dense", "attn",
     D_14,

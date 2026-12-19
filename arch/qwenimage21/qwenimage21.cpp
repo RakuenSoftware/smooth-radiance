@@ -787,6 +787,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         d.max_lanes = kMaxLanes;
         d.image_out = m.b_img;
         RAD_ARCH_TRY(rad_declare_generator(b, &d));
+        /* Turbo on its fixed schedule; the base around its 40 steps. Neither states a guidance
+         * range: both run unguided by default. */
+        if (sig.empty()) RAD_ARCH_TRY(rad_gen_recommend(b, 30, 50, -1.0, -1.0));
+        else RAD_ARCH_TRY(rad_gen_recommend(b, d.default_steps, d.default_steps, -1.0, -1.0));
     }
 
     rad_note(b, "rank %d/%d: Qwen-Image 2.1%s -- text encoder %lld layers (%lld heads, %lld KV "

@@ -59,7 +59,7 @@ std::vector<Row> cpp_rows() {
 }
 
 /* The layout at RAD_ABI_VERSION 51 / RAD_FORMAT_VER 2 (see the file header). */
-constexpr uint32_t kTableAbi = 51, kTableFormat = 2;
+constexpr uint32_t kTableAbi = 52, kTableFormat = 2;
 const AbiRow kTable[] = {
 #include "abi_layout_table.h"
 };
@@ -248,7 +248,8 @@ TEST(the_checkpoint_cut_fields_are_appended_past_the_old_ends) {
     CHECK_EQ(offsetof(RadBatch, n_mm_aux), (size_t)504);
     CHECK_EQ(offsetof(RadBatch, mm_aux), (size_t)512);
     CHECK_EQ(offsetof(RadBatch, filt_b), (size_t)544);           /* ABI 49 */
-    CHECK_EQ(sizeof(RadBatch), (size_t)552);
+    CHECK_EQ(offsetof(RadBatch, mm_cu), (size_t)552);            /* ABI 51 */
+    CHECK_EQ(sizeof(RadBatch), (size_t)560);
     CHECK_EQ(offsetof(RadEncoderDecl, n_aux), (size_t)64);
     CHECK_EQ(offsetof(RadEncoderDecl, aux_out), (size_t)72);
 }

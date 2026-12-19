@@ -42,6 +42,7 @@ struct Engine::Rank {
     Plan      plan;
     Pools     pools;
     Mover     mover;
+    uint64_t  xp_pool_epoch = 0;
     /* The policy half of tiered placement, bound to the plan at bring-up and off unless the plan
      * is dynamic. `heat_seen[l]` is the last step whose layer-l histogram was credited: a
      * histogram stays in its bank until the next report overwrites it, and must not be counted

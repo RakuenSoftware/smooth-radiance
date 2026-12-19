@@ -197,8 +197,8 @@ static const RadConstraint cDs41PostCollapseNorm[] = {
 { "embed_lookup_planes_bf16", "embed_lookup_planes", "vocab",
   "embedding gather from a table's affine planes, read in place (no layout hook)",
   "any M, n_embd a multiple of group; one thread an element of a gathered row",
-  "i8 u8 i4 u4 codes; f32 f16 bf16 fp8_e4m3 e8m0 scale; optional i8 u8 f32 f16 bf16 fp8_e4m3 "
-  "table; i32 tokens; bf16 x",
+  "i8 u8 i4 u4 fp8_e4m3 codes; f32 f16 bf16 fp8_e4m3 e8m0 scale; optional i8 u8 f32 f16 bf16 "
+  "fp8_e4m3 table (not with fp8_e4m3 codes); i32 tokens; bf16 x",
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cDs41EmbedPlanes), NOTUNE,
   nullptr, nullptr, r4d_rad_embed_lookup_planes, nullptr, nullptr, nullptr,
   r4d_shape_embed_lookup_planes },

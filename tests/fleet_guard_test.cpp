@@ -443,8 +443,18 @@ struct FleetWaitOrderTestAccess {
         CHECK(!b->room_retry.load());
         CHECK_EQ(fleet.host_reserve_.load(), 0);
         CHECK(b->no_room.find("could ever be made free") != std::string::npos);
-        a->pinned.store(true);
         a->pools_held.store(too_much);
+        a->entry.priority = b->entry.priority + 1;
+        if (host_available() >= fleet.host_floor_ + ((int64_t)1 << 30)) {
+            CHECK(fleet.never_fits(*b, 1).empty());
+            bool perm = true;
+            CHECK(!fleet.never_fits(*b, 1, &perm).empty());
+            CHECK(!perm);
+        }
+        a->pinned.store(true);
+        bool perm = false;
+        CHECK(!fleet.never_fits(*b, 1, &perm).empty());
+        CHECK(perm);
         CHECK(!fleet.never_fits(*b, 1).empty());
     }
 };
@@ -475,16 +485,123 @@ struct FleetReloadTestAccess {
         CHECK_EQ(metadata("chat"), "{\"tier\":\"slow\"}");
 
         std::ofstream(path) << head << "  q: {model: /m/q.rad, aliases: [chat], metadata: {tier: fast}}\n"
-                                       "  coding: {pool: [q], metadata: {tier: any}}\n";
+                                       "  coding: {pool: [q], metadata: {tier: any},"
+                                       " request-defaults: {num_inference_steps: 4}}\n";
         CHECK(fleet.reload().empty());
         CHECK_EQ(metadata("chat"), "{\"tier\":\"fast\"}");
         CHECK_EQ(metadata("coding"), "{\"tier\":\"any\"}");
+        if (const auto r = client.Get("/v1/models/coding"))
+            CHECK_EQ(json::parse(r->body, nullptr, false)["request_defaults"].dump(),
+                     "{\"num_inference_steps\":4}");
+        else CHECK(false);
 
         std::ofstream(path) << head << "  q: {model: /m/q.rad, aliases: [chat]}\n";
         CHECK(fleet.reload().empty());
         CHECK_EQ(metadata("q"), "");
         fleet.front_.stop();
         serve.join();
+    }
+};
+
+struct FleetClaimTestAccess {
+    static std::unique_ptr<Fleet> fleet_of(const std::string& yaml) {
+        FleetConfig cfg;
+        CHECK_EQ(parse(yaml, "claim.yaml", &cfg), RAD_OK);
+        auto fleet = std::make_unique<Fleet>(cfg);
+        fleet->cards_ = { 0, 1 };
+        fleet->auto_cards_ = { 0, 1 };
+        return fleet;
+    }
+    static bool alone(Fleet& fleet, const char* name, const std::vector<int>& cards) {
+        CHECK(fleet.find(name) != nullptr);
+        return fleet.cards_to_itself(name, cards);
+    }
+
+    static void cards_to_itself_follows_groups_and_cards() {
+        auto f = fleet_of("models:\n  a: {model: /m/a.rad}\n  b: {model: /m/b.rad}\n");
+        CHECK(!alone(*f, "a", { 0 }));
+        f = fleet_of("groups:\n  one: {exclusive: [a, b]}\n"
+                     "models:\n  a: {model: /m/a.rad}\n  b: {model: /m/b.rad}\n");
+        CHECK(alone(*f, "a", { 0 }));
+        CHECK(alone(*f, "b", { 0, 1 }));
+        f = fleet_of("groups:\n  one: {exclusive: [a, b]}\n"
+                     "models:\n  a: {model: /m/a.rad}\n  b: {model: /m/b.rad}\n"
+                     "  c: {model: /m/c.rad}\n");
+        CHECK(!alone(*f, "a", { 0 }));
+        f = fleet_of("groups:\n  one: {exclusive: [a, b]}\n"
+                     "models:\n  a: {model: /m/a.rad, cards: [0]}\n  b: {model: /m/b.rad, cards: [0]}\n"
+                     "  c: {model: /m/c.rad, cards: [1]}\n");
+        CHECK(alone(*f, "a", { 0 }));
+        CHECK(alone(*f, "c", { 1 }));
+        f = fleet_of("models:\n  a: {model: /m/a.rad, cards: [0]}\n  b: {model: /m/b.rad, cards: [1]}\n");
+        CHECK(alone(*f, "a", { 0 }));
+        CHECK(alone(*f, "b", { 1 }));
+        f = fleet_of("models:\n  a: {model: /m/a.rad, cards: [0]}\n  b: {model: /m/b.rad}\n");
+        CHECK(!alone(*f, "a", { 0 }));
+        CHECK(!alone(*f, "b", { 0 }));
+        CHECK(alone(*f, "b", { 1 }));
+        CHECK(!alone(*f, "b", { 0, 1 }));
+        f = fleet_of("groups:\n  pair: {together: [a, b]}\n"
+                     "models:\n  a: {model: /m/a.rad}\n  b: {model: /m/b.rad}\n");
+        CHECK(!alone(*f, "a", { 0 }));
+        f = fleet_of("groups:\n  one: {exclusive: [a, b]}\n  two: {exclusive: [b, c]}\n"
+                     "models:\n  a: {model: /m/a.rad}\n  b: {model: /m/b.rad}\n"
+                     "  c: {model: /m/c.rad}\n");
+        CHECK(!alone(*f, "a", { 0 }));
+        CHECK(alone(*f, "b", { 0 }));
+    }
+
+    static bool room_for_test(int64_t bytes) {
+        RadDeviceProps p{};
+        if (rad_dev_props(0, &p) != RAD_OK || dev_integrated(0) || p.vram_free < bytes) {
+            radtest::skip("needs a discrete device with free VRAM");
+            return false;
+        }
+        return true;
+    }
+    static int64_t grant_of(const std::string& yaml, int64_t need, int64_t want) {
+        FleetConfig cfg;
+        CHECK_EQ(parse(yaml, "claim-grant.yaml", &cfg), RAD_OK);
+        Fleet fleet(cfg);
+        for (const auto& entry : cfg.models)
+            fleet.front_.add(entry.name, {}, cfg.load_timeout_ms, false);
+        fleet.cards_ = { 0 };
+        fleet.auto_cards_ = { 0 };
+        Fleet::Model* m = fleet.find("a");
+        CHECK(m != nullptr);
+        if (!m) return -1;
+        m->warm.store(true);
+        VramAsk ask;
+        ask.cards = { 0 };
+        ask.need = need;
+        ask.want = want;
+        VramGrant granted{};
+        std::string why;
+        CHECK_EQ(fleet.grant(*m, ask, &granted, &why), (int)RAD_OK);
+        CHECK(m->claim == granted.common || m->claim == need);
+        CHECK(m->claim <= granted.common);
+        return granted.common;
+    }
+
+    static void grant_gives_want_to_a_model_alone_on_its_cards() {
+        constexpr int64_t MiB = (int64_t)1 << 20;
+        if (!room_for_test(2048 * MiB)) return;
+        const std::string excl = "groups:\n  one: {exclusive: [a, b]}\n"
+                                 "models:\n  a: {model: /m/a.rad}\n  b: {model: /m/b.rad}\n";
+        CHECK_EQ(grant_of(excl, 256 * MiB, 1024 * MiB), 1024 * MiB);
+        CHECK_EQ(grant_of("models:\n  a: {model: /m/a.rad}\n  b: {model: /m/b.rad}\n", 256 * MiB,
+                          1024 * MiB),
+                 256 * MiB);
+        RadDeviceProps p{};
+        REQUIRE_EQ(rad_dev_props(0, &p), RAD_OK);
+        const int64_t most = grant_of(excl, 256 * MiB, p.vram_bytes * 2);
+        CHECK(most > 256 * MiB);
+        CHECK(most <= p.vram_free - 256 * MiB);
+        CHECK_EQ(grant_of("groups:\n  one: {exclusive: [a, b]}\n"
+                          "models:\n  a: {model: /m/a.rad, gpu-memory-mib: 512}\n"
+                          "  b: {model: /m/b.rad}\n",
+                          256 * MiB, 1024 * MiB),
+                 512 * MiB);
     }
 };
 
@@ -947,6 +1064,12 @@ struct FleetSwapHoldTestAccess {
 }  // namespace
 }  // namespace rad::fleet
 
+TEST(cards_to_itself_follows_groups_and_cards) {
+    rad::fleet::FleetClaimTestAccess::cards_to_itself_follows_groups_and_cards();
+}
+TEST(grant_gives_want_to_a_model_alone_on_its_cards) {
+    rad::fleet::FleetClaimTestAccess::grant_gives_want_to_a_model_alone_on_its_cards();
+}
 TEST(check_validates_candidate_text_without_touching_file_or_fleet) {
     rad::fleet::FleetConfigCheckTestAccess::exercise();
 }

@@ -24,22 +24,163 @@ inline bool spechub_chain(const RadArgs* a) {
     return a && rad_param_geti(a->p, a->n_p, "chain", 0) != 0;
 }
 
-/* One thread a row: both ops are row-local and the M is the number of sampled positions.
+/* One wave32 a row: lanes 0..7 load the shortlist, validate, run the eight FP64 exps and divides
+ * in parallel, and compact the surviving law in registers with zero LDS and zero private-scratch
+ * struct spills. The FP64 sum and inverse-CDF walk run in exact ascending candidate order so
+ * tokens and states match rad_mtp_couple_propose_row bit for bit.
  * P-15: separate pointer arguments (not by-value struct) so tape replay rebinding and
  * chained AQL dispatch work cleanly. */
+__device__ __forceinline__ double propose_shfl_f64(double x, int src) {
+    uint64_t u;
+    __builtin_memcpy(&u, &x, sizeof(u));
+    const uint32_t lo = __shfl((uint32_t)u, src);
+    const uint32_t hi = __shfl((uint32_t)(u >> 32), src);
+    const uint64_t out = ((uint64_t)hi << 32) | (uint64_t)lo;
+    double r;
+    __builtin_memcpy(&r, &out, sizeof(r));
+    return r;
+}
+
+static_assert(offsetof(RadMtpCoupleState, draw)   == 0,   "state.draw offset");
+static_assert(offsetof(RadMtpCoupleState, pos)    == 32,  "state.pos offset");
+static_assert(offsetof(RadMtpCoupleState, status) == 40,  "state.status offset");
+static_assert(offsetof(RadMtpCoupleState, round)  == 44,  "state.round offset");
+static_assert(offsetof(RadMtpCoupleState, x)      == 48,  "state.x offset");
+static_assert(offsetof(RadMtpCoupleState, count)  == 52,  "state.count offset");
+static_assert(offsetof(RadMtpCoupleState, ids)    == 56,  "state.ids offset");
+static_assert(offsetof(RadMtpCoupleState, q)      == 88,  "state.q offset");
+static_assert(offsetof(RadMtpCoupleState, nkids)  == 152, "state.nkids offset");
+static_assert(offsetof(RadMtpCoupleState, scheme) == 156, "state.scheme offset");
+static_assert(offsetof(RadMtpCoupleState, blk)    == 160, "state.blk offset");
+static_assert(offsetof(RadMtpCoupleState, pad_)   == 164, "state.pad_ offset");
+
 template <class CH>
-__global__ __launch_bounds__(64) void propose(
+__global__ __launch_bounds__(32) void propose(
     int32_t* idx, const float* val, const int32_t* card, const uint32_t* draw, uint32_t* state,
     int64_t M, int64_t vocab, int64_t ld_idx, int64_t ld_val, int64_t ld_draw, int64_t st_round,
     int64_t st_row, int round, float q_temp, int32_t* tokens, int32_t* prev, int64_t ld_tok,
     int64_t ld_prev) {
     if (CH::on) r4d_chain_wait();
-    const int64_t row = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t row = (int64_t)blockIdx.x;
     if (row < M) {
-        RadMtpCoupleProposeCall c{ idx, val, card, draw, state, M, vocab,
-                                   ld_idx, ld_val, ld_draw, st_round, st_row, round, q_temp,
-                                   tokens, prev, ld_tok, ld_prev };
-        rad_mtp_couple_propose_row(c, row);
+        const int lane = (int)threadIdx.x;
+        const uint32_t* draw_p = draw + row * ld_draw;
+        int32_t* idx_p = idx + row * ld_idx;
+        const float* val_p = val + row * ld_val;
+        uint32_t* out_s = state + (int64_t)(round - 1) * st_round + row * st_row;
+
+        const uint32_t draw_w = lane < 8 ? draw_p[lane] : 0u;
+        const uint64_t seed = ((uint64_t)__shfl(draw_w, 1) << 32) | (uint64_t)__shfl(draw_w, 0);
+        const uint64_t base = ((uint64_t)__shfl(draw_w, 3) << 32) | (uint64_t)__shfl(draw_w, 2);
+        const int32_t  d_card = (int32_t)__shfl(draw_w, 6);
+        const uint32_t d_mode = __shfl(draw_w, 7);
+        const uint32_t m0 = d_mode & 0xFFu;
+        const bool card_ok = (d_card == card[row]);
+
+        const int32_t id_l = lane < 8 ? idx_p[lane] : -1;
+        float val_l = lane < 8 ? val_p[lane] : -INFINITY;
+        int32_t out_x = __shfl(id_l, 0);
+        int32_t out_status = (m0 == 1u) ? -1 : 0;
+        int32_t out_count = 0;
+        int32_t packed_id = -1;
+        double  packed_q = 0.0;
+
+        if ((m0 == 1u || m0 == 0u) && card_ok) {
+            if (m0 == 1u) {
+                const float eff_q = rad_mtp_couple_eff_temp(d_mode, q_temp);
+                if (eff_q != 1.0f) val_l = val_l / eff_q;
+            }
+            const bool has_id = (lane < 8) && (id_l >= 0);
+            const bool bad_id = has_id && (id_l >= vocab || val_l != val_l || val_l == INFINITY);
+            const bool live = has_id && !bad_id && (val_l != -INFINITY);
+            bool dup = false;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int32_t oj = __shfl(id_l, j);
+                const int ol = __shfl((int)live, j);
+                if (live && j < lane && ol && oj == id_l) dup = true;
+            }
+            const bool ok_in = (__ballot(bad_id || dup) == 0u);
+            const uint32_t live_mask = (uint32_t)__ballot(live);
+            if (ok_in && live_mask != 0u) {
+                float top = live ? val_l : -INFINITY;
+                top = fmaxf(top, __shfl_xor(top, 1));
+                top = fmaxf(top, __shfl_xor(top, 2));
+                top = fmaxf(top, __shfl_xor(top, 4));
+                top = __shfl(top, 0);
+
+                const double w_l = live ? ::exp((double)val_l - top) : 0.0;
+                double sum = 0.0;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const double wj = propose_shfl_f64(w_l, j);
+                    if ((live_mask >> j) & 1u) sum = sum + wj;
+                }
+                const double q_l = live ? (w_l / sum) : 0.0;
+                const bool keep = live && (q_l > 0.0);
+                const uint32_t keep_mask = (uint32_t)__ballot(keep);
+                const int cnt = __popc(keep_mask);
+                if (cnt > 0) {
+                    out_count = cnt;
+                    int pos = 0;
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        const int32_t ij = __shfl(id_l, j);
+                        const double  qj = propose_shfl_f64(q_l, j);
+                        if ((keep_mask >> j) & 1u) {
+                            if (pos == lane) { packed_id = ij; packed_q = qj; }
+                            ++pos;
+                        }
+                    }
+                    if (m0 == 1u) {
+                        double total = 0.0;
+#pragma unroll
+                        for (int j = 0; j < 8; ++j) {
+                            const double qj = propose_shfl_f64(packed_q, j);
+                            if (j < cnt) total = total + qj;
+                        }
+                        const double u = rad_spechub_uniform(
+                            seed, base, RAD_MTP_COUPLE_KEY_DRAFT + (uint64_t)round);
+                        double rem = u * total;
+                        int pick = cnt - 1;
+                        bool picked = false;
+#pragma unroll
+                        for (int j = 0; j < 8; ++j) {
+                            const double qj = propose_shfl_f64(packed_q, j);
+                            if (j < cnt && !picked) {
+                                rem = rem - qj;
+                                if (rem < 0.0) { pick = j; picked = true; }
+                            }
+                        }
+                        out_x = __shfl(packed_id, pick);
+                        out_status = 1;
+                        if (lane == 0) idx_p[0] = out_x;
+                    } else {
+                        out_status = 2;
+                    }
+                }
+            }
+        }
+
+        /* Coalesced wave write of the 168-byte RadMtpCoupleState (42 uint32 words). */
+        if (lane < 8) {
+            out_s[lane] = draw_w;
+            out_s[14 + lane] = (uint32_t)packed_id;
+            reinterpret_cast<double*>(out_s + 22)[lane] = packed_q;
+        }
+        if (lane >= 8 && lane < 14) {
+            const uint32_t hdr = (lane == 10) ? (uint32_t)out_status
+                               : (lane == 11) ? (uint32_t)round
+                               : (lane == 12) ? (uint32_t)out_x
+                               : (lane == 13) ? (uint32_t)out_count
+                                              : 0u;
+            out_s[lane] = hdr;
+        }
+        if (lane >= 14 && lane < 18) out_s[24 + lane] = 0u;
+        if (lane == 0) {
+            if (tokens) tokens[row * ld_tok] = out_x;
+            if (prev)   prev[row * ld_prev]  = out_x;
+        }
     }
     if (CH::on) r4d_chain_done();
 }
@@ -636,7 +777,7 @@ int rad_mine_mtp_couple_propose_launch(const RadArgs* a, RadStream stream) {
     if (rc != RAD_OK) return rc;
     const bool ch = spechub_chain(a);
     return R4D_EMIT(stream, (ch ? propose<r4dchain> : propose<R4dUnchained>),
-                    dim3((unsigned)((c.M + 63) / 64)), dim3(64), 0,
+                    dim3((unsigned)c.M), dim3(32), 0,
                     c.idx, c.val, c.card, c.draw, c.state, c.M, c.vocab,
                     c.ld_idx, c.ld_val, c.ld_draw, c.st_round, c.st_row, c.round, c.q_temp,
                     c.tokens, c.prev, c.ld_tok, c.ld_prev);

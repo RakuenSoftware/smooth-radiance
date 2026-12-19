@@ -1112,6 +1112,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
          * EMPTY one (MOSSImagePipeline's `negative_prompt=''`), not a refusal. */
         d.default_negative = "";
         RAD_ARCH_TRY(rad_declare_generator(b, &d));
+        /* Around the reference's 50 steps at 3. */
+        RAD_ARCH_TRY(rad_gen_recommend(b, 30, 50, 2.5, 4.0));
     }
 
     rad_note(b, "rank %d/%d: MOSS-Image -- trunk %lld layers (%lld heads, %lld KV a rank), a "

@@ -3282,6 +3282,55 @@ TEST(row_read_ahead_covers_each_rows_pages_and_nothing_else) {
     CHECK(!rad::row_gather_op("gemm_nt") && !rad::row_gather_op("gather_rows"));
 }
 
+/* A synchronous Engram gather may see a frequent n-gram again long after its page
+ * runs have been flushed. Remembering its id must neither drop a different row on a
+ * collision nor suppress any hints on the next call. */
+TEST(row_read_ahead_deduplicates_ids_across_flushes_within_one_gather) {
+    constexpr int64_t pg = 4096;
+    alignas(4096) static uint8_t tabs[192 * pg];
+    RadTensor t[2]{};
+    t[0].data = tabs;
+    t[1].data = tabs + 128 * pg;
+    rad::RowPrefetch rp;
+    rp.n = 2;
+    rp.opd[0] = 0; rp.row_bytes[0] = 16;
+    rp.opd[1] = 1; rp.row_bytes[1] = 8;
+    rp.rows = 32768;
+    rp.voff = 7;
+    rad::RowPrefetchScratch plain, recent;
+    plain.reserve(4);
+    recent.reserve(4, true);
+    auto walk = [&](rad::RowPrefetchScratch& s, std::vector<int32_t>& ids, int64_t* pages) {
+        RadTensor it{};
+        it.data = ids.data(); it.dtype = RAD_I32; it.rank = 1;
+        it.shape[0] = (int64_t)ids.size(); it.stride[0] = 1;
+        std::vector<rad::PageRun> runs;
+        *pages = rad::row_page_runs(rp, it, it.shape[0], t, pg, &s,
+                                    [&](const rad::PageRun& r) { runs.push_back(r); });
+        return run_pages(runs, (uintptr_t)tabs, pg);
+    };
+    std::vector<int32_t> repeated;
+    for (int i = 0; i < 3; ++i)
+        for (int id : { 7, 1031, 2055, 3079, 6, 32775 }) repeated.push_back(id);
+    int64_t pages = 0;
+    const auto wanted = walk(plain, repeated, &pages);
+    CHECK_EQ(pages, (int64_t)24);
+    for (int pass = 0; pass < 2; ++pass) {
+        CHECK(walk(recent, repeated, &pages) == wanted);
+        CHECK_EQ(pages, (int64_t)8);
+    }
+    /* Rows 0 and 10946 hash to the same slot. Their pages on both planes are distinct. */
+    std::vector<int32_t> collisions = { 7, 10953, 7, 10953 };
+    const auto both = walk(plain, collisions, &pages);
+    REQUIRE_EQ(both.size(), (size_t)4);
+    CHECK(walk(recent, collisions, &pages) == both);
+
+    /* More distinct rows than slots, scattered over both table planes. */
+    std::vector<int32_t> shuffled;
+    for (int i = 0; i < 32768; ++i) shuffled.push_back(7 + ((i * 3571) % 32768));
+    CHECK_EQ(walk(recent, shuffled, &pages).size(), (size_t)192);
+}
+
 namespace {
 
 /* A table file whose pages are out of the page cache, mapped read-only like the container. */

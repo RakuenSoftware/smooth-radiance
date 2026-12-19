@@ -143,6 +143,12 @@ int Engine::run_server() {
                 s.experts.no_record    = (int64_t)ms.no_record;
                 s.experts.starved_slab = (int64_t)ms.starved_slab;
                 s.experts.starved_pool = (int64_t)ms.starved_pool;
+                s.experts.pool_claims        = (int64_t)ms.pool_claims;
+                s.experts.pool_returns       = (int64_t)ms.pool_returns;
+                s.experts.pool_starved_full  = (int64_t)ms.pool_starved_full;
+                s.experts.pool_squeezes      = (int64_t)ms.pool_squeezes;
+                s.experts.pool_gap_bytes     = (int64_t)ms.pool_gap_bytes;
+                s.experts.pool_claimed_bytes = (int64_t)ms.pool_claimed_bytes;
                 s.experts.quarantined  = (int64_t)ms.quarantined;
                 s.experts.stage_layers   = (int64_t)ms.stage_layers;
                 s.experts.staged_units   = (int64_t)ms.staged_units;
@@ -696,6 +702,10 @@ int Engine::run_server() {
      * rather than found as garbage rows. */
     std::unique_ptr<mm::Processor> mm_proc;
     std::unique_ptr<server::MultimodalBridge> mm_bridge;
+    /* The speech route's word times read the clip through these: the text model's, whose pieces
+     * are the words of a language written without spaces, and the container's second vocabulary,
+     * which spells the alignment labels. Both outlive the bridge below. */
+    Tokenizer speech_text_tok, speech_align_tok;
     /* How the model hears, for the speech routes: the plugin's RadAudioFormat copied out. */
     server::SpeechFormat speech_fmt;
     const RadEncoderDecl& encd = ranks_[0]->program.encoder;
@@ -937,6 +947,9 @@ int Engine::run_server() {
          * a marker. */
         const RadAudioFormat* afmt = rad_tools_audio_format(plugins_, meta_);
         auto one_token = [&](const char* spell, int32_t* id) -> int {
+            /* An encoder that cross-attends puts no clip in the token stream, so it names no
+             * markers either (RadEncoderDecl::cross). */
+            if (aend.cross) return RAD_OK;
             if (*id >= 0 || !spell || !*spell) return RAD_OK;
             const std::vector<int32_t> t = tok_bridge.encode(spell, /*add_special=*/false,
                                                              /*parse_special=*/true);
@@ -972,8 +985,11 @@ int Engine::run_server() {
                 speech_fmt.align_prompt  = afmt->align_prompt;
                 speech_fmt.align_unit_ms = (int32_t)afmt->align_unit_ms;
             }
+            speech_fmt.language_auto = str(afmt->language_auto);
+            for (uint32_t i = 0; afmt->prompt_tokens && i < afmt->n_prompt_tokens; ++i)
+                speech_fmt.prompt_tokens.push_back(str(afmt->prompt_tokens[i]));
         }
-        if (ac.tok_start < 0 || ac.tok_end < 0) {
+        if (!aend.cross && (ac.tok_start < 0 || ac.tok_end < 0)) {
             RAD_ERR("the '%s' encoder's clips have no opening or closing token: the container "
                     "names none and the architecture plugin states none (rad_arch_audio_format)",
                     ranks_[0]->program.audio_encoder_name.c_str());
@@ -1002,9 +1018,25 @@ int Engine::run_server() {
                      ac.hop * 1000 / ac.rate, ac.merge, (long long)aend.max_patches);
     }
     if (mm_proc) {
+        const mm::AudioConfig& mac = mm_proc->audio_config();
+        if (aend.cross && aend.align_dim > 0 && !mac.align_word.empty()) {
+            if (!aux_vocab_) {
+                RAD_ERR("speech: '%s' times its words through a second tokenizer and %s carries "
+                        "none; convert it with rad-convert --tokenizer2",
+                        ranks_[0]->program.audio_encoder_name.c_str(), cfg_.model.c_str());
+                return RAD_E_FORMAT;
+            }
+            RAD_TRY(speech_text_tok.init(vocab_));
+            RAD_TRY(speech_align_tok.init(aux_vocab_));
+        }
         mm_bridge = std::make_unique<server::MultimodalBridge>(
-            mm_proc.get(), encd.modalities | aend.modalities);
+            mm_proc.get(), encd.modalities | aend.modalities, mac,
+            mac.align_word.empty() ? nullptr : &speech_align_tok,
+            mac.align_word.empty() ? nullptr : &speech_text_tok);
         d.mm = mm_bridge.get();
+        d.align_rule = [this](const std::string& l, const std::string& t) {
+            return rad_tools_align_words(plugins_, l, t);
+        };
         if ((speech_fmt.transcribes() || speech_fmt.aligns()) && o.allow_audio) {
             d.speech = &speech_fmt;
             RAD_INFO("speech: %s through '%s', %zu languages",
@@ -1121,6 +1153,7 @@ int Engine::run_server() {
         in.fixed_steps = (int64_t)pg.gen_str.sigmas.size();
         in.default_cfg = gd.default_cfg;
         in.cfg_original = gd.cfg_original != 0;
+        in.recommended = pg.gen_recommended;
         in.has_default_negative = pg.gen_str.has_default_negative;
         in.default_negative = pg.gen_str.default_negative;
         in.min_tokens = gd.min_tokens;
@@ -1216,6 +1249,9 @@ int Engine::run_server() {
         in.ref_max = ad.ref_max;
         in.ref_pad_left = ad.ref_pad_left != 0;
         in.split_words = ad.split_words;
+        in.kind = pg.audio_kind == RAD_AUDIO_MUSIC    ? "music"
+                  : pg.audio_kind == RAD_AUDIO_SPEECH ? "speech"
+                                                      : "";
         audio_bridge.drv = aud_gen_;
         audio_bridge.plugins = &plugins_;
         d.audio = &audio_bridge;
@@ -1276,9 +1312,13 @@ int Engine::run_server() {
             o.model_id = in.name;
             decide("--served-model-name", o.model_id, "an image filter: its own name");
         }
-        RAD_INFO("filter: '%s', a picture to %dx its size in tiles of %d pixels (%d of halo), up "
-                 "to %lld pixels", in.name.c_str(), (int)in.scale, (int)in.tile, (int)in.halo,
-                 (long long)in.max_pixels);
+        if (in.mask())
+            RAD_INFO("filter: '%s', a picture's subject masked at %dx%d, up to %lld pixels",
+                     in.name.c_str(), (int)in.tile, (int)in.tile, (long long)in.max_pixels);
+        else
+            RAD_INFO("filter: '%s', a picture to %dx its size in tiles of %d pixels (%d of halo), "
+                     "up to %lld pixels", in.name.c_str(), (int)in.scale, (int)in.tile,
+                     (int)in.halo, (long long)in.max_pixels);
     }
     struct VideoBridge final : server::IVideoGen {
         gen::VideoDriver*    drv = nullptr;
@@ -1319,6 +1359,7 @@ int Engine::run_server() {
         in.shift_audio = vd.shift_audio;
         in.upscale_max = vd.upscale_max;
         in.upscale_refine = vd.upscale_refine;
+        in.recommended = pg.gen_recommended;
         in.step_evals = vd.sched_kind != 0;
         in.unipc_only = vd.sched_kind == RAD_VIDEO_SCHEDULE_UNIPC;
         in.guidance_cfg_only = vd.guidance == RAD_VIDEO_GUIDANCE_CFG;
@@ -1472,6 +1513,9 @@ int Engine::run_server() {
     else if (vid_gen_)
         RAD_INFO("model %s serves  (/v1/videos; completions and chat are 501%s)",
                  cfg_.served_model_name.c_str(), keyed);
+    else if (flt_gen_ && flt_gen_->info().mask())
+        RAD_INFO("model %s serves  (/v1/images/mask, one picture's subject masked; completions "
+                 "and chat are 501%s)", cfg_.served_model_name.c_str(), keyed);
     else if (flt_gen_ || restoration_)
         RAD_INFO("model %s serves  (/v1/images/edits, one picture upscaled; completions and chat "
                  "are 501%s)", cfg_.served_model_name.c_str(), keyed);

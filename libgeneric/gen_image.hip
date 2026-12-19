@@ -1368,11 +1368,12 @@ extern "C" int gen_rad_chan_affine(const RadArgs* a, RadStream s) {
 }
 
 /* im2col_nhwc for any other dtype pair (bf16 or f32 x and y; an image filter's first convolution
- * reads its f32 tile): a thread an element of y, column (ci k + i) k + j, as libref's. */
+ * reads its f32 tile) or a dilation: a thread an element of y, column (ci k + i) k + j, as
+ * libref's. */
 template <typename TX, typename TY>
 __global__ __launch_bounds__(kT) void im2col_flt_kernel(
     const TX* __restrict__ x, TY* __restrict__ y, int64_t total, int Hv, int Wv, int cin, int Wo,
-    int k, int stride, int up, int pt, int pl, int64_t x_ld, int64_t y_ld) {
+    int k, int stride, int up, int dil, int pt, int pl, int64_t x_ld, int64_t y_ld) {
     const int64_t t = (int64_t)blockIdx.x * kT + threadIdx.x;
     if (t >= total) return;
     const int KK = cin * k * k;
@@ -1380,7 +1381,7 @@ __global__ __launch_bounds__(kT) void im2col_flt_kernel(
     const int col = (int)(t - p * KK);
     const int ci = col / (k * k), ij = col - ci * k * k, i = ij / k, j = ij - i * k;
     const int64_t oy = p / Wo, ox = p - oy * Wo;
-    const int64_t iy = oy * stride + i - pt, ix = ox * stride + j - pl;
+    const int64_t iy = oy * stride + i * dil - pt, ix = ox * stride + j * dil - pl;
     const bool in = iy >= 0 && iy < Hv && ix >= 0 && ix < Wv;
     const float v = in ? ca_ld(x, (size_t)((iy / up) * x_ld + (ix / up) * cin + ci)) : 0.0f;
     ca_st(y, p * y_ld + col, v);
@@ -1398,20 +1399,22 @@ extern "C" int gen_rad_im2col_nhwc(const RadArgs* a, RadStream s) {
     if ((!xf && !is_bf16(x)) || (!yf && !is_bf16(y))) return GEN_NO(RAD_E_DTYPE);
     const long long cin = gen_geti_or(a, "cin", 0), k = gen_geti_or(a, "k", 0);
     const long long stride = gen_geti_or(a, "stride", 1), up = gen_geti_or(a, "up", 1);
+    const long long dil = gen_geti_or(a, "dil", 1);
     const char* pad = gen_gets(a, "pad");
     const bool down = pad && !std::strcmp(pad, "down");
     const bool causal = pad && !std::strcmp(pad, "causal");
     if (pad && !down && !causal && std::strcmp(pad, "same")) return GEN_NO(RAD_E_INVAL);
-    if (cin <= 0 || k <= 0 || stride <= 0 || up <= 0) return GEN_NO(RAD_E_SHAPE);
-    /* The LDS-tiled bf16 kernel takes k <= 7, stride and up 1 or 2; the rest, and f32 operands,
-     * take im2col_flt_kernel (RealPLKSR's 17 x 17 kernels). */
-    const bool flt = xf || yf || k > 7 || stride > 2 || up > 2;
+    if (cin <= 0 || k <= 0 || stride <= 0 || up <= 0 || dil <= 0) return GEN_NO(RAD_E_SHAPE);
+    /* The LDS-tiled bf16 kernel takes k <= 7, stride and up 1 or 2, no dilation; the rest, and f32
+     * operands, take im2col_flt_kernel (RealPLKSR's 17 x 17 kernels, U^2-Net's dilations). */
+    const bool flt = xf || yf || k > 7 || stride > 2 || up > 2 || dil > 1;
     long long Hin = 0, Win = 0;
     if (!image_of(x, cin, &Hin, &Win, true)) return GEN_NO(RAD_E_SHAPE);
-    const long long Hv = Hin * up, Wv = Win * up;
-    const long long pt = down ? 0 : causal ? k - 1 : k / 2, pb = down ? 1 : causal ? 0 : k / 2;
-    const long long pl = down ? 0 : k / 2, pr = down ? 1 : k / 2;
-    const long long Ho = (Hv + pt + pb - k) / stride + 1, Wo = (Wv + pl + pr - k) / stride + 1;
+    const long long Hv = Hin * up, Wv = Win * up, ke = dil * (k - 1) + 1;
+    const long long pt = down ? 0 : causal ? ke - 1 : dil * (k / 2);
+    const long long pb = down ? 1 : causal ? 0 : dil * (k / 2);
+    const long long pl = down ? 0 : dil * (k / 2), pr = down ? 1 : dil * (k / 2);
+    const long long Ho = (Hv + pt + pb - ke) / stride + 1, Wo = (Wv + pl + pr - ke) / stride + 1;
     const long long KK = cin * k * k;
     long long rows = 0;
     const long long y_ld = gen_rows_pitch(y, KK, &rows);
@@ -1424,8 +1427,8 @@ extern "C" int gen_rad_im2col_nhwc(const RadArgs* a, RadStream s) {
 #define GEN_IC(TX, TY)                                                                             \
         gen_emit(s, im2col_flt_kernel<TX, TY>, dim3(blocks_for(total)), dim3(kT), 0,               \
                  (const TX*)x->data, (TY*)y->data, total, (int)Hv, (int)Wv, (int)cin, (int)Wo,     \
-                 (int)k, (int)stride, (int)up, (int)pt, (int)pl, (int64_t)x->stride[0],          \
-                 (int64_t)y_ld)
+                 (int)k, (int)stride, (int)up, (int)dil, (int)pt, (int)pl,                         \
+                 (int64_t)x->stride[0], (int64_t)y_ld)
         const int rc = xf ? (yf ? GEN_IC(float, float) : GEN_IC(float, uint16_t))
                           : (yf ? GEN_IC(uint16_t, float) : GEN_IC(uint16_t, uint16_t));
 #undef GEN_IC

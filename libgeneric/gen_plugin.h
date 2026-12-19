@@ -64,6 +64,9 @@ int gen_rad_gelu_mul_quant_i8(const RadArgs* a, RadStream stream);
 int gen_rad_gelu_mul_quant_i8g(const RadArgs* a, RadStream stream);
 int gen_rad_act_mul(const RadArgs* a, RadStream stream);
 int gen_rad_seg_mean(const RadArgs* a, RadStream stream);
+int gen_rad_subframe_expand(const RadArgs* a, RadStream stream);
+int gen_rad_seg_groupnorm(const RadArgs* a, RadStream stream);
+int64_t gen_rad_seg_groupnorm_scratch(const RadArgs* a);
 int gen_rad_seg_softmax_pool(const RadArgs* a, RadStream stream);
 int gen_rad_qk_norm_rope(const RadArgs* a, RadStream stream);
 int gen_rad_pool_rows(const RadArgs* a, RadStream stream);
@@ -382,6 +385,7 @@ int gen_rad_patch_fold(const RadArgs* a, RadStream s);
 int gen_rad_flow_renoise(const RadArgs* a, RadStream s);
 int gen_rad_cond_aug(const RadArgs* a, RadStream s);
 int gen_rad_add_scaled(const RadArgs* a, RadStream s);
+int gen_rad_max_pool_nhwc(const RadArgs* a, RadStream s);
 int gen_rad_pixel_unshuffle(const RadArgs* a, RadStream s);
 int gen_rad_pixel_shuffle(const RadArgs* a, RadStream s);
 int gen_rad_pool_rows_wide(const RadArgs* a, RadStream s);
@@ -485,6 +489,8 @@ int gen_rad_unrelayout_iqr_logits(const RadParam*, int, int, const RadEncoding*,
 
 int gen_rad_rmsnorm_quant_i8(const RadArgs* a, RadStream s);
 int gen_rad_rmsnorm_quant_i8g(const RadArgs* a, RadStream s);
+int gen_rad_fsq_tanh_round(const RadArgs* a, RadStream s);
+int gen_rad_cfg_zero_euler(const RadArgs* a, RadStream s);
 
 #ifdef __cplusplus
 }

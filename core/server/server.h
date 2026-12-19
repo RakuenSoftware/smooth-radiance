@@ -72,6 +72,9 @@ struct Deps {
     IImageFilter*     filter  = nullptr;   /* an upscaler: /v1/images/edits filters the picture */
     IRestorationGen*  restoration = nullptr;   /* a restoration model's clips: /v1/videos upscales them */
     const SpeechFormat* speech = nullptr;  /* absent -> /v1/audio/transcriptions is 501 */
+    /* How the architecture plugin cuts a transcript into the words its alignment heads time
+     * (rad_arch_align_words). Absent: every whitespace-separated piece is a word. */
+    std::function<int(const std::string&, const std::string&)> align_rule;
 
     /* Engine-side state the server cannot see (per-card VRAM, the expert plane), as a snapshot
      * function since the server holds no device handle. The same function feeds the live view
@@ -481,9 +484,12 @@ private:
     /* ------------------------------------------------------------------ images.cpp */
     HttpResponse handle_images(const HttpRequest& req, bool edit);
     HttpResponse handle_filter(const HttpRequest& req, bool edit);
+    HttpResponse handle_mask(const HttpRequest& req);
 
     /* ------------------------------------------------------------------ audio_gen.cpp */
     HttpResponse handle_speech(const HttpRequest& req);
+    /* An audio model's capabilities. */
+    void audio_caps(json& caps) const;
     /* GET /v1/audio/voices: the voice library's names. */
     HttpResponse handle_voices(const HttpRequest& req);
     /* The library's clip a request's `voice` names, for a model that clones a voice and a request
@@ -565,6 +571,8 @@ private:
 
     /* A video model's capabilities (videos.cpp). */
     static void video_caps(json& caps, const IVideoGen* gen);
+    /* `kind`_recommended_steps and _guidance, from what the plugin stated. */
+    static void recommended_caps(json& caps, const char* kind, const Program::GenRecommended& r);
     HttpResponse handle_reset_prefix_cache(const HttpRequest& req);
     HttpResponse handle_max_in_flight(const HttpRequest& req);
     HttpResponse handle_prefix_cache_save(const HttpRequest& req);

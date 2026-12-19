@@ -513,7 +513,7 @@ int encode_image(const uint8_t* px, int32_t w, int32_t h, int32_t ch, const std:
                  int32_t quality, std::vector<uint8_t>* out, std::string* why) {
     std::string wy;
     if (!why) why = &wy;
-    if (!px || w <= 0 || h <= 0 || (ch != 3 && ch != 4) || !out) {
+    if (!px || w <= 0 || h <= 0 || (ch != 1 && ch != 3 && ch != 4) || !out) {
         *why = "no picture to encode";
         return RAD_E_INVAL;
     }
@@ -521,7 +521,7 @@ int encode_image(const uint8_t* px, int32_t w, int32_t h, int32_t ch, const std:
     AVPixelFormat pf = AV_PIX_FMT_NONE;
     if (format == "png") {
         codec = avcodec_find_encoder(AV_CODEC_ID_PNG);
-        pf = ch == 4 ? AV_PIX_FMT_RGBA : AV_PIX_FMT_RGB24;
+        pf = ch == 4 ? AV_PIX_FMT_RGBA : ch == 1 ? AV_PIX_FMT_GRAY8 : AV_PIX_FMT_RGB24;
     } else if (format == "jpeg") {
         if (ch == 4) { *why = "jpeg carries no alpha"; return RAD_E_INVAL; }
         codec = avcodec_find_encoder(AV_CODEC_ID_MJPEG);
@@ -574,7 +574,8 @@ int encode_image(const uint8_t* px, int32_t w, int32_t h, int32_t ch, const std:
         fr->width = w;
         fr->height = h;
         if (av_frame_get_buffer(fr, 0) < 0) { fail("out of memory", RAD_E_NOMEM); break; }
-        const AVPixelFormat src = ch == 4 ? AV_PIX_FMT_RGBA : AV_PIX_FMT_RGB24;
+        const AVPixelFormat src = ch == 4 ? AV_PIX_FMT_RGBA : ch == 1 ? AV_PIX_FMT_GRAY8
+                                                                        : AV_PIX_FMT_RGB24;
         sws = sws_getContext(w, h, src, w, h, pf, SWS_BILINEAR | SWS_ACCURATE_RND, nullptr,
                              nullptr, nullptr);
         if (!sws) { fail("no colour conversion to the encoder's format", RAD_E_UNSUPPORTED); break; }

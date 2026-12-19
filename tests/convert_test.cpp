@@ -501,6 +501,90 @@ TEST(a_weight_no_rule_matches_is_the_checkpoints_bytes) {
     }
 }
 
+namespace {
+
+/* The world's checkpoint with a tied head, as small Llama releases ship it: no lm_head.weight,
+ * and tie_word_embeddings true in config.json. */
+bool copy_ckpt_tied(World& w, const std::string& ck) {
+    if (mkdir(ck.c_str(), 0755) != 0 ||
+        !copy_file(w.ckpt + "/tokenizer.json", ck + "/tokenizer.json"))
+        return false;
+    rad::Json c = rad::Json::parse(tiny::read_text(w.ckpt + "/config.json"));
+    c["tie_word_embeddings"] = true;
+    std::vector<tiny::Tensor> ts = tiny::read_safetensors(w.ckpt + "/model.safetensors"), kept;
+    for (tiny::Tensor& t : ts)
+        if (t.name != "lm_head.weight") kept.push_back(std::move(t));
+    return kept.size() + 1 == ts.size() && tiny::write_text(ck + "/config.json", c.dump(2)) &&
+           tiny::write_safetensors(ck + "/model.safetensors", kept);
+}
+
+}  /* namespace */
+
+/* A tied head reads the embedding table, so the two are written as the same bytes: the container
+ * holds them once, both entries name them, and the log says so. Each entry still reads as a whole
+ * weight of its own name, the checkpoint's bytes, and a checkpointed write resumes to the same
+ * weights. The world's untied head shares nothing. */
+TEST(a_tied_head_and_its_embedding_table_are_written_once) {
+    World& w = world();
+    REQUIRE(w.ok);
+    CHECK(w.log.find("names them twice") == std::string::npos);
+    CHECK(w.log.find("I shared ") == std::string::npos);
+    tiny::TempDir d("convert_tied");
+    const std::string ck = d / "llama";
+    REQUIRE(copy_ckpt_tied(w, ck));
+    std::string log;
+    const int rc = convert(ck, { "-o", d / "t.rad", "--recipe", w.recipe }, &log);
+    if (rc != 0) fprintf(stderr, "%s\n", log.c_str());
+    REQUIRE_EQ(rc, 0);
+    /* 320 x 128 bf16 */
+    CHECK(log.find("I 'token_embd.weight' is written as 'output.weight' is, from the same "
+                   "checkpoint tensor (model.embed_tokens.weight), so the container holds those "
+                   "80.00 KiB once and names them twice\n") != std::string::npos);
+    CHECK(log.find("I shared   1 weight(s) name another's planes, 80.00 KiB not written twice\n") !=
+          std::string::npos);
+    CHECK(log.find("\nE ") == std::string::npos);
+
+    RadFile f;
+    REQUIRE_EQ(f.open((d / "t.rad").c_str()), RAD_OK);
+    const RadFileEntry* tok_e = f.find("token_embd.weight");
+    const RadFileEntry* out_e = f.find("output.weight");
+    REQUIRE(tok_e != nullptr);
+    REQUIRE(out_e != nullptr);
+    CHECK_EQ(tok_e->offset, out_e->offset);
+    CHECK_EQ(tok_e->bytes, out_e->bytes);
+    CHECK_EQ(tok_e->bytes, (uint64_t)(320 * 128 * 2));
+    CHECK(tok_e->plane_first != out_e->plane_first);
+    CHECK_EQ(f.plane(*tok_e, 0).offset, f.plane(*out_e, 0).offset);
+    const tiny::Tensor& t = w.src.at("model.embed_tokens.weight");
+    const std::string table(t.bytes.begin(), t.bytes.end());
+    CHECK(entry_bytes(f, *tok_e) == table);
+    CHECK(entry_bytes(f, *out_e) == table);
+    /* The data section holds every other weight once and the table once: the file is shorter than
+     * the data's start, every entry but one and the table a second time. */
+    uint64_t own = 0, data_off = UINT64_MAX;
+    for (int64_t i = 0; i < f.entry_count(); ++i) {
+        const RadFileEntry& e = f.entry(i);
+        data_off = std::min<uint64_t>(data_off, e.offset);
+        if (&e != tok_e) own += e.bytes;
+    }
+    CHECK(std::filesystem::file_size(d / "t.rad") < data_off + own + tok_e->bytes);
+
+    /* --large-f32-bytes 1: every weight is a large one, so the journal records each. */
+    const std::string part = d / "r.rad";
+    REQUIRE_EQ(convert(ck, { "-o", part, "--recipe", w.recipe, "--large-f32-bytes", "1",
+                             "--checkpoint-at", "1" }, nullptr), 3);
+    REQUIRE_EQ(convert(ck, { "-o", part, "--recipe", w.recipe, "--large-f32-bytes", "1",
+                             "--resume" }, &log), 0);
+    RadFile r;
+    REQUIRE_EQ(r.open(part.c_str()), RAD_OK);
+    CHECK(differing_weights(f, r).empty());
+    const RadFileEntry* rt = r.find("token_embd.weight");
+    const RadFileEntry* ro = r.find("output.weight");
+    REQUIRE(rt != nullptr);
+    REQUIRE(ro != nullptr);
+    CHECK_EQ(rt->offset, ro->offset);
+}
+
 /* The header names the architecture and the recipe, the metadata carries config.json's
  * dimensions under RadModelMeta's names, and the provenance names the checkpoint without the
  * absolute path of the machine that converted it. */
@@ -1203,6 +1287,74 @@ TEST(in_place_replace_writes_the_named_weight_again_past_the_end) {
             REQUIRE_EQ(pe.bytes, pf.bytes);
             CHECK(std::memcmp(b.data(pe), c.data(pf), (size_t)pe.bytes) == 0);
         }
+    }
+}
+
+/* Host-local `calib=<path>` options do not block --in-place reuse when extending a container built
+ * on another host, and the original stored provenance is kept on reused weights. Adding or dropping
+ * `calib=` still refuses without --replace, and --replace with a new `calib=` path rewrites the
+ * named weight. */
+TEST(in_place_ignores_calib_path_differences_unless_replaced) {
+    World& w = world();
+    REQUIRE(w.ok);
+    tiny::TempDir d("convert_calib_ip");
+    const std::string ca = d / "calib_a", cb = d / "calib_b";
+    REQUIRE_EQ(mkdir(ca.c_str(), 0755), 0);
+    REQUIRE_EQ(mkdir(cb.c_str(), 0755), 0);
+    const char* kName = "blk.0.attn_qkv.weight";
+    auto make_recipe = [&](const std::string& calib) {
+        std::string r = std::string(kName) + " gptq codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym";
+        if (!calib.empty()) r += " calib=" + calib;
+        r += "\n";
+        r += tiny::kLlamaI8Recipe;
+        return r;
+    };
+    const std::string ra = d / "a.recipe", rb = d / "b.recipe", rn = d / "none.recipe";
+    REQUIRE(tiny::write_text(ra, make_recipe(ca)));
+    REQUIRE(tiny::write_text(rb, make_recipe(cb)));
+    REQUIRE(tiny::write_text(rn, make_recipe("")));
+    const std::string ip = d / "ip.rad";
+    std::string log;
+    REQUIRE_EQ(convert(w.ckpt, { "-o", ip, "--recipe", ra }, &log), 0);
+
+    uint64_t off0 = 0, sz0 = 0;
+    std::string opts0;
+    {
+        RadFile before;
+        REQUIRE_EQ(before.open(ip.c_str()), RAD_OK);
+        const RadFileEntry* e0 = before.find(kName);
+        REQUIRE(e0 != nullptr);
+        off0 = e0->offset;
+        sz0 = (uint64_t)before.size();
+        opts0 = before.str(e0->options);
+        CHECK(has(opts0, ca));
+    }
+
+    /* Different calib= host path reuses in place and preserves stored provenance. */
+    REQUIRE_EQ(convert(w.ckpt, { "--recipe", rb, "--reuse", ip, "--in-place" }, &log), 0);
+    {
+        RadFile after;
+        REQUIRE_EQ(after.open(ip.c_str()), RAD_OK);
+        const RadFileEntry* e1 = after.find(kName);
+        REQUIRE(e1 != nullptr);
+        CHECK_EQ(e1->offset, off0);
+        CHECK(std::string(after.str(e1->options)) == opts0);
+    }
+
+    /* Dropping calib= is still refused without --replace. */
+    CHECK(convert(w.ckpt, { "--recipe", rn, "--reuse", ip, "--in-place" }, &log) != 0);
+    CHECK(has(log, "Name it with --replace"));
+
+    /* Explicit --replace with a different calib= path rewrites the weight past the end. */
+    REQUIRE_EQ(convert(w.ckpt, { "--recipe", rb, "--reuse", ip, "--in-place",
+                                 "--replace", kName }, &log), 0);
+    {
+        RadFile rep;
+        REQUIRE_EQ(rep.open(ip.c_str()), RAD_OK);
+        const RadFileEntry* e2 = rep.find(kName);
+        REQUIRE(e2 != nullptr);
+        CHECK(e2->offset >= sz0);
+        CHECK(has(rep.str(e2->options), cb));
     }
 }
 

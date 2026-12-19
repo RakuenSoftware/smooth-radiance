@@ -1,7 +1,9 @@
 /* lora/library.cpp -- see library.h. */
 #include "lora/library.h"
+#include "lora/adapter.h"
 #include "rad_internal.h"
 
+#include <algorithm>
 #include <cctype>
 #include <dirent.h>
 #include <fcntl.h>
@@ -126,6 +128,15 @@ Json listing(const std::map<std::string, std::string>& adapters) {
     Json data = Json::array();
     for (const auto& [name, path] : adapters) {
         Json entry = { { "id", name }, { "object", "lora" } };
+        /* The largest rank among its modules, which max_lora_rank on the card bounds; left out of
+         * a file this engine cannot read as an adapter. */
+        AdapterFile file;
+        std::string why;
+        if (file.open(path, &why) == RAD_OK) {
+            int64_t rank = 0;
+            for (const FileModule& m : file.modules()) rank = std::max(rank, rank_bound(m));
+            entry["rank"] = rank;
+        }
         if (Json metadata = sidecar(path); !metadata.is_null()) entry["metadata"] = std::move(metadata);
         data.push_back(std::move(entry));
     }

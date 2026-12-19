@@ -99,6 +99,9 @@ struct ModelEntry {
     /* `metadata:`, a JSON object as text, or empty: the operator's own notes on the model, which
      * its /v1/models card carries unchanged. Nothing in the process reads them. */
     std::string              metadata;
+    /* `request-defaults:`, a JSON object as text, or empty: image and video request fields a
+     * request naming this model gets when it leaves them out (server/front.h fill_defaults). */
+    std::string              request_defaults;
 
     bool preloads(size_t n_models) const {
         return pin || preload == Preload::Yes ||
@@ -131,6 +134,8 @@ struct VirtualEntry {
     bool                     balance = false;
     int64_t                  spill = 0; /* pool-spill: 0 never spills */
     std::string              metadata; /* as ModelEntry::metadata */
+    /* As ModelEntry::request_defaults, over the member's own. */
+    std::string              request_defaults;
 };
 
 struct FleetConfig {

@@ -1538,12 +1538,36 @@ int main(int argc, char** argv) {
         ww.slot = L.slot;
         return ww;
     };
+    /* Replace any non-empty `calib=<path>` token with `calib=*` so host-local calibration paths
+     * do not break reuse when extending a container built on another host, while still keeping
+     * calibrated and uncalibrated rules distinct. */
+    auto norm_calib_opts = [](std::string_view s) {
+        std::string out;
+        out.reserve(s.size());
+        size_t pos = 0;
+        while (pos <= s.size()) {
+            const size_t comma = s.find(',', pos);
+            const std::string_view tok =
+                comma == std::string_view::npos ? s.substr(pos) : s.substr(pos, comma - pos);
+            if (!out.empty()) out.push_back(',');
+            if (tok.size() > 6 && tok.substr(0, 6) == "calib=") out += "calib=*";
+            else out.append(tok.data(), tok.size());
+            if (comma == std::string_view::npos) break;
+            pos = comma + 1;
+        }
+        return out;
+    };
     /* Whether container R holds `ww` as entry `e` with the planes this run would write: the same
      * encoding, quantiser, options and shape, and for an expert the same place in its layer. */
-    auto held_same = [](const RadFile& R, const RadFileEntry& e, const RadWriter::Weight& ww) {
+    auto held_same = [&](const RadFile& R, const RadFileEntry& e, const RadWriter::Weight& ww,
+                         bool norm_calib = true) {
         const bool expert = ww.expert >= 0 || e.expert >= 0;
+        const std::string_view cur_opt = R.str(e.options);
+        const bool opts_same = norm_calib
+            ? norm_calib_opts(ww.options) == norm_calib_opts(cur_opt)
+            : ww.options == cur_opt;
         bool same = rad_enc_equal(&R.encoding(e), &ww.enc) && ww.quantizer == R.str(e.quantizer) &&
-                    ww.options == R.str(e.options) && e.rank == ww.rank &&
+                    opts_same && e.rank == ww.rank &&
                     (!expert || (e.layer == ww.layer && e.expert == ww.expert &&
                                  e.slot == ww.slot));
         for (uint32_t i = 0; same && i < RAD_MAX_RANK; ++i)
@@ -1563,12 +1587,43 @@ int main(int argc, char** argv) {
             if (Lp->expert < 0) continue;
             const RadWriter::Weight ww = weight_of(*Lp);
             const RadFileEntry* re = reuse.find(ww.name);
-            if (re && !held_same(reuse, *re, ww) && replace_names(ww.name))
+            if (re && replace_names(ww.name) && !held_same(reuse, *re, ww, false))
                 moved_layers.insert(ww.layer);
         }
     int64_t n_moved = 0, moved_bytes = 0;
     /* Written past the end of an --in-place container from another --reuse container's planes. */
     int64_t n_from_other = 0, other_bytes = 0;
+    /* Whether `a` and `b` are written as the same bytes: the same checkpoint tensors read the same
+     * way into the same encoding, kept as they are or cast (which reads nothing but the values).
+     * A tied output head and the embedding table are: the head reads the table. A quantiser that
+     * may read the name (a Hessian, an imatrix row) is never taken as giving the same bytes. */
+    auto same_bytes = [](const Logical& a, const Logical& b) {
+        const CkptWeight &x = a.src, &y = b.src;
+        if (a.expert >= 0 || b.expert >= 0 || x.pieces.empty()) return false;
+        const auto cast = [](const CompiledRule* r) {
+            return r && r->q && std::strcmp(r->q->name, "cast") == 0;
+        };
+        const bool kept = !a.rule && !b.rule;
+        const bool cast_alike = cast(a.rule) && cast(b.rule) && a.rule->keys == b.rule->keys &&
+                                a.rule->vals == b.rule->vals;
+        if ((!kept && !cast_alike) || a.import_rule != b.import_rule ||
+            !rad_enc_equal(&a.enc, &b.enc))
+            return false;
+        if (x.pieces != y.pieces || x.scales != y.scales || x.levels != y.levels ||
+            x.concat_dim != y.concat_dim || x.rank != y.rank || x.rows != y.rows ||
+            x.cols != y.cols || x.imported != y.imported || x.ggml_blocks != y.ggml_blocks ||
+            x.padded != y.padded)
+            return false;
+        for (uint32_t i = 0; i < RAD_MAX_RANK; ++i)
+            if (x.shape[i] != y.shape[i]) return false;
+        /* Values computed at resolve, or laid out from tables of their own: not compared. */
+        return !(x.paro || y.paro || x.wnorm || y.wnorm || !x.derived.empty() || !y.derived.empty());
+    };
+    /* Weights reserved with planes of their own, which a later one may share; and the pairs that
+     * do (the sharer, the weight it shares). */
+    std::vector<std::pair<const Logical*, int64_t>> own_planes;
+    std::vector<std::pair<Logical*, const Logical*>> sharers;
+    int64_t shared_bytes = 0;
 
     for (Logical* Lp : plan) {
         Logical& L = *Lp;
@@ -1597,19 +1652,21 @@ int main(int argc, char** argv) {
             ++n_changed;
         }
         if (re) {
-            /* The movement group is the declaration's either way (add_weight and add_existing
-             * record ww's), so a plugin that regroups a weight still reuses its planes; only an
-             * expert's layer, index and slot say where its planes sit in a stride table. */
-            const bool same = held_same(reuse, *re, ww);
+            bool rep = false;
             if (in_place) {
                 /* --replace: the weight is written again past the end and the old planes are
                  * left behind. Every glob that matches counts, as --defer's do. */
-                bool rep = false;
                 for (size_t d = 0; d < replace.size(); ++d)
                     if (recipe_glob(replace[d].c_str(), ww.name.c_str())) {
                         ++replace_hits[d];
                         rep = true;
                     }
+            }
+            /* The movement group is the declaration's either way (add_weight and add_existing
+             * record ww's), so a plugin that regroups a weight still reuses its planes; only an
+             * expert's layer, index and slot say where its planes sit in a stride table. */
+            const bool same = held_same(reuse, *re, ww, !(in_place && rep));
+            if (in_place) {
                 if (!same && !rep) {
                     RAD_ERR("--in-place: '%s' is in %s as %s by '%s %s', and this run would write "
                             "it as %s by '%s %s'. Name it with --replace to write it again past "
@@ -1625,6 +1682,7 @@ int main(int argc, char** argv) {
                  * planes, copied past the end (the job below reads them from the container). */
                 const bool moved = same && ww.expert >= 0 && moved_layers.count(ww.layer) != 0;
                 if (same && !moved) {
+                    ww.options = reuse.str(re->options);
                     if (w.add_existing(ww, reuse, *re) < 0) { w.abort(); return 1; }
                     reused_inplace += (int64_t)re->bytes;
                     ++n_inplace;
@@ -1647,6 +1705,26 @@ int main(int argc, char** argv) {
                 if (in_place) { ++n_from_other; other_bytes += (int64_t)e->bytes; }
             }
         }
+        if (re && rf) ww.options = rf->str(re->options);
+        /* --- The same bytes as a weight reserved before it: one copy of the planes, named by
+         * both entries. */
+        if (!re && !in_place) {
+            const std::pair<const Logical*, int64_t>* twin = nullptr;
+            for (const auto& o : own_planes)
+                if (same_bytes(*o.first, L)) { twin = &o; break; }
+            if (twin) {
+                if (w.add_same_as(ww, twin->second) < 0) { w.abort(); return 1; }
+                sharers.emplace_back(Lp, twin->first);
+                shared_bytes += plane_total;
+                std::string from;
+                for (const SrcTensor* t : L.src.pieces) from += (from.empty() ? "" : ", ") + t->name;
+                RAD_INFO("'%s' is written as '%s' is, from the same checkpoint tensor (%s), so "
+                         "the container holds those %s once and names them twice",
+                         ww.name.c_str(), twin->first->src.name.c_str(), from.c_str(),
+                         humanb(plane_total).c_str());
+                continue;
+            }
+        }
         if (reuse_only && !re) {
             RAD_ERR("--reuse-only: no matching source for '%s'; refusing fresh conversion",
                     ww.name.c_str());
@@ -1656,6 +1734,7 @@ int main(int argc, char** argv) {
         const int64_t idx = w.add_weight(ww);
         if (idx < 0) { w.abort(); return 1; }
         jobs.push_back(Job{ Lp, idx, re, rf, plane_total });
+        if (!re && !in_place && ww.expert < 0) own_planes.emplace_back(Lp, idx);
     }
     /* A --replace glob no weight of the container matches is a typo too. */
     for (size_t d = 0; d < replace.size(); ++d)
@@ -2111,6 +2190,11 @@ int main(int argc, char** argv) {
     RAD_INFO("weights  %zu written in %.0f s: %zu a thread each, %zu across every thread",
              jobs.size(), std::chrono::duration<double>(std::chrono::steady_clock::now() - t0)
                               .count(), small.size(), large.size());
+    /* A weight that shares another's planes has the error they were written with. */
+    for (auto& [sharer, of] : sharers) {
+        sharer->err = of->err;
+        sharer->err_imp = of->err_imp;
+    }
 
     /* What the calibratable fits could not calibrate: those weights rounded to nearest, one line
      * per stem somewhere in this run's stderr (rad_quant.h, RadQuantCalibMissesFn). Total and
@@ -2152,6 +2236,9 @@ int main(int argc, char** argv) {
     RAD_INFO("wrote %s: %lld weight(s), %s of weights, %u vocab token(s)", out.c_str(),
              (long long)w.weight_count(), humanb(written.load()).c_str(),
              (unsigned)vb.tokens.size());
+    if (!sharers.empty())
+        RAD_INFO("shared   %zu weight(s) name another's planes, %s not written twice",
+                 sharers.size(), humanb(shared_bytes).c_str());
     if (in_place) {
         RAD_INFO("--in-place: %lld weight(s), %s, kept where they were in %s; %lld added past "
                  "its end", (long long)(n_reused.load() - n_moved - n_from_other),

@@ -254,8 +254,9 @@ int validate_refs(std::vector<gen::VideoRefMedia>& refs, const VideoGenInfo& inf
 }  /* namespace */
 
 /* A video model's capabilities on /v1/models and /server_info: the counts validate_refs applies,
- * its frame limits and cadence, image and keyframe inputs, whether it takes a song guide, the
- * steps num_inference_steps takes, the samplers and the shifts. */
+ * its frame limits, cadence and default size, image and keyframe inputs, whether it takes a song
+ * guide, the steps num_inference_steps takes and the recommended ones, a latent upscaler's largest
+ * factor and its default refine steps, the samplers and the shifts. */
 void Server::video_caps(json& caps, const IVideoGen* gen) {
     const VideoGenInfo& info = gen->info();
     caps["video_min_frames"]     = frame_count(info, info.min_chunks);
@@ -263,6 +264,8 @@ void Server::video_caps(json& caps, const IVideoGen* gen) {
     caps["video_frame_step"]     = info.frames_per_chunk;
     caps["video_fps_num"]        = info.fps_num;
     caps["video_fps_den"]        = info.fps_den;
+    caps["video_default_size"]   = std::to_string(info.default_width) + "x" +
+                                   std::to_string(info.default_height);
     caps["video_max_text"]       = info.max_text;
     caps["video_image_cond"]     = info.image_cond;
     caps["video_keyframes"]      = info.max_enc_side > 0;
@@ -275,6 +278,11 @@ void Server::video_caps(json& caps, const IVideoGen* gen) {
     } else {
         caps["video_default_steps"] = info.default_steps;
         caps["video_max_steps"] = info.max_steps;
+    }
+    recommended_caps(caps, "video", info.recommended);
+    if (info.upscale_max > 0.0) {
+        caps["video_latent_upscale_max"] = info.upscale_max;
+        caps["video_upscale_refine_steps"] = info.upscale_refine;
     }
     caps["video_samplers"] = info.unipc_only ? json::array({"unipc"}) : json::array({ "euler", "res_multistep" });
     caps["video_shift"]       = info.shift_video;

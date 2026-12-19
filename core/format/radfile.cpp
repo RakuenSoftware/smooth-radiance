@@ -993,15 +993,21 @@ int64_t RadWriter::add_existing(const Weight& w, const RadFile& old, const RadFi
     return (int64_t)dir_.size() - 1;
 }
 
-uint32_t RadWriter::intern_encoding(const RadEncoding& e) {
-    /* Zero first so padding and unused plane slots are zeros: two converts of one checkpoint are
-     * byte-identical, and stray bytes in a caller's unused slots do not create a second row. */
+/* `e` with padding and unused plane slots zeroed, as the table holds it. */
+static RadEncoding enc_normal(const RadEncoding& e) {
     RadEncoding c;
     std::memset(&c, 0, sizeof c);
     std::memcpy(c.scheme, e.scheme, sizeof c.scheme);
     std::memcpy(c.transform, e.transform, sizeof c.transform);
     c.n_planes = e.n_planes;
     for (int k = 0; k < e.n_planes && k < RAD_ENC_MAX_PLANES; ++k) c.plane[k] = e.plane[k];
+    return c;
+}
+
+uint32_t RadWriter::intern_encoding(const RadEncoding& e) {
+    /* Zero first so padding and unused plane slots are zeros: two converts of one checkpoint are
+     * byte-identical, and stray bytes in a caller's unused slots do not create a second row. */
+    const RadEncoding c = enc_normal(e);
     for (size_t i = 0; i < encs_.size(); ++i)
         if (rad_enc_equal(&encs_[i], &c)) return (uint32_t)i;
     encs_.push_back(c);
@@ -1201,6 +1207,47 @@ int64_t RadWriter::add_weight(const Weight& w, const void* const* planes) {
     return idx;
 }
 
+int64_t RadWriter::add_same_as(const Weight& w, int64_t of) {
+    if (!began_ || sealed_ || append_) return RAD_E_STATE;
+    if (w.name.empty() || names_.count(w.name)) {
+        RAD_ERR("'%s': the container already holds a weight of this name", w.name.c_str());
+        return RAD_E_INVAL;
+    }
+    if (of < 0 || of >= (int64_t)dir_.size() || dir_abs_[(size_t)of] || same_as_.count(of) ||
+        dir_[(size_t)of].expert >= 0 || w.expert >= 0) {
+        RAD_ERR("'%s': weight #%lld is not one whose planes another name can share",
+                w.name.c_str(), (long long)of);
+        return RAD_E_INVAL;
+    }
+    const RadFileEntry& o = dir_[(size_t)of];
+    const RadEncoding we = enc_normal(w.enc);
+    bool same = rad_enc_valid(&w.enc) && rad_enc_equal(&encs_[o.enc], &we) && w.rank == o.rank;
+    for (uint32_t i = 0; same && i < RAD_MAX_RANK; ++i)
+        if ((i < w.rank ? w.shape[i] : 0) != o.shape[i]) same = false;
+    if (!same) {
+        RAD_ERR("'%s': its encoding or shape is not '%s''s, so it cannot share its planes",
+                w.name.c_str(), strblob_.c_str() + o.name);
+        return RAD_E_INVAL;
+    }
+    RadFileEntry e = o;   /* the same offset, bytes, encoding and shape */
+    e.name        = intern(w.name);
+    e.quantizer   = intern(w.quantizer);
+    e.options     = intern(w.options);
+    e.layer       = w.layer;
+    e.expert      = -1;
+    e.slot        = w.slot;
+    e.plane_first = (uint64_t)planes_.size();
+    for (uint32_t k = 0; k < o.n_planes; ++k) {
+        planes_.push_back(planes_[(size_t)(o.plane_first + k)]);
+        written_.push_back(0);
+    }
+    dir_.push_back(e);
+    dir_abs_.push_back(0);   /* blob-relative, as `of`'s: finish() moves both alike */
+    same_as_.insert((int64_t)dir_.size() - 1);
+    names_.insert(w.name);
+    return (int64_t)dir_.size() - 1;
+}
+
 int64_t RadWriter::plane_bytes(int64_t idx, int k) const {
     if (idx < 0 || idx >= (int64_t)dir_.size() || k < 0 || (uint32_t)k >= dir_[idx].n_planes)
         return RAD_E_INVAL;
@@ -1209,8 +1256,8 @@ int64_t RadWriter::plane_bytes(int64_t idx, int k) const {
 
 int RadWriter::write_plane(int64_t idx, int k, int64_t off, const void* data, int64_t bytes) {
     if (!began_) return RAD_E_STATE;
-    if (idx < 0 || idx >= (int64_t)dir_.size() || dir_abs_[(size_t)idx] || k < 0 ||
-        (uint32_t)k >= dir_[idx].n_planes)
+    if (idx < 0 || idx >= (int64_t)dir_.size() || dir_abs_[(size_t)idx] || same_as_.count(idx) ||
+        k < 0 || (uint32_t)k >= dir_[idx].n_planes)
         return RAD_E_INVAL;
     const size_t pi = (size_t)(dir_[idx].plane_first + (uint64_t)k);
     const RadFilePlane& p = planes_[pi];
@@ -1240,7 +1287,7 @@ int RadWriter::write_plane(int64_t idx, int k, int64_t off, const void* data, in
  * twice. */
 int RadWriter::check_complete() const {
     for (size_t i = 0; i < dir_.size(); ++i) {
-        if (dir_abs_[i]) continue;
+        if (dir_abs_[i] || same_as_.count((int64_t)i)) continue;   /* written through another */
         for (uint32_t k = 0; k < dir_[i].n_planes; ++k) {
             const size_t pi = (size_t)(dir_[i].plane_first + k);
             if (written_[pi] != (int64_t)planes_[pi].bytes) {

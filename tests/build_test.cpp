@@ -1924,6 +1924,51 @@ TEST(a_two_plane_weight_needs_a_kernel_that_joins_its_planes) {
     }
 }
 
+/* A fused op whose device kernels cannot read a weight's stored form (here a two-plane weight that
+ * only the host kernel reads) is declined when declared optionally: no handle, no miss and no
+ * error, so the plugin's unfused ops read the weight instead. Declared plainly, the same op
+ * records the device miss that stops the engine at bringup. */
+TEST(an_optional_op_the_device_kernel_cannot_read_is_declined_without_a_miss) {
+    NEED_EXTRA(reg)
+    auto sources = [](const std::string& name, const Program&, WeightSource* out) -> int {
+        if (name != "w.q") return RAD_E_NOTFOUND;
+        out->enc = rad_enc_affine(RAD_F8E4M3, RAD_F32, 128, 128);
+        out->rank = 2;
+        out->shape[0] = 256;
+        out->shape[1] = 256;
+        return RAD_OK;
+    };
+    RadWeightDecl d{};
+    d.dtype = RAD_F8E4M3;
+    d.rank = 2;
+    d.shape[0] = 256;
+    d.shape[1] = 256;
+    d.access = RAD_ACCESS_PER_TOKEN;
+    d.group = rad_group_layer(0);
+    const RadParam p[] = { RAD_RANGE("M", 17, 64), RAD_INT("N", 256), RAD_INT("K", 256),
+                           RAD_STR("dtype", "bf16") };
+    {
+        Builder b(reg, make_meta(), make_ctx());
+        b.set_sources(sources);
+        const rad_weight w = b.decl_weight("w.q", &d);
+        CHECK_EQ(b.decl_op("t_lay", p, 4, &w, 1, /*optional=*/true), RAD_NULL_HANDLE);
+        CHECK(b.program().misses.empty());
+        CHECK(b.program().ops.back().optional_declined);
+        CHECK(b.program().ops.back().weights.empty());
+        CHECK(b.errors().empty());
+    }
+    {
+        Builder b(reg, make_meta(), make_ctx());
+        b.set_sources(sources);
+        const rad_weight w = b.decl_weight("w.q", &d);
+        CHECK(b.decl_op("t_lay", p, 4, &w, 1) != RAD_NULL_HANDLE);
+        bool named = false;
+        for (const Program::Miss& m : b.program().misses)
+            if (m.domain == RAD_DOMAIN_DEVICE && m.op == "t_lay") named = true;
+        CHECK(named);
+    }
+}
+
 /* A kernel that reads a weight's stored bytes without interpreting them (libr4d's prefetch into
  * the cache) answers RAD_LAYOUT_ANY: it takes the form another kernel chose, declared before it or
  * after, and claims none, so it never conflicts; a weight only it reads is stored as it is. */

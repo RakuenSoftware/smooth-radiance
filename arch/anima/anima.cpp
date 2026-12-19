@@ -858,6 +858,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         d.aux_tokens = 1;
         d.aux_max_tokens = kCondRows;
         RAD_ARCH_TRY(rad_declare_generator(b, &d));
+        /* Turbo at its trained steps without guidance; base and aesthetic around their 30 at 4. */
+        if (m.variant == 2) RAD_ARCH_TRY(rad_gen_recommend(b, 10, 10, 1.0, 1.0));
+        else RAD_ARCH_TRY(rad_gen_recommend(b, 20, 40, 3.0, 5.0));
     }
     rad_note(b, "rank %d/%d: Anima (%s) -- Qwen3-0.6B, the LLM adapter, a 2B DiT of %lld blocks "
                 "(DiT keys under `%s`), %s linears", m.gt.rank, m.gt.world, variant,

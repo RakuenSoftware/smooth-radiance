@@ -1670,13 +1670,14 @@ __device__ __forceinline__ void embed_planes_run(DS_EMBED_PLANES_PARAMS) {
             int code;
             if (cdt == RAD_I8) {
                 code = (int)(int8_t)row[i];
-            } else if (cdt == RAD_U8) {
+            } else if (cdt == RAD_U8 || cdt == RAD_F8E4M3) {
                 code = (int)row[i];
             } else {
                 const int u = (row[i >> 1] >> ((i & 1) * 4)) & 15;
                 code = cdt == RAD_I4 ? (u ^ 8) - 8 : u;
             }
-            const float v = table ? ds_ld(tdt, table, code) : (float)code;
+            const float v = table ? ds_ld(tdt, table, code)
+                : cdt == RAD_F8E4M3 ? ds_e4m3((uint32_t)code) : (float)code;
             val = v * ds_ld(sdt, scale, id * sp + (long)(i / G) * ss) * mult;
         }
         x[m * xp + i] = ds_bf16(val);
@@ -1712,9 +1713,11 @@ int embed_planes_body(const RadArgs* a, RadStream stream) {
         sc.shape[1] != E / G)
         return R4D_NO(RAD_E_SHAPE);
     const uint32_t cdt = cd.dtype;
-    const int bits = (cdt == RAD_U4 || cdt == RAD_I4) ? 4 : (cdt == RAD_U8 || cdt == RAD_I8) ? 8 : 0;
+    const int bits = (cdt == RAD_U4 || cdt == RAD_I4) ? 4
+        : (cdt == RAD_U8 || cdt == RAD_I8 || cdt == RAD_F8E4M3) ? 8 : 0;
     if (!bits) return R4D_NO(RAD_E_DTYPE);
-    if (tab && (cdt == RAD_I4 || cdt == RAD_I8 || rad_tensor_numel(&tb) < (int64_t)1 << bits))
+    if (tab && (cdt == RAD_I4 || cdt == RAD_I8 || cdt == RAD_F8E4M3 ||
+                rad_tensor_numel(&tb) < (int64_t)1 << bits))
         return R4D_NO(RAD_E_DTYPE);
     if (!float_plane_dt(sc.dtype) || (tab && !table_dt(tb.dtype)) || tok.dtype != RAD_I32 ||
         x.dtype != RAD_BF16)

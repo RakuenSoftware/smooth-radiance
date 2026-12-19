@@ -725,7 +725,8 @@ int Engine::issue_serial_drafter(int step, StepOut& so) {
         depth_seen_ = 0;
         for (bool& b : depth_issued_) b = false;
         for (int i = 0; i < n; ++i) {
-            draft_depth_begin(depth_cfg_, &depth_row_[(size_t)i], (couple_draw_stage_[(size_t)i].mode & 0xFFu) != 1u);
+            const uint32_t dm = couple_draw_stage_[(size_t)i].mode & 0xFFu;
+            draft_depth_begin(depth_cfg_, &depth_row_[(size_t)i], dm != 0u && dm != 1u);
             depth_of_[(size_t)i] = 0;
         }
         /* --draft-depth-load: the next verify's rows beside the drafting sequences' (the plan's
@@ -813,6 +814,12 @@ int Engine::issue_serial_drafter(int step, StepOut& so) {
                 RAD_INFO("draft: %ld passes; batch %.1f, sampler %.1f, release %.1f, issue %.1f us "
                          "a pass", n_pass, a_batch / (double)n_pass, a_samp / (double)n_pass,
                          a_rel / (double)n_pass, a_iss / (double)n_pass);
+        }
+        /* Probe after each pass, as block_pass does: the step loop's dump sees only the last. */
+        {
+            static const char* const kPassName[] = { "draft-h", "draft-1", "draft-2", "draft-3",
+                                                     "draft-4", "draft-5", "draft-6", "draft-7" };
+            dump_buffers(ranks_[0]->ctx, step, kPassName[rd > 0 && rd < 8 ? rd : 0]);
         }
         if (rd > 0) serial_done_ = rd;
         else if (drafted > 0) serial_done_ = 1;
@@ -904,7 +911,8 @@ int Engine::finish_serial_drafter(const StepOut& so) {
                 e.suffix || e.card < 0 || (size_t)e.card >= couple_by_card_.size())
                 continue;
             const RadMtpCoupleDraw& d = couple_by_card_[(size_t)e.card];
-            if (d.seq != e.seq || (d.mode & 0xFFu) != 1u) continue;
+            const uint32_t dm = d.mode & 0xFFu;
+            if (d.seq != e.seq || (dm != 0u && dm != 1u)) continue;
             /* --draft-depth-load: the chain this verify settled, with the confidences its
              * decisions read, for the online calibration. */
             if (depth_online_on_ && (size_t)e.card < depth_pend_.size()) {

@@ -595,6 +595,10 @@ headings name the removed patch files, whose diffs are in git history.
       Added 2026-12: array schemas read minItems/maxItems before visiting `items` and emit an
       empty-array rule directly when minItems == 0 && maxItems == 0, so always-empty arrays with
       `never` (`{"not": {}}`) items do not reject the request.
+      MCP tool schemas can express non-null arguments as `{"not":{"type":"null"}}`. The converter
+      builds a union of non-null JSON types and intersects it with a sibling `type` when present.
+      Tagged tool argument parsing uses the same type set. This form allows annotation siblings
+      and retains the refusal for other sibling assertions and general complements.
 
   patches/0015-jinja-print-a-list-or-a-dict-as-its-repr.patch
 

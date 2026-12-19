@@ -1,6 +1,7 @@
 /* scheduler.cpp -- one decision per step. See scheduler.h for the shape and spec §7.1 for why.
  */
 #include "scheduler.h"
+#include "rad_gdn_anchor.h"
 #include "mem/parcel.h"
 #include "mm/processor.h"
 
@@ -11,6 +12,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <numeric>
 #include <string>
 
@@ -194,6 +196,27 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
      * must use the resolved interval, never the raw flag, so chunks split in one place. */
     if (geo) geo_ = *geo;
     else RAD_TRY(chunk_geometry_resolve(prog, cfg, &geo_));
+
+    /* A verify of more rows than an anchor-form state keeps replay records for is not served:
+     * the recurrent kernel leaves such a sequence's state and output unwritten. Every chain draft
+     * is cut to fit (the step's window, below), and the cut is said once here. */
+    verify_rows_ = RAD_SCHED_MAX_SPEC + 1;
+    for (const OpInfo& o : prog.ops) {
+        if (o.op.rfind("gdn_", 0) != 0) continue;
+        const char* form = o.base.get_s("state_form");
+        long long hk = 0, hv = 0;
+        if (!form || std::strcmp(form, "anchor") != 0 || !o.base.get_i("head_k", &hk) ||
+            !o.base.get_i("head_v", &hv))
+            continue;
+        const int64_t tmax = rad_gdn_anchor_tmax(hk, hv);
+        if (tmax > 0 && tmax < verify_rows_) verify_rows_ = (int)tmax;
+    }
+    const int req_spec = std::max(cfg_.n_spec, cfg_.draft_suffix ? cfg_.draft_suffix_max : 0);
+    if (req_spec + 1 > verify_rows_)
+        RAD_WARN("speculation: a gated-delta-net state keeps replay records for %d verified row(s) "
+                 "a sequence (abi/rad_gdn_anchor.h), so a step verifies at most %d draft(s); the "
+                 "window of %d (--num-speculative-tokens, --draft-suffix-max) is cut to that",
+                 verify_rows_, verify_rows_ - 1, req_spec);
 
     kvgeom_ = KVGeom::of(prog.kv_groups);
     for (size_t i = 0; i < kvgeom_.g.size(); ++i) {
@@ -767,6 +790,8 @@ int Scheduler::add_locked(std::unique_ptr<Request> r) {
      * release and its restore would be cut. */
     s.restore_waited = false;
     s.restore_cut = false;
+    s.media_no_skip = false;
+    s.media_skip_checked = false;
     s.req->state = ReqState::Waiting;
 
     /* The step path appends to `output`, so its capacity is settled here, on the arrival thread.
@@ -1237,6 +1262,29 @@ int Scheduler::fail_prefilling(const char* why) {
     return n;
 }
 
+int Scheduler::fail_media_item(const mm::Item* item, int status, const char* why) {
+    if (!item) return 0;
+    std::lock_guard<std::mutex> lk(mu_);
+    int n = 0;
+    for (auto& sp : reqs_) {
+        if (!sp || !sp->req || !sp->req->media) continue;
+        SchedReq& s = *sp;
+        if (s.req->state != ReqState::Running && s.req->state != ReqState::Preempted &&
+            s.req->state != ReqState::Waiting)
+            continue;
+        bool owns = false;
+        for (const mm::Placed& p : s.req->media->items)
+            if (p.item.get() == item) { owns = true; break; }
+        if (!owns) continue;
+        const bool in_flight = in_step(s) || block_holds(s.req->id) || s.export_busy();
+        close_request(s, ReqState::Failed, "media_error", in_flight,
+                      /*publish=*/false, status < 0 ? status : RAD_E_INVAL,
+                      why ? why : "media item cannot be encoded");
+        ++n;
+    }
+    return n;
+}
+
 int Scheduler::cancel(uint64_t id) {
     std::lock_guard<std::mutex> lk(mu_);
     auto it = by_id_.find(id);
@@ -1621,7 +1669,8 @@ int Scheduler::suffix_propose(SchedReq& s, int32_t* out, int* match) {
     const TokenSeq seq = history_of(r);
     const SuffixIndex::Out o =
         s.suffix_ix.propose(seq, r.id, cfg_.draft_suffix_min_match,
-                            std::min(cfg_.draft_suffix_max, (int)RAD_SCHED_MAX_SPEC),
+                            std::min({ cfg_.draft_suffix_max, (int)RAD_SCHED_MAX_SPEC,
+                                       verify_rows_ - 1 }),
                             cfg_.draft_suffix_min_score, out);
     if (match && o.n > 0) *match = o.match;
     return o.n;
@@ -1737,9 +1786,12 @@ int64_t Scheduler::plan_chunk(int64_t n_computed, int64_t n_target, int64_t budg
          * then read QSA's selection, which below the exactness bound holds the same keys as the
          * dense pass (summed in another order). */
         int64_t far = next;
-        if (geo_.span > 1 && span_now_ && n_computed % I == 0 &&
-            (n_computed >= I || cfg_.prefill_span_first))
-            far = n_computed + geo_.span * I;
+        if (geo_.span > 1 && span_now_ && next < INT64_MAX) {
+            if (n_computed % I == 0 && (n_computed >= I || cfg_.prefill_span_first))
+                far = n_computed + geo_.span * I;
+            else if (!geo_.exact && n_computed >= I && n_computed % I != 0)
+                far = next + (geo_.span - 1) * I;
+        }
         if (n_computed + want > far)
             want = far - n_computed;
         else if (n_computed + want > next && n_computed + want < n_target)
@@ -2414,6 +2466,38 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
         }
     }
 
+    /* A media item marked encoded from a prefix hit has no embeddings, so the reuse admission
+     * finally got must cover every row it expands to. Any cut the hit took after the pre-check (a
+     * restore cut, an adoption or window-seed failure, a capacity rewrite) invalidates that; clear
+     * the covered marks, keep the hit for the retry, and let the encoder run. */
+    if (r.media) {
+        bool need_encoder = false;
+        for (const mm::Placed& p : r.media->items) {
+            const mm::Item& it = *p.item;
+            if (!it.encoded ||
+                (it.prefix_covered && !media_item_covered(r, it, r.n_computed))) {
+                need_encoder = true;
+                break;
+            }
+        }
+        if (need_encoder) {
+            if (r.n_computed > 0 || s.ckpt_src >= 0) undo_hit(s);
+            if (cfg_.prefix_cache) pc_->hold(r);
+            s.media_no_skip = true;
+            s.media_skip_checked = true;
+            for (mm::Placed& p : r.media->items) {
+                mm::Item& it = *p.item;
+                if (it.prefix_covered) {
+                    it.encoded = false;
+                    it.prefix_covered = false;
+                    it.queued = true;
+                    enc_want_.push_back(p.item);
+                }
+            }
+            return kAdmitWait;
+        }
+    }
+
     int64_t target = s.seq_len();
     int64_t ckpt = -1;
     int64_t want;
@@ -3059,6 +3143,8 @@ const RadBatch* Scheduler::step(int* status) {
                 }
             }
             if (!ngram && s.n_draft > cap) s.n_draft = cap;
+            /* A chain never verifies more rows than the program serves (verify_rows_). */
+            if (!s.draft_tree && s.n_draft > verify_rows_ - 1) s.n_draft = verify_rows_ - 1;
             s.draft_ngram = ngram;
             s.draft_suffix = suffix;
             /* No verified position at or past the context end: nothing past ctx_limit_ - 1 has a
@@ -3587,17 +3673,68 @@ bool Scheduler::prefill_continues() const {
     return false;
 }
 
+int64_t Scheduler::media_prefix_reuse(const Request& r) const {
+    if (!cfg_.prefix_cache || !pc_ || !kv_ || r.prompt.empty()) return 0;
+    /* Read-only lookup: the same capped hit admission would get, but without adopting blocks,
+     * restoring from the host tier, or advancing the cache's use clocks. */
+    HitCap cap;
+    const bool capped = refill_cap(r, &cap);
+    const CacheHit h = pc_->probe_cached(r, capped ? &cap : nullptr);
+    int64_t reuse = h.n_attn_tokens;
+    if (geo_.checkpoints() && h.n_linear_tokens < reuse) reuse = h.n_linear_tokens;
+    const int64_t last = (int64_t)r.prompt.size() - 1;
+    if (reuse > last) reuse = last;
+    if (reuse < 0) reuse = 0;
+    if (geo_.exact && reuse > 0 &&
+        !(geo_.checkpoints() && h.checkpoint_slot >= 0 && reuse == h.n_linear_tokens)) {
+        const int64_t g = geo_.grid_floor(reuse);
+        if (g < reuse) reuse = g;
+    }
+    if (reuse > 0 && has_linear_state_ && h.checkpoint_slot < 0) reuse = 0;
+    const bool win_hit = geo_.checkpoints() && kv_->has_window_snapshot() && reuse > 0 &&
+                         h.checkpoint_slot >= 0 && reuse == h.n_linear_tokens;
+    if (reuse > 0 && (hit_holes_trunk_ || (hit_needs_window_ && !win_hit))) reuse = 0;
+    return reuse;
+}
+
+bool Scheduler::media_item_covered(const Request& r, const mm::Item& it, int64_t reuse) const {
+    if (!r.media || reuse <= 0) return false;
+    bool found = false, any_positive = false;
+    for (const mm::RopeLayout::Run& run : r.media->rope.runs) {
+        if (run.item < 0 || (size_t)run.item >= r.media->items.size()) continue;
+        if (r.media->items[(size_t)run.item].item.get() != &it) continue;
+        found = true;
+        if (run.n > 0) any_positive = true;
+        if ((int64_t)run.tok < 0 || (int64_t)run.tok + (int64_t)run.n > reuse) return false;
+    }
+    return found && any_positive;
+}
+
 bool Scheduler::media_ready(SchedReq& s) {
+    Request& r = *s.req;
     bool ready = true;
-    for (mm::Placed& p : s.req->media->items) {
+    const bool can_probe = !s.media_skip_checked && !s.media_no_skip &&
+                           cfg_.prefix_cache && pc_ && r.n_computed == 0 &&
+                           !r.media->rope.runs.empty();
+    int64_t reuse = -1;
+    for (mm::Placed& p : r.media->items) {
         mm::Item& it = *p.item;
         if (it.encoded) continue;
+        if (can_probe) {
+            if (reuse < 0) reuse = media_prefix_reuse(r);
+            if (reuse > 0 && media_item_covered(r, it, reuse)) {
+                it.encoded = true;
+                it.prefix_covered = true;
+                continue;
+            }
+        }
         ready = false;
         if (!it.queued) {
             it.queued = true;
             enc_want_.push_back(p.item);
         }
     }
+    if (can_probe) s.media_skip_checked = true;
     return ready;
 }
 

@@ -1918,11 +1918,36 @@ int tokenize_with_media(const std::string& rendered, const OaiDeps& d,
         ++mi;
         pos = at + marker.size();
     }
-    if (mi != media.size()) {
-        *err = err_bad("messages",
-                       "the chat template dropped a media part: the request carried more media "
-                       "than the rendered prompt has markers for");
-        return RAD_E_INVAL;
+    /* A media part the template rendered no marker for. Normally that is the template dropping
+     * something it should not have, and it is refused. But a model whose clip is not in the token
+     * stream at all (RadEncoderDecl::cross) has an item that expands to NO tokens, so there is no
+     * marker for it to take and the item rides beside the prompt exactly as the transcription route
+     * places it. The test is the item's own expansion rather than the model's name: an item that
+     * expands to tokens and finds no marker has lost them, and one that expands to nothing has not. */
+    while (mi < media.size()) {
+        std::shared_ptr<mm::Item> item;
+        std::string why;
+        const int s = d.mm->prepare(media[mi].first, media[mi].second, opts_for(media[mi].first),
+                                    &item, &why);
+        if (s < 0 || !item) {
+            *err = err_bad("messages[].content[]",
+                           "the media could not be used: " +
+                               (why.empty() ? std::string(rad_strerror(s)) : why));
+            return s < 0 ? s : RAD_E_INVAL;
+        }
+        if (!item->expand.empty()) {
+            *err = err_bad("messages",
+                           "the chat template dropped a media part: the request carried more media "
+                           "than the rendered prompt has markers for");
+            return RAD_E_INVAL;
+        }
+        media[mi].second.clear();
+        media[mi].second.shrink_to_fit();
+        mm::Placed pl;
+        pl.item = item;
+        pl.tok  = (int32_t)out->tokens.size();
+        pm->items.push_back(std::move(pl));
+        ++mi;
     }
     pm->layout();
     out->media = std::move(pm);

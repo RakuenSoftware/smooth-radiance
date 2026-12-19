@@ -626,7 +626,9 @@ int Engine::snapshot_gen_adapter(const std::string& path,
         *err = "adapter source is missing or incomplete";
         return RAD_E_IO;
     }
-    if (!lockable_room(static_cast<int64_t>(revision.bytes), 0, host_margin_bytes(), false, err)) return RAD_E_NOMEM;
+    /* A pageable copy read while the model serves: it keeps this engine's headroom, not the fleet's
+     * floor for loads, which the fleet fills host memory down to when it places a large model. */
+    if (!lockable_room(static_cast<int64_t>(revision.bytes), 0, host_headroom_bytes(), false, err)) return RAD_E_NOMEM;
     auto source = std::make_shared<lora::AdapterFile>();
     const int status = source->open_snapshot(path, revision.bytes, err, expected);
     if (status == RAD_E_FULL) return RAD_E_STATE; // File grew after stat, no slot wait can help.

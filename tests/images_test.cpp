@@ -188,6 +188,42 @@ TEST(the_generator_gets_rounded_sizes_quality_steps_and_a_readable_seed) {
     }
 }
 
+/* Request defaults reach the generator through the Front: a model's own, and a virtual id's
+ * over them, while a field the request names wins. */
+TEST(request_defaults_reach_the_generator_through_the_front) {
+    if (!mm::decoder_available()) SKIP("image codec unavailable");
+    Images s;
+    s.img.inf.has_default_negative = true;
+    s.img.inf.default_negative = "blurry";
+    Front front(TransportOptions{}, 0);
+    front.add("test-model", {}, 5000, false, {}, false, 0, false, {}, {}, {},
+              R"({"guidance_scale":3.0,"size":"512x512","num_inference_steps":30})");
+    front.add("fast", {}, 5000, false, {"test-model"}, false, 0, false, {}, {}, {},
+              R"({"guidance_scale":1.0,"num_inference_steps":4})");
+    front.attach("test-model", {}, s.f->srv.get());
+    auto post = [&](const json& body) {
+        HttpRequest q;
+        q.method = "POST";
+        q.path = "/v1/images/generations";
+        q.body = body.dump();
+        return front.forward(std::move(q)).status;
+    };
+    CHECK_EQ(post({ { "model", "test-model" }, { "prompt", "x" } }), 200);
+    CHECK_EQ(s.last().steps, 30);
+    CHECK_EQ(s.last().cfg, 3.0f);
+    CHECK(s.last().has_neg);
+    CHECK_EQ(s.last().width, 512);
+    CHECK_EQ(post({ { "model", "fast" }, { "prompt", "x" } }), 200);
+    CHECK_EQ(s.last().steps, 4);
+    CHECK(!s.last().has_neg);
+    CHECK_EQ(s.last().width, 512);
+    CHECK_EQ(post({ { "model", "fast" }, { "prompt", "x" }, { "num_inference_steps", 6 },
+                    { "size", "256x256" } }), 200);
+    CHECK_EQ(s.last().steps, 6);
+    CHECK_EQ(s.last().width, 256);
+    front.detach("test-model", 1000);
+}
+
 /* Usage counts the pictures' token runs as image tokens, once in each branch that carries them:
  * twice with guidance (the negative prompt is a second conditioning). An edit's pictures are
  * resized to the model's reference area at their own aspect before the encoder sees them. */
@@ -303,6 +339,26 @@ TEST(a_prompt_past_the_models_token_limit_is_cut_before_the_length_check) {
     /* A prompt within the limit is left whole. */
     s.gen({ { "prompt", "a" } });
     CHECK(s.last().pos.tokens == std::vector<int32_t>({ '<', 's', '>', 'a' }));
+}
+
+/* An image card states the recommended ranges the plugin gave, and the values `rebalance` takes
+ * where the model has it: the presets only on a model that declares them. */
+TEST(an_image_card_states_its_recommendations_and_rebalance_values) {
+    Images s;
+    const auto caps = [&] { return json::parse(s.f->get("/v1/models").body)["data"][0]["capabilities"]; };
+    json c = caps();
+    CHECK(!c.contains("image_recommended_steps"));
+    CHECK(!c.contains("image_recommended_guidance"));
+    CHECK(!c.contains("image_rebalance"));
+    s.img.inf.recommended = { 20, 40, 3.5, 5.5 };
+    s.img.inf.cond_opts = RAD_GEN_COND_REBALANCE;
+    c = caps();
+    CHECK_EQ(c["image_recommended_steps"], json::array({ 20, 40 }));
+    CHECK_EQ(c["image_recommended_guidance"], json::array({ 3.5, 5.5 }));
+    CHECK_EQ(c["image_rebalance"], json::array({ false, true, "legacy" }));
+    s.img.inf.cond_opts = RAD_GEN_COND_REBALANCE | RAD_GEN_COND_REBALANCE_PRESET;
+    CHECK_EQ(caps()["image_rebalance"],
+             json::array({ false, true, "legacy", "balanced", "detail", "subtle" }));
 }
 
 /* `rebalance` is a boolean, JSON or form ("true", "1", "false", "0"). `true` reaches the generator

@@ -1534,6 +1534,39 @@ TEST(qwen4_native_json_arguments_preserve_embedded_markup) {
     }
 }
 
+TEST(qwen4_mcp_tool_accepts_non_null_argument_schema) {
+    const Model model{ "qwen4", "qwen4", "", "<|im_end|>", { "<|im_end|>" } };
+    const std::string name = "reorder_work_items_mcp_issue-tracker";
+    const json tools = json::parse(R"([{"type":"function","function":{
+        "name":"reorder_work_items_mcp_issue-tracker",
+        "parameters":{"type":"object","required":["action","project","team","ids"],"properties":{
+            "action":{"type":"string"},
+            "project":{"type":"string"},
+            "team":{"type":"string"},
+            "ids":{"not":{"type":"null"},"description":"Positive work item IDs, e.g. [123, 456]."}
+        }}
+    }}])");
+    Bench* b = bench(model, ChatRequest{}, tools);
+    REQUIRE(b);
+    const auto grammar = make_grammar(b->format(), tools, b->prompt().generation_prompt);
+
+    // Tagged strings are written raw. The text "null" is a string, while the array is JSON.
+    for (const json& value : { json::array({ 123, 456 }), json("null") }) {
+        const json args{ { "action", "reorder" }, { "project", "example" },
+                         { "team", "example-team" }, { "ids", value } };
+        const std::string reply = b->render_reply(message("Ready.", "", { call(name, args) }));
+        const auto start = reply.find("<tool_call>");
+        REQUIRE(start != std::string::npos);
+        CHECK_EQ(gbnf_admits(b->prompt().grammar, reply.substr(start)), 1);
+        CHECK_EQ(gbnf_admits(grammar.text, reply.substr(start)), 1);
+        const auto parsed = b->new_parse(reply);
+        REQUIRE_EQ(parsed.calls.size(), size_t(1));
+        CHECK_EQ(parsed.calls[0].name, name);
+        CHECK(parsed.calls[0].closed);
+        CHECK(json::parse(parsed.calls[0].arguments) == args);
+    }
+}
+
 TEST(cdata_tool_arguments_preserve_markup_and_trailing_newlines) {
     const RadChatFormat abi = qwen_abi();
     const ChatFormat format = abi_format(&abi);

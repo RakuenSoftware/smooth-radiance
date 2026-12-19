@@ -19,6 +19,8 @@
 #include "r4d.h"
 #include "r4d_gemm_args.h"
 #include "r4d_bf16_gemm_rows.h"
+#include "r4d_common.h"
+#include "r4d_emit.h"
 #include "r4d_gdn_wmma.h"
 #include "r4d_chain.h"
 #include "r4d_bias_epi.h"
@@ -41,12 +43,37 @@
 // waits wait on HBM. The element is a scalar because HIP's vector structs cannot be assigned from
 // an address-space-qualified source.
 typedef __attribute__((address_space(1))) const unsigned long long* r4d_gu2;
+typedef __attribute__((address_space(1))) const r4d_u32x4* r4d_gu4;
 
 __device__ __forceinline__ v8bf fragU(r4d_gu2 p, int u) {
   union { unsigned long long w[2]; v8bf f; } x;
   x.w[0] = p[4 * u];
   x.w[1] = p[4 * u + 2];
   return x.f;
+}
+
+// 16-byte global load fragment path: lanes 0..15 read elements [0..7] and lanes 16..31 read
+// [8..15] of each 16-element k-step in one global_load_b128, then a single v_permlanex16 swap
+// redistributes halves to the exact WMMA fragment layout (bit-identical to fragU, half the VMEM
+// load instructions). Requires 16-byte aligned base pointers and row stride % 8 == 0 (or M == 1).
+__device__ __forceinline__ unsigned rowGo16(unsigned rowstride, int row0, int lim, int lane) {
+  int r = row0 + (lane & 15);
+  r = r < lim ? r : lim;
+  return (unsigned)r * rowstride + 8u * (unsigned)(lane >> 4);
+}
+
+__device__ __forceinline__ v8bf frag_from_b128(r4d_u32x4 v, int h) {
+  const uint32_t s0 = h ? v[0] : v[2];
+  const uint32_t s1 = h ? v[1] : v[3];
+  const uint32_t r0 = r4d_xor_lane_u32<16>(s0);
+  const uint32_t r1 = r4d_xor_lane_u32<16>(s1);
+  const r4d_u32x4 f = {
+    h ? r0 : v[0],
+    h ? r1 : v[1],
+    h ? v[2] : r0,
+    h ? v[3] : r1,
+  };
+  return __builtin_bit_cast(v8bf, f);
 }
 
 // The store of one reduced element. M64Store is the plain GEMM's: the language's float-to-bf16
@@ -105,74 +132,186 @@ __device__ __forceinline__ void r4d_gemm_bf16_nt_m64_body(
     CT* C, int M, int K, int N, int WV, int SK, int LDA, int LDC, Epi epi = Epi{}) {
   // C is not __restrict__: the bias form's residual may be C itself.
   if (CHAIN) r4d_chain_wait_vec();
+  if constexpr (!CHAIN) {
+    // Unchained launches may pad grid.y or grid.x past the 2048-wave cliff (r4d_cliff_rows).
+    if ((long)blockIdx.y * MT * 16 >= M || (long)blockIdx.x * WV * 16 >= N) return;
+  }
   extern __shared__ float red[];              // WV*SK*256 floats: one 16x16 tile per (column, split)
-  const int tid = threadIdx.x, wave = tid / WAVE32, lane = tid % WAVE32;
+  const int tid = (int)threadIdx.x, lane = tid & 31;
+  const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
   const int col_local = wave / SK, ksplit = wave % SK;
-  const int nt = blockIdx.x * WV + col_local;
+  const int nt = (int)blockIdx.x * WV + col_local;
   const int n0 = nt * 16;
-  const int mt0 = blockIdx.y * MT;
+  const int mt0 = (int)blockIdx.y * MT;
   const int Ks = K / SK, ksteps = Ks / 16, kbase = ksplit * Ks;
 
   v8f acc[MT];
 #pragma unroll
   for (int i = 0; i < MT; i++) acc[i] = (v8f)(0.f);
 
-  // Row offsets as 32-bit element offsets, turned into pointers once below; as pointers, LLVM
-  // would not keep the 64-bit stride math and the row clamp out of the loop.
-  unsigned woff = rowGo((unsigned)K, n0, N - 1, lane) + (unsigned)kbase;
-  unsigned aoff[MT];
-#pragma unroll
-  for (int i = 0; i < MT; i++)
-    aoff[i] = rowGo((unsigned)LDA, (mt0 + i) * 16, M - 1, lane) + (unsigned)kbase;
-
-  // Unrolled so the k step is a load immediate (the 13-bit field of global_load_b64) and the base
-  // pointers advance once per KU steps; rolled, LLVM rebuilds a 64-bit address every step.
+  // Unrolled 16-byte load path (two-stage software-pipelined) for multi-tile M (MT >= 2) when A
+  // and W are 16-byte aligned and A's row stride preserves 16-byte alignment; MT == 1 (decode
+  // M <= 16) keeps the lower-VGPR 8-byte fragU loop with zero lane-shuffle overhead.
   if (n0 < N) {
-    r4d_gu2 pw = (r4d_gu2)(const unsigned long long*)(W + woff);
-    r4d_gu2 pa[MT];
+    const bool fast16 = (MT >= 2) && (((uintptr_t)A & 15u) == 0u) &&
+                        (((uintptr_t)W & 15u) == 0u) && (M == 1 || (LDA & 7) == 0);
+    if (fast16) {
+      constexpr int KB = (MT <= 2) ? 2 : 1;
+      const int h = lane >> 4;
+      const unsigned woff16 = rowGo16((unsigned)K, n0, N - 1, lane) + (unsigned)kbase;
+      unsigned aoff16[MT];
 #pragma unroll
-    for (int i = 0; i < MT; i++) pa[i] = (r4d_gu2)(const unsigned long long*)(A + aoff[i]);
-    int s = 0;
-    for (; s + KU <= ksteps; s += KU) {
+      for (int i = 0; i < MT; i++)
+        aoff16[i] = rowGo16((unsigned)LDA, (mt0 + i) * 16, M - 1, lane) + (unsigned)kbase;
+      r4d_gu4 pw4 = (r4d_gu4)(const r4d_u32x4*)(W + woff16);
+      r4d_gu4 pa4[MT];
 #pragma unroll
-      for (int u = 0; u < KU; u++) {
-        const v8bf b = fragU(pw, u);
+      for (int i = 0; i < MT; i++) pa4[i] = (r4d_gu4)(const r4d_u32x4*)(A + aoff16[i]);
+
+      auto load_blk = [&](int step_off, r4d_u32x4 (&wb)[KB], r4d_u32x4 (&ab)[MT][KB])
+          __attribute__((always_inline)) {
 #pragma unroll
-        for (int i = 0; i < MT; i++) acc[i] = mma(fragU(pa[i], u), b, acc[i]);
+        for (int u = 0; u < KB; ++u) {
+          wb[u] = pw4[2 * (step_off + u)];
+#pragma unroll
+          for (int i = 0; i < MT; ++i) ab[i][u] = pa4[i][2 * (step_off + u)];
+        }
+      };
+      auto mma_blk = [&](const r4d_u32x4 (&wb)[KB], const r4d_u32x4 (&ab)[MT][KB])
+          __attribute__((always_inline)) {
+#pragma unroll
+        for (int u = 0; u < KB; ++u) {
+          const v8bf b = frag_from_b128(wb[u], h);
+#pragma unroll
+          for (int i = 0; i < MT; ++i) acc[i] = mma(frag_from_b128(ab[i][u], h), b, acc[i]);
+        }
+      };
+
+      int s = 0;
+      if (ksteps >= KB) {
+        r4d_u32x4 cw[KB], nw[KB], ca[MT][KB], na[MT][KB];
+        load_blk(0, cw, ca);
+        pw4 += KB * 2;
+#pragma unroll
+        for (int i = 0; i < MT; ++i) pa4[i] += KB * 2;
+        s = KB;
+        for (; s + 2 * KB <= ksteps; s += 2 * KB) {
+          load_blk(0, nw, na);
+          mma_blk(cw, ca);
+          __builtin_amdgcn_sched_group_barrier(0x020, (1 + MT) * KB, 0);
+          __builtin_amdgcn_sched_group_barrier(0x008, MT * KB, 0);
+          load_blk(KB, cw, ca);
+          mma_blk(nw, na);
+          __builtin_amdgcn_sched_group_barrier(0x020, (1 + MT) * KB, 0);
+          __builtin_amdgcn_sched_group_barrier(0x008, MT * KB, 0);
+          pw4 += 4 * KB;
+#pragma unroll
+          for (int i = 0; i < MT; ++i) pa4[i] += 4 * KB;
+        }
+        if (s + KB <= ksteps) {
+          load_blk(0, nw, na);
+          mma_blk(cw, ca);
+#pragma unroll
+          for (int u = 0; u < KB; ++u) {
+            cw[u] = nw[u];
+#pragma unroll
+            for (int i = 0; i < MT; ++i) ca[i][u] = na[i][u];
+          }
+          pw4 += 2 * KB;
+#pragma unroll
+          for (int i = 0; i < MT; ++i) pa4[i] += 2 * KB;
+          s += KB;
+        }
+        mma_blk(cw, ca);
       }
-      pw += KU * 4;
+      for (; s < ksteps; ++s) {
+        const v8bf b = frag_from_b128(pw4[0], h);
+        pw4 += 2;
 #pragma unroll
-      for (int i = 0; i < MT; i++) pa[i] += KU * 4;
-    }
-    for (; s < ksteps; s++) {
-      const v8bf b = fragU(pw, 0);
-      pw += 4;
+        for (int i = 0; i < MT; ++i) {
+          acc[i] = mma(frag_from_b128(pa4[i][0], h), b, acc[i]);
+          pa4[i] += 2;
+        }
+      }
+    } else {
+      unsigned woff = rowGo((unsigned)K, n0, N - 1, lane) + (unsigned)kbase;
+      unsigned aoff[MT];
 #pragma unroll
-      for (int i = 0; i < MT; i++) {
-        acc[i] = mma(fragU(pa[i], 0), b, acc[i]);
-        pa[i] += 4;
+      for (int i = 0; i < MT; i++)
+        aoff[i] = rowGo((unsigned)LDA, (mt0 + i) * 16, M - 1, lane) + (unsigned)kbase;
+      r4d_gu2 pw = (r4d_gu2)(const unsigned long long*)(W + woff);
+      r4d_gu2 pa[MT];
+#pragma unroll
+      for (int i = 0; i < MT; i++) pa[i] = (r4d_gu2)(const unsigned long long*)(A + aoff[i]);
+      int s = 0;
+      for (; s + KU <= ksteps; s += KU) {
+#pragma unroll
+        for (int u = 0; u < KU; u++) {
+          const v8bf b = fragU(pw, u);
+#pragma unroll
+          for (int i = 0; i < MT; i++) acc[i] = mma(fragU(pa[i], u), b, acc[i]);
+        }
+        pw += KU * 4;
+#pragma unroll
+        for (int i = 0; i < MT; i++) pa[i] += KU * 4;
+      }
+      for (; s < ksteps; s++) {
+        const v8bf b = fragU(pw, 0);
+        pw += 4;
+#pragma unroll
+        for (int i = 0; i < MT; i++) {
+          acc[i] = mma(fragU(pa[i], 0), b, acc[i]);
+          pa[i] += 4;
+        }
       }
     }
   }
 
-  // Reduce one row tile at a time, so LDS is WV*SK KiB regardless of MT. Every thread in the block
-  // shares the sum (one element per thread at SK=8); the order over splits is fixed.
-  const int slot = (col_local * SK + ksplit) * 256;
-  const int nthreads = WV * SK * WAVE32;
+  // SK == 1 needs no cross-wave reduction: store directly from registers with zero LDS/barriers.
+  // SK > 1 reduces one row tile at a time in LDS (conflict-free) using lds_barrier to avoid
+  // global_inv cache flushes and skips out-of-bounds rows when M < 16.
+  if (SK == 1) {
+    const int n = n0 + (lane & 15);
+    if (n < N) {
+      const int mb0 = mt0 * 16 + 8 * (lane >> 4);
 #pragma unroll
-  for (int i = 0; i < MT; i++) {
-    __syncthreads();
+      for (int i = 0; i < MT; i++) {
+        const int mb = mb0 + i * 16;
 #pragma unroll
-    for (int e = 0; e < 8; e++) red[slot + e * WAVE32 + lane] = acc[i][e];   // conflict-free
-    __syncthreads();
-    for (int idx = tid; idx < WV * 256; idx += nthreads) {
-      const int col = idx >> 8, off = idx & 255;
-      float v = 0.f;
-      for (int s = 0; s < SK; s++) v += red[(col * SK + s) * 256 + off];
-      const int l = off & 31;
-      const int n = (blockIdx.x * WV + col) * 16 + (l & 15);
-      const int m = (mt0 + i) * 16 + 8 * (l >> 4) + (off >> 5);
-      if (n < N && m < M) epi(C, m, n, LDC, v);
+        for (int e = 0; e < 8; e++) {
+          const int m = mb + e;
+          if (m < M) epi(C, m, n, LDC, 0.f + acc[i][e]);
+        }
+      }
+    }
+  } else {
+    const int slot = (col_local * SK + ksplit) * 256;
+    const int nthreads = WV * SK * WAVE32;
+    const int m_lane0 = 8 * (lane >> 4);
+#pragma unroll
+    for (int i = 0; i < MT; i++) {
+      if (i > 0) lds_barrier();
+      const int mrem = M - (mt0 + i) * 16;
+      if (mrem >= 16) {
+#pragma unroll
+        for (int e = 0; e < 8; e++) red[slot + e * WAVE32 + lane] = acc[i][e];  // conflict-free
+      } else if (m_lane0 < mrem) {
+#pragma unroll
+        for (int e = 0; e < 8; e++)
+          if (m_lane0 + e < mrem) red[slot + e * WAVE32 + lane] = acc[i][e];
+      }
+      lds_barrier();
+      for (int idx = tid; idx < WV * 256; idx += nthreads) {
+        const int col = idx >> 8, off = idx & 255;
+        const int l = off & 31;
+        const int n = ((int)blockIdx.x * WV + col) * 16 + (l & 15);
+        const int m = (mt0 + i) * 16 + 8 * (l >> 4) + (off >> 5);
+        if (n < N && m < M) {
+          float v = 0.f;
+          for (int s = 0; s < SK; s++) v += red[(col * SK + s) * 256 + off];
+          epi(C, m, n, LDC, v);
+        }
+      }
     }
   }
   if (CHAIN) r4d_chain_done();
@@ -207,6 +346,162 @@ __global__ __launch_bounds__(1024) void r4dchain_gemm_bf16_nt_m64_f(
   r4d_gemm_bf16_nt_m64_body<MT, true, float>(A, W, C, M, K, N, WV, SK, LDA, LDC);
 }
 
+// Narrow-N multi-column-per-wave kernel (MT == 1, NPW in 2..4, 16-byte aligned A/W): each wave
+// owns all NPW 16-column N-tiles for its 16-row activation strip and K-slice, reading A once
+// via 16-byte loads instead of NPW times across separate blocks while preserving the exact SK
+// summation order and bit-identical bf16 stores.
+template <int NPW>
+__global__ __launch_bounds__(1024) void r4d_gemm_bf16_nt_m64_narrow_n_kernel(
+    const unsigned short* __restrict__ A, const unsigned short* __restrict__ W,
+    __hip_bfloat16* __restrict__ C, int M, int K, int N, int SK, int LDA, int LDC) {
+  if ((long)blockIdx.y * 16 >= M) return;
+  extern __shared__ float red[];
+  const int tid = (int)threadIdx.x, lane = tid & 31;
+  const int ksplit = __builtin_amdgcn_readfirstlane(tid >> 5);
+  const int mt0 = (int)blockIdx.y;
+  const int Ks = K / SK, ksteps = Ks / 16, kbase = ksplit * Ks;
+  const int h = lane >> 4;
+
+  v8f acc[NPW];
+#pragma unroll
+  for (int p = 0; p < NPW; ++p) acc[p] = (v8f)(0.f);
+
+  const unsigned aoff16 = rowGo16((unsigned)LDA, mt0 * 16, M - 1, lane) + (unsigned)kbase;
+  r4d_gu4 pa4 = (r4d_gu4)(const r4d_u32x4*)(A + aoff16);
+  r4d_gu4 pw4[NPW];
+#pragma unroll
+  for (int p = 0; p < NPW; ++p) {
+    const unsigned woff16 = rowGo16((unsigned)K, p * 16, N - 1, lane) + (unsigned)kbase;
+    pw4[p] = (r4d_gu4)(const r4d_u32x4*)(W + woff16);
+  }
+
+  constexpr int KB = (NPW <= 3) ? 2 : 1;
+  auto load_blk = [&](int step_off, r4d_u32x4 (&ab)[KB], r4d_u32x4 (&wb)[NPW][KB])
+      __attribute__((always_inline)) {
+#pragma unroll
+    for (int u = 0; u < KB; ++u) {
+      ab[u] = pa4[2 * (step_off + u)];
+#pragma unroll
+      for (int p = 0; p < NPW; ++p) wb[p][u] = pw4[p][2 * (step_off + u)];
+    }
+  };
+  auto mma_blk = [&](const r4d_u32x4 (&ab)[KB], const r4d_u32x4 (&wb)[NPW][KB])
+      __attribute__((always_inline)) {
+#pragma unroll
+    for (int u = 0; u < KB; ++u) {
+      const v8bf af = frag_from_b128(ab[u], h);
+#pragma unroll
+      for (int p = 0; p < NPW; ++p) acc[p] = mma(af, frag_from_b128(wb[p][u], h), acc[p]);
+    }
+  };
+
+  int s = 0;
+  if (ksteps >= KB) {
+    r4d_u32x4 ca[KB], na[KB], cw[NPW][KB], nw[NPW][KB];
+    load_blk(0, ca, cw);
+    pa4 += KB * 2;
+#pragma unroll
+    for (int p = 0; p < NPW; ++p) pw4[p] += KB * 2;
+    s = KB;
+    for (; s + 2 * KB <= ksteps; s += 2 * KB) {
+      load_blk(0, na, nw);
+      mma_blk(ca, cw);
+      __builtin_amdgcn_sched_group_barrier(0x020, (1 + NPW) * KB, 0);
+      __builtin_amdgcn_sched_group_barrier(0x008, NPW * KB, 0);
+      load_blk(KB, ca, cw);
+      mma_blk(na, nw);
+      __builtin_amdgcn_sched_group_barrier(0x020, (1 + NPW) * KB, 0);
+      __builtin_amdgcn_sched_group_barrier(0x008, NPW * KB, 0);
+      pa4 += 4 * KB;
+#pragma unroll
+      for (int p = 0; p < NPW; ++p) pw4[p] += 4 * KB;
+    }
+    if (s + KB <= ksteps) {
+      load_blk(0, na, nw);
+      mma_blk(ca, cw);
+#pragma unroll
+      for (int u = 0; u < KB; ++u) {
+        ca[u] = na[u];
+#pragma unroll
+        for (int p = 0; p < NPW; ++p) cw[p][u] = nw[p][u];
+      }
+      pa4 += 2 * KB;
+#pragma unroll
+      for (int p = 0; p < NPW; ++p) pw4[p] += 2 * KB;
+      s += KB;
+    }
+    mma_blk(ca, cw);
+  }
+  for (; s < ksteps; ++s) {
+    const v8bf af = frag_from_b128(pa4[0], h);
+    pa4 += 2;
+#pragma unroll
+    for (int p = 0; p < NPW; ++p) {
+      acc[p] = mma(af, frag_from_b128(pw4[p][0], h), acc[p]);
+      pw4[p] += 2;
+    }
+  }
+
+  if (SK == 1) {
+    const int mb = mt0 * 16 + 8 * h;
+#pragma unroll
+    for (int p = 0; p < NPW; ++p) {
+      const int n = p * 16 + (lane & 15);
+      if (n < N) {
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+          const int m = mb + e;
+          if (m < M) C[(size_t)m * LDC + n] = (__hip_bfloat16)(0.f + acc[p][e]);
+        }
+      }
+    }
+  } else {
+    const int slot = ksplit * 256;
+    const int nthreads = SK * WAVE32;
+    const int mrem = M - mt0 * 16;
+    const int m_lane0 = 8 * h;
+#pragma unroll
+    for (int p = 0; p < NPW; ++p) {
+      if (p > 0) lds_barrier();
+      if (mrem >= 16) {
+#pragma unroll
+        for (int e = 0; e < 8; ++e) red[slot + e * WAVE32 + lane] = acc[p][e];
+      } else if (m_lane0 < mrem) {
+#pragma unroll
+        for (int e = 0; e < 8; ++e)
+          if (m_lane0 + e < mrem) red[slot + e * WAVE32 + lane] = acc[p][e];
+      }
+      lds_barrier();
+      for (int idx = tid; idx < 256; idx += nthreads) {
+        const int l = idx & 31;
+        const int n = p * 16 + (l & 15);
+        const int m = mt0 * 16 + 8 * (l >> 4) + (idx >> 5);
+        if (n < N && m < M) {
+          float v = 0.f;
+          for (int k = 0; k < SK; ++k) v += red[k * 256 + idx];
+          C[(size_t)m * LDC + n] = (__hip_bfloat16)v;
+        }
+      }
+    }
+  }
+}
+
+static inline dim3 m64_cliff_grid(uint32_t gx, uint32_t gy, uint32_t wpb, bool chain) {
+  if (chain) return dim3(gx, gy);
+  auto clear = [&](uint32_t x, uint32_t y) {
+    const uint64_t w = (uint64_t)x * y * wpb % kR4dCliffWaves;
+    return w != 0 && w <= kR4dCliffWaves - kR4dCliffWindow;
+  };
+  if (clear(gx, gy)) return dim3(gx, gy);
+  if (gy > 1u && gy < 65535u) {
+    const uint32_t cy = r4d_cliff_rows(gy, gx, wpb);
+    if (cy <= 65535u && clear(gx, cy)) return dim3(gx, cy);
+  }
+  const uint32_t cx = r4d_cliff_rows(gx, gy, wpb);
+  if (cx >= gx && cx - gx <= 8u && clear(cx, gy)) return dim3(cx, gy);
+  return dim3(gx, gy);
+}
+
 // grid = ceil(ceil(N/16)/WV) x ceil(ceil(M/16)/MB) blocks; block = WV*SK waves. MT = MB is
 // compile-time so the accumulators are sized exactly.
 static void gemm_bf16_m64_launch(long a, long w, long c, int M, int K, int N, int WV, int SK,
@@ -239,7 +534,7 @@ static void gemm_bf16_m64_launch(long a, long w, long c, int M, int K, int N, in
     throw std::runtime_error("r4d gemm_bf16_nt_m64: chained rows need one launch");
   const int ntiles = (N + 15) / 16;
   dim3 block(WV * SK * WAVE32);
-  size_t smem = (size_t)WV * SK * 256 * sizeof(float);
+  size_t smem = (SK > 1) ? (size_t)WV * SK * 256 * sizeof(float) : 0;
   auto Wp = (const unsigned short*)w;
   hipStream_t st = (hipStream_t)stream;
 #define LAUNCH(MT)                                                                                 \
@@ -255,10 +550,31 @@ static void gemm_bf16_m64_launch(long a, long w, long c, int M, int K, int N, in
   } while (0)
   for (int64_t m0 = 0; m0 < M; m0 += chunk) {
     const int mm = (int)std::min<int64_t>(chunk, M - m0), mtiles = (mm + 15) / 16;
-    dim3 grid((ntiles + WV - 1) / WV, (mtiles + MB - 1) / MB);
     auto Ap = (const unsigned short*)a + m0 * lda;
     auto Cb = (__hip_bfloat16*)c + m0 * ldc;
     auto Cf = (float*)c + m0 * ldc;
+    if (!chain && !f32_c && MB == 1 && WV == 1 && ntiles >= 2 && ntiles <= 4 && mm >= 64 &&
+        (((uintptr_t)Ap & 15u) == 0u) && (((uintptr_t)Wp & 15u) == 0u) && ((lda & 7) == 0)) {
+      const dim3 ngrid = m64_cliff_grid(1u, (uint32_t)mtiles, (uint32_t)SK, false);
+      const RadStream rst = (RadStream)(uintptr_t)stream;
+      int rc = RAD_OK;
+      if (ntiles == 2)
+        rc = R4D_EMIT(rst, r4d_gemm_bf16_nt_m64_narrow_n_kernel<2>, ngrid, block, smem, Ap, Wp, Cb,
+                      mm, K, N, SK, (int)lda, (int)ldc);
+      else if (ntiles == 3)
+        rc = R4D_EMIT(rst, r4d_gemm_bf16_nt_m64_narrow_n_kernel<3>, ngrid, block, smem, Ap, Wp, Cb,
+                      mm, K, N, SK, (int)lda, (int)ldc);
+      else
+        rc = R4D_EMIT(rst, r4d_gemm_bf16_nt_m64_narrow_n_kernel<4>, ngrid, block, smem, Ap, Wp, Cb,
+                      mm, K, N, SK, (int)lda, (int)ldc);
+      if (rc != RAD_OK) throw std::runtime_error("r4d gemm_bf16_nt_m64: narrow_n emit failed");
+      const hipError_t e = hipGetLastError();
+      if (e != hipSuccess) throw std::runtime_error(hipGetErrorString(e));
+      continue;
+    }
+    const dim3 grid = m64_cliff_grid((uint32_t)((ntiles + WV - 1) / WV),
+                                     (uint32_t)((mtiles + MB - 1) / MB),
+                                     (uint32_t)(WV * SK), chain);
     switch (MB) {
     case 1:
       LAUNCH(1);
@@ -303,8 +619,10 @@ extern "C" int r4d_logits_gemm_bf16_wmma(long a, long w, long c, int M, int K, i
   if ((a_ld && a_ld != K) || (c_ld && c_ld != N)) return -3;   // dense rows only
   const int WV = 8, SK = 1, MT = (M + 15) / 16;
   const int ntiles = (N + 15) / 16;
-  dim3 grid((ntiles + WV - 1) / WV, 1), block(WV * SK * WAVE32);
-  const size_t smem = (size_t)WV * SK * 256 * sizeof(float);
+  const dim3 grid = m64_cliff_grid((uint32_t)((ntiles + WV - 1) / WV), 1u, (uint32_t)(WV * SK),
+                                   false);
+  dim3 block(WV * SK * WAVE32);
+  const size_t smem = 0;
   auto Ap = (const unsigned short*)a;
   auto Wp = (const unsigned short*)w;
   auto Cp = (float*)c;
@@ -420,12 +738,14 @@ static void gemm_bf16_bias_m64_launch(long a, long w, long c, int M, int K, int 
     throw std::runtime_error("r4d gemm_bf16_nt_bias_m64: chained rows need one launch");
   const int ntiles = (N + 15) / 16;
   dim3 block(WV * SK * WAVE32);
-  const size_t smem = (size_t)WV * SK * 256 * sizeof(float);
+  const size_t smem = (SK > 1) ? (size_t)WV * SK * 256 * sizeof(float) : 0;
   auto Wp = (const unsigned short*)w;
   hipStream_t st = (hipStream_t)stream;
   for (int64_t m0 = 0; m0 < M; m0 += chunk) {
     const int mm = (int)std::min<int64_t>(chunk, M - m0), mtiles = (mm + 15) / 16;
-    dim3 grid((ntiles + WV - 1) / WV, (mtiles + MB - 1) / MB);
+    const dim3 grid = m64_cliff_grid((uint32_t)((ntiles + WV - 1) / WV),
+                                     (uint32_t)((mtiles + MB - 1) / MB),
+                                     (uint32_t)(WV * SK), chain);
     auto Ap = (const unsigned short*)a + m0 * lda;
     auto Cp = (__hip_bfloat16*)c + m0 * ldc;
     M64Bias e = epi;

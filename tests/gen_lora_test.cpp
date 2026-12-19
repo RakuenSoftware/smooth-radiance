@@ -1249,6 +1249,70 @@ TEST(direct_compose_and_lazy_lowrank_energy_match_reference) {
     CHECK_EQ(comp_svd.at("transformer.block0.proj").r, (int64_t)8);
 }
 
+TEST(a_module_split_over_row_ranges_of_one_base_module_counts_its_rank_once) {
+    /* Like H3's ComfyUI `mlp.fc1` on both halves of `ff.net.0.proj`, swapped: the halves share
+     * the file's down matrix, so the stacked delta keeps the file's rank. */
+    const int64_t N = 32, F = 16, K = 64, r = 4;
+    RadModelMeta meta{}; meta.n_layers = 1;
+    RadBuildCtx ctx{}; ctx.world_size = 1; ctx.rank = 0; ctx.max_tok = 64;
+    Builder b(empty_registry(), meta, ctx);
+    b.program().generator.layout = 1;
+    REQUIRE_EQ(rad_lora_root(&b, "transformer.", ""), RAD_OK);
+    REQUIRE_EQ(rad_lora_alias(&b, "transformer.", "block0.fc1", "block0.proj", 0, F, F), RAD_OK);
+    REQUIRE_EQ(rad_lora_alias(&b, "transformer.", "block0.fc1", "block0.proj", F, 2 * F, 0), RAD_OK);
+    AR::map_copy(&b, "w0", "transformer.block0.proj.weight");
+    RadWeightDecl wd{};
+    wd.dtype = RAD_BF16; wd.rank = 2; wd.shape[0] = N; wd.shape[1] = K;
+    wd.access = RAD_ACCESS_PER_TOKEN; wd.shard = RAD_SHARD_NONE;
+    const rad_weight w0 = rad_decl_weight(&b, "w0", &wd);
+    REQUIRE(w0);
+    push_op(b, gemm_op("gemm_nt", N, K, "bf16", 64, { w0 }, { 1 }));
+    std::vector<lora::Site> sites;
+    std::string err;
+    REQUIRE_EQ(lora::build_sites(b.program(), { "*" }, 16, &sites, &err), RAD_OK);
+    const lora::KeyMap km(b.program(), sites);
+
+    const std::string dir = new_dir("genlora-split");
+    const TW down = tensor("transformer.block0.fc1.lora_A.weight", "F32", { r, K }, 5u);
+    const TW up = tensor("transformer.block0.fc1.lora_B.weight", "F32", { N, r }, 6u);
+    write_st(dir + "/split.safetensors", { down, up });
+    write_st(dir + "/both.safetensors",
+             { down, up, tensor("transformer.block0.proj.lora_A.weight", "F32", { r, K }, 7u),
+               tensor("transformer.block0.proj.lora_B.weight", "F32", { N, r }, 8u) });
+    auto split = std::make_shared<lora::AdapterFile>(), both = std::make_shared<lora::AdapterFile>();
+    REQUIRE_EQ(split->open(dir + "/split.safetensors", &err), RAD_OK);
+    REQUIRE_EQ(both->open(dir + "/both.safetensors", &err), RAD_OK);
+
+    const std::vector<lora::Strength> one = { { "split", split, 1.0 } };
+    CHECK(lora::can_separate_scales(km, one, (int)r));
+    std::map<std::string, lora::Composite> comp;
+    lora::ComposeReport rep;
+    REQUIRE_EQ(lora::compose(km, one, (int)r, &comp, &rep, &err), RAD_OK);
+    CHECK(rep.over_rank.empty());
+    CHECK_EQ(rep.exact, rep.modules);
+    CHECK(rep.scale_separable);
+    const lora::Composite& c = comp.at("transformer.block0.proj");
+    REQUIRE_EQ(c.r, r);
+    REQUIRE_EQ(c.rank_adapter.size(), (size_t)r);
+    for (int16_t a : c.rank_adapter) CHECK_EQ(a, (int16_t)0);
+    for (size_t k = 0; k < down.v.size(); ++k) CHECK_EQ(c.A[k], down.v[k]);
+    for (int64_t n = 0; n < N; ++n)
+        for (int64_t j = 0; j < r; ++j)
+            CHECK_EQ(c.B[(size_t)(n * r + j)], up.v[(size_t)(((n + F) % N) * r + j)]);
+
+    /* Two modules on one base module still take a block each. */
+    const std::vector<lora::Strength> two = { { "both", both, 1.0 } };
+    CHECK(!lora::can_separate_scales(km, two, (int)r));
+    CHECK(lora::can_separate_scales(km, two, (int)(2 * r)));
+    REQUIRE_EQ(lora::compose(km, two, (int)(2 * r), &comp, &rep, &err), RAD_OK);
+    CHECK_EQ(rep.exact, rep.modules);
+    CHECK_EQ(comp.at("transformer.block0.proj").r, 2 * r);
+    REQUIRE_EQ(lora::compose(km, two, (int)r, &comp, &rep, &err), RAD_OK);
+    CHECK_EQ(rep.over_rank, std::string("transformer.block0.proj"));
+    CHECK_EQ(rep.exact, (int64_t)0);
+    CHECK(rep.worst_kept > 0.1 && rep.worst_kept < 0.999);
+}
+
 TEST(per_rank_r_scale_single_stacked_superset_and_fallback) {
     const int64_t N = 32, K = 64;
     const int R = 24;

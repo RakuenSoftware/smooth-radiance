@@ -863,7 +863,7 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
         const bool fold_shape = (g.head_dim == 128 ||
                                  (g.head_dim >= 256 && g.head_dim <= 512 && g.head_dim % 256 == 0)) &&
                                 !std::strcmp(g.dtype, "bf16") && kv_ok;
-        if (fold_shape && g.yarn.factor == 0.0f &&
+        if (fold_shape && g.yarn.factor == 0.0f && g.llama3.factor == 0.0f &&
             rad_op_declared(b, "qkv_norm_rope_kv_store")) {
             const int64_t bsz = rad_kv_block_size(b, kv);
             for (int64_t l = 0; l < g.n_layer; ++l) {

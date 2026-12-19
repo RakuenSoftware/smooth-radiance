@@ -322,6 +322,27 @@ TEST(a_video_card_states_the_steps_a_request_may_give) {
     CHECK(!c.contains("video_default_steps") && !c.contains("video_max_steps"));
 }
 
+/* A video card states the recommended ranges the plugin gave, and a latent upscaler's largest
+ * factor and default refine steps; a model without them has none of these fields. */
+TEST(a_video_card_states_its_recommendations_and_its_upscaler) {
+    Videos v;
+    const auto caps = [&] { return json::parse(v.f->get("/v1/models").body)["data"][0]["capabilities"]; };
+    json c = caps();
+    for (const char* k : { "video_recommended_steps", "video_recommended_guidance",
+                           "video_latent_upscale_max", "video_upscale_refine_steps" })
+        CHECK(!c.contains(k));
+    v.gen.inf.recommended = { 8, 8, -1.0, -1.0 };
+    v.gen.inf.upscale_max = 2.0;
+    v.gen.inf.upscale_refine = 3;
+    c = caps();
+    CHECK_EQ(c["video_recommended_steps"], json::array({ 8, 8 }));
+    CHECK(!c.contains("video_recommended_guidance"));
+    CHECK_EQ(c.value("video_latent_upscale_max", 0.0), 2.0);
+    CHECK_EQ(c.value("video_upscale_refine_steps", 0), 3);
+    v.gen.inf.recommended = { 30, 50, 4.0, 6.0 };
+    CHECK_EQ(caps()["video_recommended_guidance"], json::array({ 4.0, 6.0 }));
+}
+
 TEST(a_short_first_chunk_is_counted_in_the_video_api_duration) {
     Videos v;
     auto& d = v.gen.inf;

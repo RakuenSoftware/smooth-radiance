@@ -583,6 +583,14 @@ TEST(h3_image_declares_a_six_step_generator_with_a_head_a_step) {
     CHECK_EQ(d.max_tokens, 5024 * 3360 / 1024);
     CHECK_EQ(d.max_lanes, 1);
     CHECK_EQ(d.default_cfg, 1.0);
+    /* The reference's canvas and short-edge sizing; 4:1 references at most. */
+    CHECK_EQ(d.min_gen_area, 2048 * 2048);
+    CHECK_EQ(d.ref_short_min, 1024);
+    CHECK_EQ(d.ref_short_max, 2048);
+    CHECK_EQ(d.ref_area, 2048 * 8192);
+    CHECK_EQ(d.ref_crop_top_left, 1);
+    CHECK_EQ(d.vit_short_min, 1024);
+    CHECK_EQ(d.vit_short_max, 1024);
     /* The terminal 0 is the core's. */
     REQUIRE_EQ(d.n_sigmas, 6);
     CHECK_EQ(d.image_out, (rad_buf)(image_buffer(builder, "frames_out") - builder.bufs.data() + 1));

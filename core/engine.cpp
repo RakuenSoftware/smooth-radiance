@@ -21,6 +21,7 @@
 #include "gen_config.h"
 #include "kvstream/bringup.h"
 #include "kvstream/stage.h"
+#include "runtime/xprefetch.h"
 #include "sample/accept.h"
 #include "sched/scheduler.h"
 #include "server/bridges.h"
@@ -1429,7 +1430,8 @@ void Engine::tiering_dispatch(Rank& r, int step) {
         /* A bank can hold several passes (a draft head reports once per pass into one bank), so
          * weight it by the report count, or the layer's experts are underpriced and drained. */
         const int reps = r.ctx.last_histogram_reports(hr.layer, hr.bank);
-        r.heat.observe(hr.layer, hr.h, n_ex, reps > 1 ? (float)reps : 1.0f);
+        const bool pf = r.ctx.last_histogram_prefill(hr.layer, hr.bank);
+        r.heat.observe(hr.layer, hr.h, n_ex, reps > 1 ? (float)reps : 1.0f, pf);
         /* The row is in cache now. */
         if (xs) xstats_credit(xs, r.ctx, hr.layer, hr.bank, hr.h);
         r.heat_seen[(size_t)hr.layer] = r.ctx.last_histogram_step(hr.layer, hr.bank);
@@ -1577,6 +1579,15 @@ void Engine::rank_loop(int index) {
              * more later. An encoder pass is not a step of the token stream. */
             if (xstats_ && what != kIssueSampler && b->enc == 0)
                 if (XsTally* xs = xstats_->tally(index)) xs->issued(*b);
+            if (what != kIssueSampler && r.ctx.xp_on()) {
+                const uint64_t ep = r.mover.pool_ranges_epoch();
+                if (ep != r.xp_pool_epoch) {
+                    uint64_t lo[kXpMaxPools], hi[kXpMaxPools], st[kXpMaxPools];
+                    const int n = r.mover.pool_ranges(lo, hi, st, kXpMaxPools);
+                    r.ctx.xp_update_pools(lo, hi, st, n);
+                    r.xp_pool_epoch = ep;
+                }
+            }
             int s = what == kIssueSampler ? RAD_OK : r.ctx.run_step(b);
             if (s < 0) {
                 RAD_ERR("rank %d step %d: %s", index, b->step, r.ctx.step_error());

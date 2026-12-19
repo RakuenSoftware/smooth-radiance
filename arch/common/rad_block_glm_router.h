@@ -35,6 +35,7 @@ struct GlmRouter {
     rad_weight projection = 0, correction = 0, correction_vl_w = 0;
     rad_op op_project = 0, op_select = 0, op_select_vl = 0;
     SplitF32Proj split{};
+    bool w_bf16 = false;
 
     int declare(RadBuilder* b, Names& nm, const Geom& geom, int layer, const char* name,
                 const Config& cfg, const Wire& wire, const Src& src) {
@@ -50,19 +51,33 @@ struct GlmRouter {
         const char *pn = nm.f("%s.weight", name), *cn = nm.f("%s.correction", name);
         RAD_ARCH_TRY(map_copy(b, pn, src.weight));
         RAD_ARCH_TRY(map_copy(b, cn, src.correction));
-        projection = decl_w(b, pn, RAD_F32, { c.experts, g.n_embd }, RAD_ACCESS_PER_TOKEN,
-                            RAD_SHARD_NONE, grp_layer(layer));
+        RadEncoding wenc{};
+        const bool w_bf16 = weight_enc(b, pn, &wenc) && rad_enc_is(&wenc, "plain") &&
+                            wenc.n_planes == 1 && wenc.plane[0].dtype == RAD_BF16;
+        this->w_bf16 = w_bf16;
+        projection = decl_w(b, pn, w_bf16 ? RAD_BF16 : RAD_F32, { c.experts, g.n_embd },
+                            RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(layer));
         correction = decl_w(b, cn, RAD_F32, { c.experts }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE,
                             grp_layer(layer));
         if (!projection || !correction) return RAD_E_INVAL;
-        op_project = rw(b,
-                        RAD_OP(b, "gemm_nt_f32",
-                               RAD_PARAMS(RAD_RANGE("M", 1, c.rows), RAD_INT("N", c.experts),
-                                          RAD_INT("K", g.n_embd), RAD_STR("dtype", "bf16")),
-                               RAD_WEIGHTS(projection)),
-                        { w.input }, { w.logits });
+        if (w_bf16) {
+            op_project = rw(b,
+                            RAD_OP(b, "gemm_nt_f32",
+                                   RAD_PARAMS(RAD_RANGE("M", 1, c.rows), RAD_INT("N", c.experts),
+                                              RAD_INT("K", g.n_embd), RAD_STR("dtype", "bf16"),
+                                              RAD_STR("w_dtype", "bf16")),
+                                   RAD_WEIGHTS(projection)),
+                            { w.input }, { w.logits });
+        } else {
+            op_project = rw(b,
+                            RAD_OP(b, "gemm_nt_f32",
+                                   RAD_PARAMS(RAD_RANGE("M", 1, c.rows), RAD_INT("N", c.experts),
+                                              RAD_INT("K", g.n_embd), RAD_STR("dtype", "bf16")),
+                                   RAD_WEIGHTS(projection)),
+                            { w.input }, { w.logits });
+        }
         RAD_ARCH_TRY(split.declare(b, nm, g, name, c.rows, c.experts, g.n_embd, projection, w.input,
-                                   w.logits));
+                                   w.logits, w_bf16));
         if (c.score)
             op_select =
                 rw(b,

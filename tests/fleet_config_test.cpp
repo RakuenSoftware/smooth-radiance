@@ -421,6 +421,59 @@ TEST(metadata_is_carried_as_json) {
     CHECK(refused("defaults: {metadata: {tier: fast}}\nmodels:\n  q: {model: /m/q.rad}\n"));
 }
 
+/* request-defaults: request fields as the JSON a request carries, typed and range-checked at
+ * load, on a model or a virtual id, outside the engine's flag list like metadata. */
+TEST(request_defaults_are_checked_and_carried_as_json) {
+    fleet::FleetConfig fc;
+    CHECK_EQ(yload("models:\n  q:\n    model: /m/q.rad\n    request-defaults:\n"
+                   "      num_inference_steps: 30\n      guidance_scale: 3\n      size: 1024x768\n"
+                   "      rebalance: balanced\n"
+                   "  v: {model: /m/v.rad, request-defaults: {latent_upscale: 2, upscale_refine_steps: 3}}\n"
+                   "  q-fast:\n    pool: [q]\n    request-defaults:\n"
+                   "      loras: [{name: style/fast, weight: 0.8}, {name: detail}]\n"
+                   "      num_inference_steps: 4\n      guidance_scale: 1\n", &fc), RAD_OK);
+    CHECK_EQ(fc.models[0].request_defaults, "{\"num_inference_steps\":30,\"guidance_scale\":3.0,"
+                                            "\"size\":\"1024x768\",\"rebalance\":\"balanced\"}");
+    CHECK_EQ(fc.models[1].request_defaults, "{\"latent_upscale\":2.0,\"upscale_refine_steps\":3}");
+    CHECK_EQ(fc.virtuals.size(), 1u);
+    if (!fc.virtuals.empty())
+        CHECK_EQ(fc.virtuals[0].request_defaults,
+                 "{\"loras\":[{\"name\":\"style/fast\",\"weight\":0.8},{\"name\":\"detail\"}],"
+                 "\"num_inference_steps\":4,\"guidance_scale\":1.0}");
+
+    fleet::FleetConfig a, b;
+    CHECK_EQ(yload("models:\n  q: {model: /m/q.rad, request-defaults: {rebalance: true}}\n", &a), RAD_OK);
+    CHECK_EQ(yload("models:\n  q: {model: /m/q.rad}\n", &b), RAD_OK);
+    CHECK_EQ(a.models[0].request_defaults, "{\"rebalance\":true}");
+    CHECK(a.models[0].args == b.models[0].args);
+
+    const std::string m = "models:\n  q: {model: /m/q.rad, request-defaults: ";
+    CHECK(refused(m + "{steps: 4}}\n"));
+    CHECK(refused(m + "{num_inference_steps: 0}}\n"));
+    CHECK(refused(m + "{num_inference_steps: 4.5}}\n"));
+    CHECK(refused(m + "{guidance_scale: -1}}\n"));
+    CHECK(refused(m + "{size: 1024}}\n"));
+    CHECK(refused(m + "{size: 1024x768x2}}\n"));
+    CHECK(refused(m + "{rebalance: strong}}\n"));
+    CHECK(refused(m + "{latent_upscale: 0.5}}\n"));
+    CHECK(refused(m + "{loras: style/fast}}\n"));
+    CHECK(refused(m + "{loras: [style/fast]}}\n"));
+    CHECK(refused(m + "{loras: [{weight: 1}]}}\n"));
+    CHECK(refused(m + "{loras: [{name: a, strength: 1}]}}\n"));
+    CHECK(refused(m + "[4]}\n"));
+    CHECK(refused(m + "{recommended_steps: [8, 4]}}\n"));
+    CHECK(refused(m + "{recommended_steps: [4]}}\n"));
+    CHECK(refused(m + "{recommended_steps: [0, 4]}}\n"));
+    CHECK(refused(m + "{recommended_guidance: [1, 200]}}\n"));
+
+    fleet::FleetConfig r;
+    CHECK_EQ(yload("models:\n  q: {model: /m/q.rad, request-defaults: {recommended_steps: [4, 8], "
+                   "recommended_guidance: [1, 1.5]}}\n", &r), RAD_OK);
+    CHECK_EQ(r.models[0].request_defaults,
+             "{\"recommended_steps\":[4,8],\"recommended_guidance\":[1.0,1.5]}");
+    CHECK(refused("defaults: {request-defaults: {num_inference_steps: 4}}\nmodels:\n  q: {model: /m/q.rad}\n"));
+}
+
 /* A model's own cards: a list among the fleet's, long enough for its ranks. They are not part of
  * the engine's flag list, so two entries that differ only in them configure the same engine. */
 TEST(a_model_names_the_cards_it_may_use) {
