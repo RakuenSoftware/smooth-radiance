@@ -642,7 +642,7 @@ void attn_kernel(const Args A)
     constexpr int TOKS = 32 / GQA;                       /* query rows a wave carries */
     constexpr int kNThr = WAVES * 32;                    /* 32, 64, 128 threads */
     constexpr int ROWSB = WAVES * TOKS;                  /* rows a workgroup carries */
-    constexpr int LG = (GQA == 1) ? 0 : (GQA == 2) ? 1 : (GQA == 4) ? 2 : 3;
+    constexpr int LG = (GQA == 1) ? 0 : (GQA == 2) ? 1 : (GQA == 4) ? 2 : (GQA == 8) ? 3 : 4;
 
     const int tid = (int)threadIdx.x;
     const int wave = tid >> 5, lane = tid & 31;
@@ -911,7 +911,7 @@ int fill(Args& A, long q, long kv, long bt, long seqused, long k_desc, long v_de
     if (cu) { if (rows < 1 || rows > 2147483000LL) return -2; }
     else if (q_len < 1 || (long long)num_seqs * q_len > 2147483000LL) return -2;
     if (block_size != kBlock) return -2;
-    if (gqa != 1 && gqa != 2 && gqa != 4 && gqa != 8) return -2;    /* the wave split is a shift */
+    if (gqa != 1 && gqa != 2 && gqa != 4 && gqa != 8 && gqa != 16) return -2;    /* the wave split is a shift */
     if (n_head % gqa) return -2;
     if (window < 0 || max_ctx < 1) return -2;
     if (kv_dt != RAD_BF16 && kv_dt != RAD_F8E4M3) return -1;        /* RAD_E_DTYPE */
@@ -1116,7 +1116,8 @@ int launch(const Args& A, long out, long stream)
     case 1: R3D_ATTN_GQA(1); break;
     case 2: R3D_ATTN_GQA(2); break;
     case 4: R3D_ATTN_GQA(4); break;
-    default: R3D_ATTN_GQA(8); break;
+    case 8: R3D_ATTN_GQA(8); break;
+    default: R3D_ATTN_GQA(16); break;
     }
 #undef R3D_ATTN_GQA
 #undef R3D_ATTN_SEL
@@ -1494,7 +1495,7 @@ int attn_shim(const RadArgs* a, RadStream s, bool decode)
     const int head_dim = (int)r3d_geti_or(a, "head_dim", r3d_dim(Q, (int)Q->rank - 1));
     if (head_dim != kHeadDim) return R3D_NO(RAD_E_SHAPE);
     const int gqa = (int)r3d_geti_or(a, "gqa", 1);
-    if (gqa != 1 && gqa != 2 && gqa != 4 && gqa != 8) return R3D_NO(RAD_E_SHAPE);
+    if (gqa != 1 && gqa != 2 && gqa != 4 && gqa != 8 && gqa != 16) return R3D_NO(RAD_E_SHAPE);
     const int causal = (int)r3d_geti_or(a, "causal", 1);
     const int window = (int)r3d_geti_or(a, "window", 0);
     const float scale = (float)r3d_getf(a, "scale", 0.0);

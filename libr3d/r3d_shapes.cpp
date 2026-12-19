@@ -783,6 +783,47 @@ int r3d_shape_gemm_nt_q_mxfp4a8(const RadParam* p, int n_p, int operand, RadOpdD
     return pick(out, operand, list, R3D_GEMM_Q_NOPERAND);
 }
 
+int r3d_shape_gemm_nt_q_mxfp8a8(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), N = gi(p, n_p, "N", 0), K = gi(p, n_p, "K", 0);
+    if (M <= 0 || N <= 0 || K <= 0 || (K % 128)) return RAD_E_UNSUPPORTED;
+    const char* q = gs(p, n_p, "dtype");
+    if (!q || std::strcmp(q, "mxfp8a8") != 0) return RAD_E_UNSUPPORTED;
+    RadOpdDesc list[R3D_GEMM_Q_NOPERAND];
+    list[0] = opd((uint32_t)RAD_F8E4M3, M, K);
+    RadOpdDesc as = opd((uint32_t)RAD_F32, M, K / 128);
+    as.fill = RAD_FILL_SIGMOID;
+    list[1] = as;
+    list[2] = opd((uint32_t)RAD_F8E4M3, N, K);
+    RadOpdDesc e8 = opd((uint32_t)RAD_E8M0, N, K / 32);
+    e8.fill = RAD_FILL_INDEX;
+    e8.idx_const = 127;
+    list[3] = e8;
+    list[4] = opd((uint32_t)RAD_BF16, M, N);
+    list[5] = opd_none();
+    list[6] = opd_none();
+    return pick(out, operand, list, R3D_GEMM_Q_NOPERAND);
+}
+
+int r3d_shape_gemm_nt_q_nvfp4a8(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), N = gi(p, n_p, "N", 0), K = gi(p, n_p, "K", 0);
+    if (M <= 0 || N <= 0 || K <= 0 || (K % 128)) return RAD_E_UNSUPPORTED;
+    const char* q = gs(p, n_p, "dtype");
+    if (!q || std::strcmp(q, "nvfp4a8") != 0) return RAD_E_UNSUPPORTED;
+    RadOpdDesc list[R3D_GEMM_Q_NOPERAND];
+    list[0] = opd((uint32_t)RAD_F8E4M3, M, K);
+    RadOpdDesc as = opd((uint32_t)RAD_F32, M, K / 128);
+    as.fill = RAD_FILL_SIGMOID;
+    list[1] = as;
+    list[2] = opd((uint32_t)RAD_FP4E2M1, N, K);
+    RadOpdDesc bs = opd((uint32_t)RAD_F32, N, K / 16);
+    bs.fill = RAD_FILL_SIGMOID;
+    list[3] = bs;
+    list[4] = opd((uint32_t)RAD_BF16, M, N);
+    list[5] = opd_none();
+    list[6] = opd_none();
+    return pick(out, operand, list, R3D_GEMM_Q_NOPERAND);
+}
+
 /* The symmetric int4 / int8 weight grids, as libref describes them: int8 activations in the step
  * order against signed codes (I4 two a byte, or I8) with one f16 scale per (row, 128 of K) and one
  * f32 activation scale per row, drawn in (0, 1). No zero point and no a_sum: the dequant is code

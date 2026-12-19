@@ -949,6 +949,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
  * row, so an automatic --mm-max-patches rounds to whole merged rows. */
 static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     if (!meta || !out) return RAD_E_INVAL;
+    out->kv_fp8_ok = 1;
     if (MuseTower::present(meta)) out->enc_merge = 4;
     /* The drafter denoises `block_size` positions, the anchor row proposes nothing. */
     if (muse_draft_is_dflash2(meta)) {

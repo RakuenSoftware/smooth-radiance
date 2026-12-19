@@ -274,7 +274,7 @@ public:
      * other weight stock: the BF16 trunk reads as stored, its F32 `X.qscale_weight` MX block
      * scales stay plain tensors a plugin may declare (a later MXFP8 trunk option). */
     enum class Import { None, Gptq, QuarkMx, ErnieMx, CtInt4, ParoMx, ParoM2, ParoI5, ParoI4,
-                        Nvfp4, CtFp8, ModelOpt, PerTensor, Gguf, Fp8Mx, MistralMx };
+                        Nvfp4, CtFp8, ModelOpt, PerTensor, Gguf, Fp8Mx, MistralMx, FractionalQ4 };
     Import imports() const { return import_; }
     /* The form `name` is read in: a drafter merged by add_draft ships its own quantisation (a
      * ModelOpt NVFP4 drafter beside a bf16 target), so names under its prefix take that one. */

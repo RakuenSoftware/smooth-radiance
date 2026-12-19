@@ -1033,6 +1033,18 @@ static const RadConstraint cGemmQMxfp4a8M16[]  = { C_IN("dtype", "mxfp4a8"),
 static const RadConstraint cGemmQMxfp4a8Tiled[] = { C_IN("dtype", "mxfp4a8"),
                                                     C_GE("M", 17),
                                                     C_DIV("K", 128) };
+static const RadConstraint cGemmQMxfp8a8M16[]  = { C_IN("dtype", "mxfp8a8"),
+                                                   C_GE("M", 1),
+                                                   C_LE("M", 16), C_DIV("K", 128), C_GE("N", 1) };
+static const RadConstraint cGemmQMxfp8a8Tiled[] = { C_IN("dtype", "mxfp8a8"),
+                                                    C_GE("M", 17),
+                                                    C_DIV("K", 128) };
+static const RadConstraint cGemmQNvfp4a8M16[]  = { C_IN("dtype", "nvfp4a8"),
+                                                   C_GE("M", 1),
+                                                   C_LE("M", 16), C_DIV("K", 128), C_GE("N", 1) };
+static const RadConstraint cGemmQNvfp4a8Tiled[] = { C_IN("dtype", "nvfp4a8"),
+                                                    C_GE("M", 17),
+                                                    C_DIV("K", 128) };
 
 /* The symmetric int4 / int8 weight grids at decode heights: the block is the weight's scale group
  * (128) and the band is M <= 16. No row serves the 8-bit grid at prefill heights. */
@@ -2686,6 +2698,18 @@ ROW_DEV("gemm_nt_q_mxfp4a8_m16", "gemm_nt_q", "gemm",
     "fp8_e4m3 a with an f32 scale per (row, 128 of K), fp4_e2m1 codes with an e8m0 scale per (row, 32 of K) -- `b_ref`, the same exponent plane, is accepted and ignored, bf16 y, fp32 accumulation; a reserved e8 (0, 255) is refused",
     R3D_PRIO_GEMM_FP8, cGemmQMxfp4a8M16, tImpl2, NELEM(tImpl2), impl_tune_valid, nullptr, nullptr, r3d_rad_gemm_nt_q_mxfp4a8_m16, nullptr, nullptr, nullptr, r3d_shape_gemm_nt_q_mxfp4a8),
 
+ROW_DEV_NOTUNE("gemm_nt_q_mxfp8a8_m16", "gemm_nt_q", "gemm",
+    "fp8 a against OCP-MXFP8 weights at decode: e4m3 codes with an e8m0 scale per 32 of K",
+    "M <= 16, K a multiple of 128; weight-stationary 32-block wave decode",
+    "fp8_e4m3 a with f32 scale per (row, 128), fp8_e4m3 b with e8m0 scale per (row, 32), bf16 y, fp32 accumulation",
+    R3D_PRIO_GEMM_FP8, cGemmQMxfp8a8M16, r3d_rad_gemm_nt_q_mxfp8a8_m16, nullptr, nullptr, nullptr, r3d_shape_gemm_nt_q_mxfp8a8),
+
+ROW_DEV_NOTUNE("gemm_nt_q_nvfp4a8_m16", "gemm_nt_q", "gemm",
+    "fp8 a against NVFP4 weights at decode: e2m1 codes with an f32 scale per 16 of K",
+    "M <= 16, K a multiple of 128; weight-stationary 32-block (2x16) wave decode",
+    "fp8_e4m3 a with f32 scale per (row, 128), fp4_e2m1 b with f32 scale per (row, 16), bf16 y, fp32 accumulation",
+    R3D_PRIO_GEMM_FP8, cGemmQNvfp4a8M16, r3d_rad_gemm_nt_q_nvfp4a8_m16, nullptr, nullptr, nullptr, r3d_shape_gemm_nt_q_nvfp4a8),
+
 ROW_DEV_NOTUNE("gemm_nt_q_w4a8_m16", "gemm_nt_q", "gemm",
     "the symmetric 4-bit weight grid at decode: signed int4 codes against int8 activations, the group's integer sub-sum scaled once by the activation's row scale and the weight's group scale",
     "M <= 16, K a multiple of 128; one wave a weight row, 64 codes a lane from two 16-byte loads, the pair fold at the group boundary, the group terms scaled in the epilogue",
@@ -3361,6 +3385,18 @@ ROW_DEV("gemm_nt_q_mxfp4a8_tiled", "gemm_nt_q", "gemm",
     "the tune's impl axis picks the decode: 0 = the block's 512-byte table, 1 = the per-byte ALU formula. 128x128 tiles through LDS, 64 f32 accumulators a lane for the block partials and 64 more for the running sum, k in 32-code chunks -- one OCP 32-block a chunk -- the family's 8-element XOR swizzle on the staged rows; the codes unpack to e4m3 through eight fixed magnitude bytes and decode through the block's 512-byte table, a_scale folded per staged row, the e8 read at staging and held in registers for the flush",
     "E4M3 a with an f32 scale per (row, 128 of K), fp4_e2m1 codes with an e8m0 scale per (row, 32 of K) -- `b_ref`, the same exponent plane, is accepted and ignored, bf16 y, fp32 accumulation. The e2m1 magnitude is exact in e4m3, the code products are exact in f16, the 32-block partial scales by a power of two in f32, and the store is the only narrowing; a reserved e8 (0, 255) is refused",
     R3D_PRIO_GEMM_FP8, cGemmQMxfp4a8Tiled, tImpl2, NELEM(tImpl2), impl_tune_valid, nullptr, nullptr, r3d_rad_gemm_nt_q_mxfp4a8_tiled, nullptr, nullptr, nullptr, r3d_shape_gemm_nt_q_mxfp4a8),
+
+ROW_DEV("gemm_nt_q_mxfp8a8_tiled", "gemm_nt_q", "gemm",
+    "y[M,N] = a[M,K] @ dequant(b)^T at prefill heights, the weight in OCP MXFP8: e4m3 codes with one e8m0 scale per 32 of K",
+    "128x128 tiles through LDS, k in 32-code chunks, 8-wide CTA swizzle, dot2_f16x2 accumulation",
+    "E4M3 a with f32 scale per (row, 128), E4M3 b with e8m0 scale per (row, 32), bf16 y, fp32 accumulation",
+    R3D_PRIO_GEMM_FP8, cGemmQMxfp8a8Tiled, tImpl2, NELEM(tImpl2), impl_tune_valid, nullptr, nullptr, r3d_rad_gemm_nt_q_mxfp8a8_tiled, nullptr, nullptr, nullptr, r3d_shape_gemm_nt_q_mxfp8a8),
+
+ROW_DEV("gemm_nt_q_nvfp4a8_tiled", "gemm_nt_q", "gemm",
+    "y[M,N] = a[M,K] @ dequant(b)^T at prefill heights, the weight in NVFP4: e2m1 codes with one f32 scale per 16 of K",
+    "128x128 tiles through LDS, k in 32-code chunks (two 16-block flushes), 8-wide CTA swizzle, dot2_f16x2 accumulation",
+    "E4M3 a with f32 scale per (row, 128), fp4_e2m1 b with f32 scale per (row, 16), bf16 y, fp32 accumulation",
+    R3D_PRIO_GEMM_FP8, cGemmQNvfp4a8Tiled, tImpl2, NELEM(tImpl2), impl_tune_valid, nullptr, nullptr, r3d_rad_gemm_nt_q_nvfp4a8_tiled, nullptr, nullptr, nullptr, r3d_shape_gemm_nt_q_nvfp4a8),
 
 /* The same tiling on gemm_nt's bf16 operands, the prefill projection the reference runs on the
  * host. The exactness is the m16 row's, because it is the same dot. */
@@ -4074,6 +4110,7 @@ extern "C" int rad_kernel_chain(int i) {
         "moe_gather", "moe_gather_inv_bf16",
         /* MXFP4/MXFP8 experts (plain and fused relu2_fp8) and Mistral 5 Nano (mistrallarge5) ops */
         "moe_gemm_mxfp4a8", "moe_gemm_mxfp8a8", "moe_mxfp4_relu2_fp8", "moe_mxfp8_relu2_fp8",
+        "gemm_nt_q_mxfp8a8_m16", "gemm_nt_q_nvfp4a8_m16",
         "quant_act_fp8_bf16", "quant_act_fp8_g32",
         "relu2_clamped_bf16", "relu2_clamped_quant_fp8_g32", "relu2_clamped_had_quant_i8g",
         "wres_read_bf16", "wres_read_had_quant_i8g", "wres_read_had_quant_i8g_dual",

@@ -1504,7 +1504,9 @@ static int gemm_q_shape(const RadParam* p, int n_p, int operand, bool bias, RadO
     const bool f32s = is("fp8a8f32");
     const bool a8 = is("fp8a8") || f32s, a16 = is("fp8a16"), w4 = is("w4a8"), w8 = is("w8a8");
     /* i8a8h is i8a8's operands; its rotation is in the values. */
-    const bool i8 = is("i8a8") || is("i8a8h"), mx = is("mxfp4a8");
+    const bool i8 = is("i8a8") || is("i8a8h");
+    const bool mx4 = is("mxfp4a8"), mx8 = is("mxfp8a8"), nv4 = is("nvfp4a8");
+    const bool mx = mx4 || mx8 || nv4;
     if ((!a8 && !a16 && !w4 && !w8 && !i8 && !mx) || N <= 0 || K <= 0 || group <= 0)
         return RAD_E_UNSUPPORTED;
     /* Neither has a bias form in any architecture. */
@@ -1517,17 +1519,15 @@ static int gemm_q_shape(const RadParam* p, int n_p, int operand, bool bias, RadO
     const int64_t nb = (N + group - 1) / group;
     Opd o;
     if (i8 || mx) {
-        /* i8a8: quant_act_i8g's row-major codes and f32 scale per (row, `group` of K) against int8
-         * codes with a bf16 scale per (row, `group` of K). mxfp4a8: quant_act_fp8's pair at 128
-         * against e2m1 codes with an E8M0 exponent per (row, `group` = 32 of K); `b_ref` is the
-         * same exponent plane, which an mxfp4 kernel reduces to a per-row reference at load. */
         const int64_t akb = mx ? (K + 127) / 128 : kb;
+        const int64_t bkb = nv4 ? (K + 15) / 16 : (mx ? (K + 31) / 32 : kb);
+        const uint32_t bdt = mx8 ? (uint32_t)RAD_F8E4M3 : (mx ? (uint32_t)RAD_FP4E2M1 : (uint32_t)RAD_I8);
+        const uint32_t sdt = nv4 ? (uint32_t)RAD_F32 : (mx ? (uint32_t)RAD_E8M0 : (uint32_t)RAD_BF16);
         o.t((uint32_t)(mx ? RAD_F8E4M3 : RAD_I8), { M, K }).sig({ M, akb })
-         .t((uint32_t)(mx ? RAD_FP4E2M1 : RAD_I8), { N, K })
-         .t((uint32_t)(mx ? RAD_E8M0 : RAD_BF16), { N, kb }).bf16({ M, N });
+         .t(bdt, { N, K }).t(sdt, { N, bkb }).bf16({ M, N });
         o.skip();                                                      /* a_sum */
-        if (mx) o.t((uint32_t)RAD_E8M0, { N, kb });                    /* b_ref */
-        else    o.skip();
+        if (mx4) o.t((uint32_t)RAD_E8M0, { N, bkb });                  /* b_ref */
+        else     o.skip();
         return o.finish("gemm_nt_q", operand, out);
     }
     if (w4 || w8) {
