@@ -17,6 +17,7 @@
 #include "json_partial.h"
 #include "adapters/systemone.h"
 #include "rad_internal.h"
+#include "mm/processor.h"
 #include "text/tokenizer.h"
 
 #include "util/json.h"
@@ -1868,11 +1869,55 @@ HttpResponse Server::handle_chat(const HttpRequest& req) {
             merged.insert(merged.end(), pt.begin() + drop, pt.end());
             const int32_t shift = (int32_t)(bank_toks.size() - drop);
             if (r.prompts[0].history_end > 0) r.prompts[0].history_end += shift;
+            if (r.prompts[0].media) {
+                for (auto& pl : r.prompts[0].media->items) pl.tok += shift;
+                r.prompts[0].media->layout();
+            }
             pt = std::move(merged);
         }
     }
     return serve(req, r);
 }
+
+namespace {
+struct NativeBankFormat {
+    const char* name;
+    std::string hdr;
+    std::string ftr;
+    bool        want_bos;
+};
+
+/* Select the system-turn wrapper for the loaded model's tokenizer so prepared native memory banks
+ * form a valid native system turn prefix for the active architecture:
+ *   - Muse Glimmer 1.5 (ATEM): `<|start|>system<|message|>...<|eot|>` with leading BOS.
+ *   - NemoChonk / Mistral Tekken v15: `[SYSTEM_PROMPT]...[/SYSTEM_PROMPT]` with leading BOS.
+ *   - Qwen / ChatML (fallback): `<|im_start|>system\n...\n<|im_end|>\n`. */
+NativeBankFormat detect_native_bank_format(const ITokenizer& tok) {
+    const int32_t bos = tok.bos();
+    if (tok.find("<|start|>") >= 0 && tok.find("<|message|>") >= 0 && tok.find("<|eot|>") >= 0) {
+        return {
+            "atem",
+            "<|start|>system<|message|>[Aimee Native Memory]\n",
+            "<|eot|>",
+            bos >= 0,
+        };
+    }
+    if (tok.find("[SYSTEM_PROMPT]") >= 0 && tok.find("[/SYSTEM_PROMPT]") >= 0) {
+        return {
+            "mistral",
+            "[SYSTEM_PROMPT][Aimee Native Memory]\n",
+            "[/SYSTEM_PROMPT]",
+            bos >= 0,
+        };
+    }
+    return {
+        "chatml",
+        "<|im_start|>system\n[Aimee Native Memory]\n",
+        "\n<|im_end|>\n",
+        tok.vocab_info().add_bos && bos >= 0,
+    };
+}
+}  /* namespace */
 
 HttpResponse Server::handle_native_bank_prepare(const HttpRequest& req) {
     if (auto no = refuse_text(req.peer)) return *no;
@@ -1896,15 +1941,19 @@ HttpResponse Server::handle_native_bank_prepare(const HttpRequest& req) {
     if (text.size() > 2 * 1024 * 1024)
         return error_response(err_bad("text", "max 2 MiB"), req.peer);
 
+    const NativeBankFormat fmt = detect_native_bank_format(*deps_.tok);
     std::vector<int32_t> toks;
     if (!text.empty()) {
-        const std::string hdr = "<|im_start|>system\n[Aimee Native Memory]\n";
-        const std::string ftr = "\n<|im_end|>\n";
-        const std::string wrapped = hdr + text + ftr;
-        std::vector<std::pair<size_t, size_t>> no_sp = {{ hdr.size(), hdr.size() + text.size() }};
-        toks = deps_.tok->encode_no_special_spans(wrapped, true, no_sp);
+        const std::string wrapped = fmt.hdr + text + fmt.ftr;
+        std::vector<std::pair<size_t, size_t>> no_sp = {{ fmt.hdr.size(), fmt.hdr.size() + text.size() }};
+        /* add_special = false so add_eos never appends an EOG token after the bank turn; BOS is
+         * prepended explicitly below when the model's chat prompts start with BOS. */
+        toks = deps_.tok->encode_no_special_spans(wrapped, false, no_sp);
         if (toks.empty())
             return error_response(err_bad("text", "tokenization produced no tokens"), req.peer);
+        const int32_t bos = deps_.tok->bos();
+        if (fmt.want_bos && bos >= 0 && toks.front() != bos)
+            toks.insert(toks.begin(), bos);
     }
 
     int64_t prefill_ms = 0;
@@ -1918,6 +1967,9 @@ HttpResponse Server::handle_native_bank_prepare(const HttpRequest& req) {
         warm.max_tokens = 1;
         PromptInput p;
         p.tokens = toks;
+        /* Mark the end of the bank as history_end so windowed (Muse Glimmer) and linear-state
+         * (Qwen4) models take a checkpoint snapshot at the bank boundary during warmup. */
+        p.history_end = (int64_t)toks.size();
         warm.prompts.push_back(std::move(p));
         const uint64_t t0 = rad_mono_ns();
         HttpResponse wresp = blocking_completion(req, warm);
@@ -1939,6 +1991,7 @@ HttpResponse Server::handle_native_bank_prepare(const HttpRequest& req) {
     json out;
     out["id"] = id;
     out["revision"] = rev;
+    out["format"] = fmt.name;
     out["n_tokens"] = n_toks;
     out["warmed"] = true;
     out["prefill_ms"] = prefill_ms;

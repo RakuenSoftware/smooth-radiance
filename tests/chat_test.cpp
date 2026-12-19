@@ -1563,6 +1563,20 @@ TEST(unique_keeps_first_occurrences_as_jinja2_does) {
     CHECK(glm.caps().probe_error.empty());
 }
 
+/* Jinja2 `sameas` test (and unparenthesized test arguments, as used by Muse Glimmer 1.5's
+ * `d is sameas false` / `d is not sameas false`). */
+TEST(sameas_test_with_and_without_parens) {
+    auto render = [](const char* expr) { return render_inline(std::string("{{ ") + expr + " }}"); };
+    CHECK_EQ(render("false is sameas false"), std::string("True"));
+    CHECK_EQ(render("false is not sameas false"), std::string("False"));
+    CHECK_EQ(render("true is sameas false"), std::string("False"));
+    CHECK_EQ(render("0 is sameas false"), std::string("False"));
+    CHECK_EQ(render("none is sameas none"), std::string("True"));
+    CHECK_EQ(render("none is not sameas false"), std::string("True"));
+    CHECK_EQ(render("false is sameas(false)"), std::string("True"));
+    CHECK_EQ(render("1 is sameas 1"), std::string("True"));
+}
+
 /* A tool-bearing probe that throws is reported: the template below declares tools and calls a
  * filter no Jinja has, which the probe alone would report as a model without tool support. */
 TEST(a_tool_probe_that_throws_says_what_it_threw) {

@@ -67,6 +67,11 @@ struct FakeTokenizer : ITokenizer {
     bool repo = false;
     /* What vocab_info() reports about BOS: whether the tokenizer adds one, and its id. */
     bool add_bos = false;
+    std::map<std::string, int32_t> extra_tokens;
+    int32_t find(std::string_view text) const override {
+        auto it = extra_tokens.find(std::string(text));
+        return it == extra_tokens.end() ? -1 : it->second;
+    }
     static const char* fim_name(int32_t id) {
         return id == 1001 ? "<PRE>" : id == 1002 ? "<SUF>" : id == 1003 ? "<MID>"
              : id == 1004 ? "<REPO>" : id == 1005 ? "<filename>" : nullptr;
