@@ -1,5 +1,6 @@
 #!/usr/bin/make -f
 export DH_VERBOSE = 1
+export DEB_BUILD_MAINT_OPTIONS = hardening=-format
 
 # SmoothLLM bare-metal build defaults (overridable via environment).
 ROCM_PATH                ?= $(if $(wildcard /opt/smoothllm/therock/bin/hipcc),/opt/smoothllm/therock,$(if $(wildcard /opt/rocm/core-10.2/bin/hipcc),/opt/rocm/core-10.2,/opt/rocm))
