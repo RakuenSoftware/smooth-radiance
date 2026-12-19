@@ -47,7 +47,7 @@ jobs:
             version="${GITHUB_REF_NAME#v}"
             tag="${GITHUB_REF_NAME}"
           else
-            version="2.10.1.${GITHUB_RUN_NUMBER}"
+            version="2.11.0.${GITHUB_RUN_NUMBER}"
             tag="v${version}-${GITHUB_SHA::7}"
           fi
           echo "version=${version}" >> "$GITHUB_OUTPUT"
