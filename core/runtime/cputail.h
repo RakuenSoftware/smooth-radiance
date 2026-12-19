@@ -116,6 +116,61 @@ RAD_CT_HD inline uint32_t ct_ctl_next_seq(uint32_t ctr) {
     return s == 0u ? 1u : s;
 }
 
+/* Batch-size regime for dynamic PCIe-vs-CPU expert split (4 buckets across 1..kCtMaxRows). */
+RAD_CT_HD inline int ct_regime_for_rows(int rows) {
+    if (rows <= 1) return 0;
+    if (rows <= 4) return 1;
+    if (rows <= 8) return 2;
+    return 3;
+}
+
+/* Host-side reference of ct_post_k's token-multiplicity-aware host expert selection:
+ * chooses up to `cap` host-resident experts with the LOWEST token multiplicity `cnt[e]`
+ * (ties broken by expert index `e`), leaving high-multiplicity experts for the GPU where
+ * one PCIe transfer amortizes across multiple tokens. Returns number of selected experts. */
+inline int ct_select_host_experts(const int32_t* cnt, const uint8_t* is_host, int ne, int cap,
+                                  uint8_t* out_eff) {
+    int n_host = 0;
+    int hist[kCtMaxRows + 1] = {};
+    for (int e = 0; e < ne; ++e) {
+        out_eff[e] = 0;
+        if (!is_host[e] || cnt[e] <= 0) continue;
+        ++n_host;
+        const int c = cnt[e] < kCtMaxRows ? cnt[e] : kCtMaxRows;
+        ++hist[c];
+    }
+    const int eff_cap = cap < 0 ? 0 : (cap > kCtMaxJobs ? kCtMaxJobs : cap);
+    if (eff_cap == 0 || n_host == 0) return 0;
+    if (n_host <= eff_cap) {
+        for (int e = 0; e < ne; ++e)
+            if (is_host[e] && cnt[e] > 0) out_eff[e] = 1;
+        return n_host;
+    }
+    int cum = 0, cutoff = kCtMaxRows + 1, rem = 0;
+    for (int b = 1; b <= kCtMaxRows; ++b) {
+        if (cum + hist[b] > eff_cap) {
+            cutoff = b;
+            rem = eff_cap - cum;
+            break;
+        }
+        cum += hist[b];
+    }
+    int selected = 0, cut_seen = 0;
+    for (int e = 0; e < ne; ++e) {
+        if (!is_host[e] || cnt[e] <= 0) continue;
+        const int c = cnt[e] < kCtMaxRows ? cnt[e] : kCtMaxRows;
+        if (c < cutoff) {
+            out_eff[e] = 1;
+            ++selected;
+        } else if (c == cutoff && cut_seen < rem) {
+            out_eff[e] = 1;
+            ++cut_seen;
+            ++selected;
+        }
+    }
+    return selected;
+}
+
 /* Returns true if `ct_post` may claim `CtBox` for the next layer. Fast path (`in_flight == 0`)
  * touches only `ctl` with zero host-memory reads. After a merge timeout (`in_flight == 1`), it
  * checks `*done == ctl->ctr` with acquire ordering so `ct_post` never overwrites `CtBox` while

@@ -11,6 +11,107 @@
 
 namespace rad {
 
+/* Online dynamic PCIe-vs-CPU expert split controller (Basalt-style bus_share_[regime]
+ * with periodic 1-in-32 re-probing).
+ *
+ * `bus_share_[r]` in [0.0, 1.0] is the fraction of host-resident experts kept on the GPU
+ * (transferred over PCIe, highest token multiplicity first) rather than offloaded to the
+ * CPU tail. Published as Q16 (0..65536) into `done[1 + r]` so recorded HIP graphs read the
+ * updated split without re-recording. */
+class CtSplitController {
+public:
+    static constexpr int kRegimes = 4;
+    static constexpr int kProbePeriod = 32;
+    static constexpr int kProbeWindow = 4;
+    static constexpr float kStep = 0.10f;
+
+    CtSplitController() { reset(); }
+
+    void reset() {
+        /* Default priors: single-token decode sends all host experts to CPU (0.0);
+         * larger batches gradually shift high-multiplicity experts to PCIe GPU. */
+        const float init[kRegimes] = { 0.0f, 0.25f, 0.50f, 0.75f };
+        for (int r = 0; r < kRegimes; ++r) {
+            reg_[r] = Regime{};
+            reg_[r].share = init[r];
+        }
+    }
+
+    float bus_share(int regime) const {
+        if (regime < 0 || regime >= kRegimes) return 0.0f;
+        return reg_[regime].share;
+    }
+
+    uint32_t share_q16(int regime) const {
+        const float s = bus_share(regime);
+        if (s <= 0.0f) return 0u;
+        if (s >= 1.0f) return 65536u;
+        return (uint32_t)(s * 65536.0f + 0.5f);
+    }
+
+    /* Observe one completed layer's wall time (microseconds) in `regime`.
+     * Returns the updated Q16 bus_share for `regime`. */
+    uint32_t observe(int regime, double layer_us) {
+        if (regime < 0 || regime >= kRegimes || layer_us <= 0.0) return 0u;
+        Regime& g = reg_[regime];
+        ++g.obs;
+        if (g.ema_us <= 0.0) {
+            g.ema_us = layer_us;
+            return share_q16(regime);
+        }
+        if (g.probing) {
+            g.probe_sum_us += layer_us;
+            ++g.probe_n;
+            if (g.probe_n >= kProbeWindow) {
+                const double probe_avg = g.probe_sum_us / (double)g.probe_n;
+                if (probe_avg < g.base_us * 0.99) {
+                    /* Probe improved latency: keep new share and keep stepping this way. */
+                    g.ema_us = probe_avg;
+                } else {
+                    /* No improvement: revert and flip direction for next probe. */
+                    g.share = g.saved_share;
+                    g.dir = -g.dir;
+                }
+                g.probing = false;
+                g.probe_n = 0;
+                g.probe_sum_us = 0.0;
+            }
+            return share_q16(regime);
+        }
+        g.ema_us = 0.85 * g.ema_us + 0.15 * layer_us;
+        if (g.obs % kProbePeriod == 0) {
+            float cand = g.share + (float)g.dir * kStep;
+            if (cand < 0.0f || cand > 1.0f) {
+                g.dir = -g.dir;
+                cand = g.share + (float)g.dir * kStep;
+            }
+            if (cand >= 0.0f && cand <= 1.0f && cand != g.share) {
+                g.saved_share = g.share;
+                g.base_us = g.ema_us;
+                g.share = cand;
+                g.probing = true;
+                g.probe_n = 0;
+                g.probe_sum_us = 0.0;
+            }
+        }
+        return share_q16(regime);
+    }
+
+private:
+    struct Regime {
+        float    share = 0.0f;
+        float    saved_share = 0.0f;
+        double   ema_us = 0.0;
+        double   base_us = 0.0;
+        double   probe_sum_us = 0.0;
+        uint64_t obs = 0;
+        int      dir = 1;
+        int      probe_n = 0;
+        bool     probing = false;
+    };
+    Regime reg_[kRegimes];
+};
+
 /* A routed layer as the tail knows it: its class widths and whether its map is bound. */
 struct CtLayer {
     std::vector<int32_t> slots;       /* the weight tables its four parts live in */
@@ -106,6 +207,8 @@ struct CtState {
     uint64_t n_layers = 0, n_jobs_tot = 0, n_rows_tot = 0, bytes_tot = 0;
     double   busy_us = 0;
     uint64_t last_log_ns = 0;
+    bool     dynamic_split = false;
+    CtSplitController split;
 };
 
 /* One worker of the pool (cputail.cpp): `id` 0 waits for the mailbox and lays out the layer, all
