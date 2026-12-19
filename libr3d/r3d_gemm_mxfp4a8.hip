@@ -520,7 +520,9 @@ gemm_mxfp4a8_mrow_kernel(const uint8_t* __restrict__ a, const float* __restrict_
                          uint16_t* __restrict__ y, int M, int N, int K, int kc, int a_pitch,
                          int y_pitch)
 {
-    __shared__ __align__(16) uint4 sAct[kMrowActQuads];
+    /* MT * (kc/8) uint4s: for MT==1 (kc<=4096), 512 uint4s = 8 KiB instead of 32 KiB (4x occupancy). */
+    constexpr int kActQuads = (MT == 1) ? 512 : (MT == 2 ? 1024 : kMrowActQuads);
+    __shared__ __align__(16) uint4 sAct[kActQuads];
 
     const int lane = (int)(threadIdx.x & (kWave - 1));
     const int warp = (int)(threadIdx.x / kWave);
