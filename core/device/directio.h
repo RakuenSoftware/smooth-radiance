@@ -44,6 +44,13 @@ enum {
     RAD_DIO_BUFFERED = 32,
 };
 
+/* One aligned read extent for DirectFile::read_batch. */
+struct DirectRead {
+    void*   dst   = nullptr;
+    int64_t off   = 0;
+    int64_t bytes = 0;
+};
+
 class DirectFile {
 public:
     DirectFile() = default;
@@ -69,16 +76,26 @@ public:
     /* Exact reads and writes: a short transfer is RAD_E_IO, never a partial success, so callers
      * need no byte-count check.
      *
-     * Thread safety: concurrent read_at()/write_at() calls on the same DirectFile are safe ONLY
-     * when every call takes the aligned fast path (off, bytes, and dst/src address are all
-     * multiples of alignment()), where each call issues a stateless pread/pwrite. Misaligned calls
-     * share the unsynchronized internal bounce buffer and are NOT thread-safe. */
+     * Thread safety: concurrent read_at()/write_at()/read_batch() calls on the same DirectFile are
+     * safe ONLY when every call takes the aligned fast path (off, bytes, and dst/src address are
+     * all multiples of alignment()), where each call issues stateless pread/pwrite or thread-local
+     * io_uring ops. Misaligned calls share the unsynchronized internal bounce buffer and are NOT
+     * thread-safe. */
     int  read_at(void* dst, int64_t off, int64_t bytes);
+    /* Submit up to `count` aligned reads in one batched io_uring round-trip (falls back to
+     * read_at when io_uring is unavailable or any op is misaligned). */
+    int  read_batch(const DirectRead* ops, int count);
     /* An extent rounded out to the alignment, which may end past end of file: the rounding of a
      * range in the file's last, partial block. Reads `bytes` (or to end of file) and succeeds when
      * at least the first `need` bytes arrived, so the rounding never needs the file to be padded. */
     int  read_covering(void* dst, int64_t off, int64_t bytes, int64_t need);
     int  write_at(const void* src, int64_t off, int64_t bytes);
+
+    /* Advise the kernel to drop page-cache pages for [off, off + bytes) (no-op when O_DIRECT). */
+    void drop_page_cache(int64_t off, int64_t bytes) const;
+    /* Issue a single 4 KiB aligned read at a rotating offset to keep an NVMe device out of deep
+     * APST sleep states between sparse decode bursts. */
+    int  keepalive_read(int64_t file_size);
 
     /* The alignment every fast-path extent must satisfy. A fixed 4096 rather than the device's
      * logical block size (often 512, see STATX_DIOALIGN): it covers every real requirement, equals
@@ -92,6 +109,7 @@ private:
     bool     direct_  = false;
     uint8_t* bounce_  = nullptr;
     int64_t  bounce_bytes_ = 0;
+    std::atomic<uint64_t> keepalive_seq_{0};
 };
 
 }  /* namespace rad */
