@@ -1819,8 +1819,7 @@ __device__ __forceinline__ void moe_down_dec_kernel_body(
     Pass cur{(uint32_t)__builtin_ctz(npm), 0u};
     issue(cur);
     for (uint32_t p = 0; p < P; ++p) {
-        __syncthreads();                         /* the previous pass's reads are done */
-        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "global");
+        lds_barrier();                           /* the previous pass's LDS reads are done */
 #pragma unroll
         for (uint32_t q = 0; q < kAP; ++q) {
             const uint32_t r = sn + q * kRPP;
@@ -1867,7 +1866,7 @@ __device__ __forceinline__ void moe_down_dec_kernel_body(
         }
         const Pass nxt = advance(cur);
         if (p + 1 < P) issue(nxt);
-        __syncthreads();
+        lds_barrier();
 
         /* moe_gemm_q_kernel's K step and fold at one M tile by one N tile a wave. */
         auto kstep = [&](uint32_t ks, v8f& acc, bool fresh = false) {
