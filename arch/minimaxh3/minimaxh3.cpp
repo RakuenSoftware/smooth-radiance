@@ -59,14 +59,21 @@
  * six-step schedule (`pipeline.sample_sigmas`) and no guidance. It is served as an image
  * generator (rad_declare_generator, the JOINT_STEP layout), one image at a time:
  *
- *   Prompt: the user's words alone; an edit's names each picture first, "Picture n: " and its
- *   vision tokens between their markers, which the tower sees at 1024 x 1024 of area. The vision
- *   tokens, markers included, are modulated as the image is.
+ *   Canvas: an image under 2048 x 2048 of area is made at its aspect on a canvas of that area
+ *   (sides rounded to 32) and Lanczos-resized back to the size asked for, as the reference does
+ *   (`min_generation_area`).
  *
- *   References: each picture, at most 2048 x 2048 of area, through the video VAE's encoder over
- *   one frame (in 256-pixel tiles when larger), the posterior's mean normalised by the image
- *   VAE's statistics. Each step blends them with the request's noise at 0.999 and modulates them
- *   at the pinned timestep, as the video's references are.
+ *   Prompt: the user's words alone; an edit's names each picture first, "Picture n: " and its
+ *   vision tokens between their markers, which the tower sees with a 1024-pixel short edge. The
+ *   vision tokens, markers included, are modulated as the image is.
+ *
+ *   References: each picture with its short edge brought into [1024, 2048] (kept when inside,
+ *   otherwise scaled to the nearer bound, sides rounded to 32) and cut to whole patches from its
+ *   top-left corner, as the reference does; 4:1 at most, which bounds a picture at 2048 x 8192.
+ *   Each goes through the video VAE's encoder over one frame (in 256-pixel tiles when larger),
+ *   the posterior's mean normalised by the image VAE's statistics. Each step blends them with
+ *   the request's noise at 0.999 and modulates them at the pinned timestep, as the video's
+ *   references are.
  *
  *   Steps: step i reads its own head, `pdd_proj_out.i`, after norm_out, in place of proj_out:
  *   x += (sigma_i - sigma_i+1) v. The step index is on the device only, so the step's row of the
@@ -196,17 +203,20 @@ static const int kSegMod[kSegs] = { 1, 2, 0 };
 enum { kMaxSegs = 8 };
 
 /* ---- MiniMax-H3-Image. The prompt's own tokens (the model card truncates there; a longer one is
- * refused), and a reference picture's in the prompt: the tower sees it at 1024 x 1024 of area, a
- * token a 32 x 32 square with the slack of its sides' rounding, and the prompt adds its label and
- * markers. */
+ * refused), and a reference picture's in the prompt: the tower sees it with a 1024-pixel short
+ * edge, 4:1 at most, a token a 32 x 32 square with the slack of its sides' rounding, and the
+ * prompt adds its label and markers. */
 enum { kImgPrompt = 4096, kImgVitSide = 1024,
-       kImgVitTok = kImgVitSide * kImgVitSide / 1024 * 11 / 10, kImgVitRows = kImgVitTok + 16 };
-/* Reference pictures: four by default and the model card's sixteen at most, each shrunk to at
- * most 2048 x 2048 of area for the VAE. */
-enum { kImgRefs = 4, kImgMaxRefs = 16, kImgRefSide = 2048 };
-/* Images are 2048 x 2048 by default, up to the model card's largest 16 MP size, 5024 x 3360. */
+       kImgVitTok = kMaxAspect * kImgVitSide * kImgVitSide / 1024 * 11 / 10,
+       kImgVitRows = kImgVitTok + 16 };
+/* Reference pictures: four by default and the model card's sixteen at most, each with its short
+ * edge brought into [1024, 2048] for the VAE, 4:1 at most, so 2048 x 8192 of area at most. */
+enum { kImgRefs = 4, kImgMaxRefs = 16, kImgRefMin = 1024, kImgRefMax = 2048 };
+constexpr int64_t kImgRefPx = (int64_t)kMaxAspect * kImgRefMax * kImgRefMax;
+/* Images are 2048 x 2048 by default, up to the model card's largest 16 MP size, 5024 x 3360; a
+ * smaller one is made on a canvas of 2048 x 2048 of area at its aspect and resized back. */
 enum { kImgDefSide = 2048 };
-constexpr int64_t kImgMaxPx = 5024LL * 3360;
+constexpr int64_t kImgMaxPx = 5024LL * 3360, kImgMinGenPx = 2048LL * 2048;
 /* Its decoder's 2D tiles: 16 x 16 latents, 4 register tokens and one zero token; and the tiles it
  * runs at once, which bounds its activations whatever the image's size. */
 enum { kImgPeriod = kTile * kTile + kRegs + 1, kImgDecTiles = 32 };
@@ -326,7 +336,7 @@ static int64_t img_text_rows(int64_t refs) { return kImgPrompt + refs * kImgVitR
 /* A reference picture's latent tokens at most: its area over 32 x 32 and the slack of its sides'
  * rounding, as the driver bounds it. */
 static int64_t img_ref_tokens() {
-    return (int64_t)kImgRefSide * kImgRefSide / (kMult * kMult) * 11 / 10 + 64;
+    return kImgRefPx / (kMult * kMult) * 11 / 10 + 64;
 }
 static int64_t img_cond_rows(int64_t refs) { return img_text_rows(refs) + refs * img_ref_tokens(); }
 static int64_t img_step_rows(int64_t area, int64_t refs) {
@@ -648,7 +658,7 @@ struct Model {
     /* Uploaded each pass: {0, 1}, {0, the prompt's rows}, then the modulation groups' bounds and
      * cells (i32); the step's positions (f32 [3, rows]); an encode's and a decode's geometry. */
     rad_buf b_iaux = 0, b_ipos = 0, b_egeom = 0, b_dgeom = 0;
-    rad_buf b_encpx = 0;             /* [kImgRefSide^2, 3] f32: a reference picture's pixels */
+    rad_buf b_encpx = 0;             /* [kImgRefPx, 3] f32: a reference picture's pixels */
     rad_buf b_irefn = 0;             /* [refs' rows, 96] f32: the references as a step reads them */
     mutable ImgCond icond;
 };
@@ -2334,7 +2344,7 @@ static int declare_venc(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     }
     const int64_t Rmax = R[0];
     /* The moments of a whole canvas, which a tiled encode joins. */
-    const int64_t R5 = m.image ? (int64_t)kImgRefSide * kImgRefSide / (kVaeRatio * kVaeRatio)
+    const int64_t R5 = m.image ? kImgRefPx / (kVaeRatio * kVaeRatio)
                                : R[5];
 
     /* Pixels: f32 normalised, then bf16; the statistics every GroupNorm shares. An image's
@@ -2371,7 +2381,7 @@ static int declare_venc(RadBuilder* b, const RadModelMeta* meta, Model& m) {
      * tiled pass reruns the whole trunk once a tile while `b_vtile` holds every tile's pixels and
      * `b_eqt` the finished tiles' moments, so both lifetimes must span the trunk's ops (from
      * op_ve_pix's and op_ve_q's use to op_vt_crop and op_vt_join). */
-    m.enc_tiles = max_tiles(m.image ? (int64_t)kImgRefSide * kImgRefSide : (int64_t)kMaxArea);
+    m.enc_tiles = max_tiles(m.image ? kImgRefPx : (int64_t)kMaxArea);
     m.b_tplan = decl_b(b, nm.f("venc.tplan"), RAD_I32, { m.enc_tiles, 22 },
                        RAD_BUF_PERSIST, RAD_DOMAIN_HOST);
     m.b_vtile = decl_b(b, nm.f("venc.vtile"), RAD_F32,
@@ -2499,11 +2509,13 @@ static int declare_venc(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     m.op_ve_cout = venc_conv(b, R[5], (int64_t)dims[5], 48, 3, m.ve_coutw, m.ve_coutb,
                              m.v_lv[5].b, 0, m.b_eq48);
     /* The media slots, or an image's references one after another. */
-    const int64_t evc_rows = m.image ? m.max_refs * kImgRefSide * kImgRefSide / (kMult * kMult)
+    const int64_t evc_rows = m.image ? m.max_refs * kImgRefPx / (kMult * kMult)
                                      : (int64_t)kEncSlotsV * kEncSlotRowsV;
     m.b_evc = decl_b(b, nm.f("lane.evc"), RAD_F32, { evc_rows, kPatchVals }, RAD_BUF_PERSIST);
+    /* A slot's rows, or one reference picture's: up to 2048 x 8192, past a slot's. */
+    const int64_t fold_rows = m.image ? R5 / (kPatch * kPatch) : (int64_t)kEncSlotRowsV;
     m.op_ve_fold = rw(b, RAD_OP(b, "patch_fold",
-                                RAD_PARAMS(RAD_RANGE("M", 1, kEncSlotRowsV), RAD_INT("C", kC),
+                                RAD_PARAMS(RAD_RANGE("M", 1, fold_rows), RAD_INT("C", kC),
                                            RAD_INT("pt", 1), RAD_INT("ph", kPatch),
                                            RAD_INT("pw", kPatch),
                                            RAD_STR("mul", m.ve_fold_mul.c_str()),
@@ -2526,7 +2538,7 @@ static int declare_venc(RadBuilder* b, const RadModelMeta* meta, Model& m) {
         /* A picture's pixels to f32 for the crop; and at each step the references' latents
          * blended with the request's noise, the same noise every step (the reference draws it
          * once). */
-        const int64_t px = (int64_t)kImgRefSide * kImgRefSide;
+        const int64_t px = kImgRefPx;
         m.b_encpx = decl_b(b, nm.f("venc.ipx"), RAD_F32, { px, 3 });
         m.op_ipx = rw(b, RAD_OP(b, "cast",
                                 RAD_PARAMS(RAD_RANGE("M", 1, px), RAD_INT("n", 3),
@@ -2876,8 +2888,10 @@ static int declare_aenc(RadBuilder* b, const RadModelMeta* meta, Model& m) {
 /* ================================================================== declare */
 /* MiniMax-H3-Image's generator, after its parts: the uploaded geometries, and what the core
  * drives. The prompt is the user's own words (no template); an edit's names each picture before
- * it, its vision tokens between the markers, as the reference writes it. Its references are
- * shrunk to 2048 x 2048 of area for the VAE and seen by the tower at 1024 x 1024. */
+ * it, its vision tokens between the markers, as the reference writes it. A request under
+ * 2048 x 2048 of area is made on a canvas of that area and resized back; its references' short
+ * edges are brought into [1024, 2048] for the VAE, cut to whole patches from the top-left
+ * corner, and to exactly 1024 for the tower, as the reference sizes them. */
 static int declare_image(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx,
                          Model& m) {
     Names& nm = m.nm;
@@ -2902,9 +2916,12 @@ static int declare_image(RadBuilder* b, const RadModelMeta* meta, const RadBuild
         d.slot_rows = 1;
         d.max_tokens = m.maxV;
         d.max_refs = refs;
-        d.ref_area = (int64_t)kImgRefSide * kImgRefSide;
-        d.ref_shrink_only = 1;
-        d.vit_ref_area = (int64_t)kImgVitSide * kImgVitSide;
+        d.ref_area = kImgRefPx;
+        d.ref_short_min = kImgRefMin;
+        d.ref_short_max = kImgRefMax;
+        d.ref_crop_top_left = 1;
+        d.vit_short_min = d.vit_short_max = kImgVitSide;
+        d.min_gen_area = std::min(kImgMinGenPx, m.max_area);
         const int64_t side = std::min<int64_t>(
             kImgDefSide, (int64_t)std::sqrt((double)m.max_area) / kMult * kMult);
         d.default_width = side;
@@ -2919,6 +2936,8 @@ static int declare_image(RadBuilder* b, const RadModelMeta* meta, const RadBuild
         d.cond_rows = img_cond_rows(refs);
         d.rope_hw_scale = 1.0;
         RAD_ARCH_TRY(rad_declare_generator(b, &d));
+        /* Its fixed schedule; it runs without guidance. */
+        RAD_ARCH_TRY(rad_gen_recommend(b, d.default_steps, d.default_steps, -1.0, -1.0));
     }
     rad_note(b, "rank %d/%d: MiniMax-H3-Image -- text encoder %lld layers, refiner 2 and DiT %lld "
                 "blocks, %lld steps of their own heads, %lld reference pictures, image decoder "
@@ -3190,6 +3209,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
         if (m.venc || m.aenc) d.max_mod_cells = kMaxSegs;
         RAD_ARCH_TRY(rad_declare_video_generator(b, &d));
+        /* A distilled release at its trained steps, the base around its 50; guidance-distilled,
+         * so neither takes guidance. */
+        if (!m.rungs.empty()) RAD_ARCH_TRY(rad_gen_recommend(b, d.default_steps, d.default_steps, -1.0, -1.0));
+        else RAD_ARCH_TRY(rad_gen_recommend(b, 30, 50, -1.0, -1.0));
     }
 
     rad_note(b, "rank %d/%d: MiniMax-H3 t2va -- text encoder %lld layers (%lld heads a rank), "
@@ -4175,8 +4198,10 @@ static void step_img_cond(RadCtx* c, const RadBatch* batch, const Model& m) {
     int64_t ref_rows = 0;
     for (int64_t i = 0; i < n_px; ++i) {
         const int64_t h = G->px_h[3 * i + 1], w = G->px_h[3 * i + 2];
-        if (!venc_geom(1, h, w, geom.data() + i * kVEncGeomN, (int64_t)kImgRefSide * kImgRefSide)) {
-            rad_step_fail(c, "minimaxh3: a reference picture the image encoder does not take");
+        if (std::max(h, w) > kMaxAspect * std::min(h, w) ||
+            !venc_geom(1, h, w, geom.data() + i * kVEncGeomN, kImgRefPx)) {
+            rad_step_fail(c, "minimaxh3: a reference picture the image encoder does not take "
+                             "(more than 4:1, or over 2048 x 8192 pixels)");
             return;
         }
         ic.refs.push_back({ kR2VRefImage, (int)(h / kVaeRatio), (int)(w / kVaeRatio), 1, 0 });

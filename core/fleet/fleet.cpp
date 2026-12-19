@@ -383,6 +383,7 @@ public:
     int run();
 
 private:
+    friend struct FleetClaimTestAccess;
     friend struct FleetConfigCheckTestAccess;
     friend struct FleetHostFillTestAccess;
     friend struct FleetHostFloorTestAccess;
@@ -467,7 +468,7 @@ private:
         std::vector<int> cards, last_cards;
         int64_t     charge = 0;          /* largest fixed charge, for load and scalar reports */
         std::map<int, int64_t> card_charge; /* fixed charge by card */
-        int64_t     claim = 0;           /* its grant, or the guess before one */
+        int64_t     claim = 0;           /* its grant, or the guess before one; never the raise */
         /* A one-step model serving with weights read in place from host memory because its cards
          * had no room for them (§7.5): they are not room owed to its cards, and they move on only
          * into free memory. */
@@ -576,10 +577,11 @@ private:
      * restoring or leaving on those cards, or its reserved room), up to the load timeout (or
      * `max_ms`, when shorter). Called without room_mu_ held. `commit` runs under the room lock in
      * the same hold as the make_room that found the room, so no other load can take that room
-     * before the caller's reservation says it is taken. */
+     * before the caller's reservation says it is taken. `settle`: the commit sizes the claim by
+     * the cards' room, so it waits for their free figure as the fallback does. */
     int    make_room_waiting(Model& m, const std::map<int, int64_t>& need, std::string* why,
                              const std::function<void()>& commit = {}, int64_t max_ms = -1,
-                             const std::function<bool()>& fallback = {});
+                             const std::function<bool()>& fallback = {}, bool settle = false);
     /* 2: something on those cards is passing (a load, restore or park in flight, reserved room, a
      * model inside its quantum, the exclusive partner it gives way to); 1: only other models
      * waiting for room are; 0: nothing. */
@@ -609,7 +611,7 @@ private:
     bool   loading_beside(const Model& m);
     bool   alone_on_host(const Model& m);
     bool   host_wait_ahead(const Model& m);
-    std::string never_fits(const Model& m, int64_t need);
+    std::string never_fits(const Model& m, int64_t need, bool* permanent = nullptr);
     /* Something waits for `m`: a request queued or in flight, an admin load still connected, or
      * its pin. Takes mu_. */
     bool   demanded(const Model& m);
@@ -717,6 +719,7 @@ private:
     std::vector<std::string> adapters_of(const std::string& name);
     std::string metrics();
     std::vector<std::string> group_partners(const std::string& name, Group::Kind kind) const;
+    bool   cards_to_itself(const std::string& name, const std::vector<int>& cards) const;
     void   keep_partners(const Model& m, std::vector<Resident>* res) const;
     std::vector<size_t> exclusive_victims(const Model& m);
     bool exclusive_partner_yields(const Model& m, std::string* who = nullptr);
@@ -1066,6 +1069,24 @@ std::vector<std::string> Fleet::group_partners(const std::string& name, Group::K
             if (o != name && std::find(out.begin(), out.end(), o) == out.end()) out.push_back(o);
     }
     return out;
+}
+
+/* No other model can be resident on `cards` beside model `name`: each one that may be placed on
+ * any of them (its models.NAME.cards, else the auto-placement pool) is an exclusive partner of
+ * it. Read from the current config snapshot. */
+bool Fleet::cards_to_itself(const std::string& name, const std::vector<int>& cards) const {
+    const auto& snap = view();
+    std::vector<std::string> excl;
+    for (const Group& g : snap.groups)
+        if (g.kind == Group::Kind::Exclusive &&
+            std::find(g.members.begin(), g.members.end(), name) != g.members.end())
+            excl.insert(excl.end(), g.members.begin(), g.members.end());
+    for (const ModelEntry& e : fc_.models) {
+        if (e.name == name || std::find(excl.begin(), excl.end(), e.name) != excl.end()) continue;
+        for (int c : e.cards.empty() ? default_cards() : e.cards)
+            if (std::find(cards.begin(), cards.end(), c) != cards.end()) return false;
+    }
+    return true;
 }
 
 std::vector<size_t> Fleet::exclusive_victims(const Model& m) {
@@ -1703,7 +1724,7 @@ int Fleet::passing_on(const Model& m, const std::map<int, int64_t>& need) {
 
 int Fleet::make_room_waiting(Model& m, const std::map<int, int64_t>& need, std::string* why,
                              const std::function<void()>& commit, int64_t max_ms,
-                             const std::function<bool()>& fallback) {
+                             const std::function<bool()>& fallback, bool settle) {
     const auto t0 = std::chrono::steady_clock::now();
     const auto until = t0 + std::chrono::milliseconds(
         max_ms >= 0 ? std::min<int64_t>(max_ms, fc_.load_timeout_ms) : fc_.load_timeout_ms);
@@ -1718,17 +1739,46 @@ int Fleet::make_room_waiting(Model& m, const std::map<int, int64_t>& need, std::
      * way. A figure still rising is something passing. */
     std::map<int, int64_t> free_was;
     for (auto& [c, n] : need) free_was[c] = free_on(c);
+    /* The fallback (cap on an empty card) and a `settle` commit size the claim by the cards' free
+     * room, so wait until the free figure stops rising for 250 ms before committing or capping. */
+    auto rose = t0 - std::chrono::seconds(1);
+    std::chrono::steady_clock::time_point held{};
+    std::map<int, int64_t> free_last = free_was;
     for (;;) {
         if (stop_here(m)) {
             *why = "its load was cancelled";
             return RAD_E_NOMEM;
         }
         int rc;
+        bool hold = false;
         {
             std::lock_guard<std::recursive_mutex> room(room_mu_);
+            auto look = [&] {
+                const auto now = std::chrono::steady_clock::now();
+                for (auto& [c, f] : free_last) {
+                    const int64_t n = free_on(c);
+                    if (n > f + 16 * kMiB) rose = now;
+                    f = n;
+                }
+                return now;
+            };
+            (void)look();
             rc = make_room(m, need, why);
-            if (rc >= 0 && commit) commit();
-            else if (rc < 0 && fallback && fallback()) rc = RAD_OK;
+            const auto now = look();
+            bool still = max_ms == 0 || g_stop.load() || stop_here(m) ||
+                         now - rose >= std::chrono::milliseconds(250) ||
+                         now + std::chrono::milliseconds(100) > until;
+            if (!still && rc >= 0 && settle) {
+                if (held == std::chrono::steady_clock::time_point{}) held = now;
+                still = now - held >= std::chrono::seconds(2);
+            }
+            if (rc >= 0 && settle && !still) hold = true;
+            else if (rc >= 0 && commit) commit();
+            else if (rc < 0 && fallback && still && fallback()) rc = RAD_OK;
+        }
+        if (hold) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            continue;
         }
         if (rc >= 0 || g_stop.load() || std::chrono::steady_clock::now() > until) return rc;
         for (auto& [c, was] : free_was) {
@@ -1886,6 +1936,7 @@ bool Fleet::unload(Model& m, int64_t drain_ms, const std::string& why) {
     }
     const auto t0 = std::chrono::steady_clock::now();
     RAD_INFO("model %s: unloading: %s", m.entry.name.c_str(), why.c_str());
+    const int64_t held0 = host_held(), avail0 = host_available();
     std::map<int, int64_t> before;
     for (int c : m.cards) before[c] = free_on(c);
     /* What the engine holds on each card is at most its charge less what a park took off, and
@@ -1943,7 +1994,11 @@ bool Fleet::unload(Model& m, int64_t drain_ms, const std::string& why) {
     }
     if (!parked_cards.empty())
         (void)trim_quiet_queues(m, parked_cards, queue_keep_, "unloaded");
-    RAD_INFO("model %s: unloaded in %.2f s", m.entry.name.c_str(), secs_since(t0));
+    /* Available memory that rose by less than the pinned memory let go is host memory the
+     * process still holds outside its own accounting (driver-side buffers, say). */
+    RAD_INFO("model %s: unloaded in %.2f s; host: %.2f GiB pinned let go, %.2f GiB more available",
+             m.entry.name.c_str(), secs_since(t0), (double)(held0 - host_held()) / (1 << 30),
+             (double)(host_available() - avail0) / (1 << 30));
     return true;
 }
 
@@ -2120,23 +2175,40 @@ bool Fleet::host_wait_ahead(const Model& m) {
     return false;
 }
 
-/* Why a load of `m` that pins `need` in all can never start, or empty: the host's figure with all
- * this process pins given back, but what the models it may not take from (pinned, or of higher
- * priority, as in make_host_room) pin or have counted on, less the floor, is short of it. */
-std::string Fleet::never_fits(const Model& m, int64_t need) {
+/* Why a load of `m` that pins `need` in all cannot fit in host RAM, or empty.
+ * With `permanent == nullptr`: only counts pinned models (permanent "unsupported" check).
+ * With `permanent != nullptr`: also checks unpinned higher-priority models so `load_op` fails
+ * immediately with retryable "insufficient_memory" (503) instead of evicting innocent lower-
+ * priority models and stalling for load_timeout_ms. */
+std::string Fleet::never_fits(const Model& m, int64_t need, bool* permanent) {
     std::lock_guard<std::recursive_mutex> room(room_mu_);
     std::lock_guard<std::mutex> lk(mu_);
-    int64_t kept = 0;
-    for (auto& o : models_)
-        if (o.get() != &m &&
-            (o->pinned.load(std::memory_order_acquire) || o->entry.priority > m.entry.priority))
-            kept += std::max(o->engine ? o->engine->host_pinned_bytes() : 0, o->pools_held.load());
-    const int64_t most =
-        host_available() + host_held() - host_reserve_.load() - kept - host_floor_;
-    if (need <= most) return {};
-    return "it pins " + humanb(need) + " of host memory and at most " +
-           humanb(std::max<int64_t>(most, 0)) + " could ever be made free above the host's floor (" +
-           humanb(host_floor_) + ", memory.host-floor-mib)";
+    int64_t kept_pinned = 0, kept_prio = 0;
+    for (auto& o : models_) {
+        if (o.get() == &m) continue;
+        const int64_t held =
+            std::max(o->engine ? o->engine->host_pinned_bytes() : 0, o->pools_held.load());
+        if (o->pinned.load(std::memory_order_acquire)) kept_pinned += held;
+        else if (o->entry.priority > m.entry.priority) kept_prio += held;
+    }
+    const int64_t avail = host_available() + host_held() - host_reserve_.load() - host_floor_;
+    const int64_t most_pinned = avail - kept_pinned;
+    if (need > most_pinned) {
+        if (permanent) *permanent = true;
+        return "it pins " + humanb(need) + " of host memory and at most " +
+               humanb(std::max<int64_t>(most_pinned, 0)) +
+               " could ever be made free above the host's floor (" +
+               humanb(host_floor_) + ", memory.host-floor-mib)";
+    }
+    if (permanent && need > avail - kept_pinned - kept_prio) {
+        *permanent = false;
+        return "it pins " + humanb(need) + " of host memory and only " +
+               humanb(std::max<int64_t>(avail - kept_pinned - kept_prio, 0)) +
+               " is free beside higher-priority models above the host's floor (" +
+               humanb(host_floor_) + ", memory.host-floor-mib)";
+    }
+    if (permanent) *permanent = false;
+    return {};
 }
 
 /* Room to pin `need` during a load. As in the load's first wait, beside another load in flight
@@ -2440,7 +2512,7 @@ int Fleet::grant(Model& m, const VramAsk& ask, VramGrant* grant, std::string* wh
             }
         }
         std::lock_guard<std::mutex> lk(mu_);
-        m.claim = granted;
+        m.claim = claim;
         for (Reservation& r : reserved_)
             if (r.m == &m) {
                 r.owner = m.engine ? m.engine->owner() : 0;
@@ -2448,6 +2520,25 @@ int Fleet::grant(Model& m, const VramAsk& ask, VramGrant* grant, std::string* wh
                 r.claim = granted;
                 r.expert_extra = grant->expert_extra;
             }
+    };
+    /* A model no other model can be beside (cards_to_itself) is granted what it can use, up to
+     * what its cards hold, without raising m.claim for subsequent load planning. */
+    bool may_raise = !cfg.given.count("--gpu-memory-mib") && ask.want > claim &&
+                     !ask.cards.empty() && cards_to_itself(m.entry.name, ask.cards);
+    for (int c : ask.cards)
+        if (dev_integrated(c)) may_raise = false;
+    auto widened = [&]() -> int64_t {
+        if (!may_raise) return claim;
+        trim_spares(ask.cards);
+        int64_t avail = INT64_MAX;
+        for (int c : ask.cards) avail = std::min(avail, room_on(c));
+        const int64_t w = std::min(ask.want, avail - 256 * kMiB);
+        if (w <= claim) return claim;
+        RAD_INFO("model %s: fleet claim raised from %s to %s on card(s) %s (no other model can be "
+                 "on them; it could use %s)",
+                 m.entry.name.c_str(), humanb(claim).c_str(), humanb(w).c_str(),
+                 cards_str(ask.cards).c_str(), humanb(ask.want).c_str());
+        return w;
     };
     /* A model whose one-sequence KV floor (kv_one) pushes its claim past an entire empty card
      * (e.g. an image generator with default max-model-len 33600 on a 32 GiB card) cannot satisfy
@@ -2527,8 +2618,8 @@ int Fleet::grant(Model& m, const VramAsk& ask, VramGrant* grant, std::string* wh
      * before it carries on). */
     Engine* const eng = m.engine.get();
     if (eng) eng->bringup_pause();
-    int wrc = make_room_waiting(m, need, why, [&] { commit_claim(claim); },
-                                m.warm.load() ? 0 : -1, try_empty_card_cap);
+    int wrc = make_room_waiting(m, need, why, [&] { commit_claim(widened()); },
+                                m.warm.load() ? 0 : -1, try_empty_card_cap, may_raise);
     if (wrc < 0 && !g_stop.load() && cards_of(m).size() > ask.cards.size()) {
         /* If another card can now serve this model (either because we just learned a larger real
          * claim than the initial file-size guess, or because a higher-priority/pinned model landed
@@ -3010,9 +3101,10 @@ void Fleet::load_op(Model& m) {
              * Beside a load waiting for host memory it does not start either: two that cannot
              * both fit would wait for each other until both time out. One that could not have the
              * room with every model it may take from unloaded fails at once, evicting nothing. */
-            if (std::string w = never_fits(m, pools); !w.empty()) {
+            bool perm = false;
+            if (std::string w = never_fits(m, pools, &perm); !w.empty()) {
                 room.unlock();
-                fail(m, w, "unsupported");
+                fail(m, w, perm ? "unsupported" : "insufficient_memory");
                 return;
             }
             int64_t free_host = 0;
@@ -3786,7 +3878,7 @@ std::string Fleet::reload() {
              * same lock hold that registers it -- no request can see it registered but unrouted. */
             front_.add(e.name, e.aliases, nf.load_timeout_ms, required, {},
                        e.cfg.control_vector_slots > 0, e.cfg.max_ctx, false, e.capabilities,
-                       e.cfg.lora, e.metadata);
+                       e.cfg.lora, e.metadata, e.request_defaults);
             front_.seed_caps(e.name, caps_cache_.recall(e));
             RAD_INFO("model %s: added", e.name.c_str());
             continue;
@@ -3809,13 +3901,13 @@ std::string Fleet::reload() {
         if (live_eng) live_eng->set_front_aliases(e.aliases);
         front_.update(e.name, e.aliases, nf.load_timeout_ms, required,
                       e.cfg.control_vector_slots > 0, e.cfg.max_ctx, e.capabilities, reconfigured,
-                      e.cfg.lora, e.metadata);
+                      e.cfg.lora, e.metadata, e.request_defaults);
         front_.seed_caps(e.name, caps_cache_.recall(e));
     }
     /* Virtual ids follow the file: (re)register the ones it names, drop the ones it does not. */
     for (const VirtualEntry& v : nf.virtuals) {
         front_.add(v.name, v.aliases, nf.load_timeout_ms, false, v.members, false, 0, v.balance,
-                   {}, {}, v.metadata);
+                   {}, {}, v.metadata, v.request_defaults);
         front_.set_spill(v.name, v.spill);
     }
     for (const VirtualEntry& v : fc_.virtuals)
@@ -4681,7 +4773,7 @@ int Fleet::run() {
         const bool required = e.preloads(fc_.models.size());
         front_.add(e.name, e.aliases, fc_.load_timeout_ms, required, {},
                    e.cfg.control_vector_slots > 0, e.cfg.max_ctx, false, e.capabilities,
-                   e.cfg.lora, e.metadata);
+                   e.cfg.lora, e.metadata, e.request_defaults);
         front_.seed_caps(e.name, caps_cache_.recall(e));
         if (required) preload.push_back(e.name);
     }
@@ -4689,7 +4781,7 @@ int Fleet::run() {
      * too, and a virtual name of its own loads nothing until a request routes through it. */
     for (const VirtualEntry& v : fc_.virtuals) {
         front_.add(v.name, v.aliases, fc_.load_timeout_ms, false, v.members, false, 0, v.balance,
-                   {}, {}, v.metadata);
+                   {}, {}, v.metadata, v.request_defaults);
         front_.set_spill(v.name, v.spill);
     }
     front_.set_demand([this](const std::string& n) { demand(n); });
@@ -4703,13 +4795,19 @@ int Fleet::run() {
     front_.set_metrics([this] { return metrics(); });
     add_routes();
     const std::vector<int> qcards = startup_queue_cards();
-    RAD_INFO("fleet: %zu model(s) on card(s) %s; queue-reserve %d hardware queue(s) (%s of a card, "
-             "offload leaves %d) on card(s) %s; %s",
-             fc_.models.size(), cards_str(cards_).c_str(), queue_reserve_,
-             humanb((int64_t)queue_reserve_ * kQueueBytes).c_str(), queue_keep_,
-             cards_str(qcards).c_str(),
-             preload.empty() ? "each loads when a request first names it"
-                             : (std::to_string(preload.size()) + " load now, the rest on demand").c_str());
+    const std::string load_mode =
+        preload.empty() ? "each loads when a request first names it"
+                        : (std::to_string(preload.size()) + " load now, the rest on demand");
+    if (fc_.models.size() >= 2) {
+        RAD_INFO("fleet: %zu model(s) on card(s) %s; queue-reserve %d hardware queue(s) (%s of a card, "
+                 "offload leaves %d) on card(s) %s; %s",
+                 fc_.models.size(), cards_str(cards_).c_str(), queue_reserve_,
+                 humanb((int64_t)queue_reserve_ * kQueueBytes).c_str(), queue_keep_,
+                 cards_str(qcards).c_str(), load_mode.c_str());
+    } else {
+        RAD_INFO("fleet: %zu model(s) on card(s) %s; %s",
+                 fc_.models.size(), cards_str(cards_).c_str(), load_mode.c_str());
+    }
 
     {
         std::lock_guard<std::recursive_mutex> room(room_mu_);

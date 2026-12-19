@@ -107,12 +107,13 @@ public:
      * into a model passes empty members), in the same lock hold as the registration.
      * `cvec_names`: it has control-vector slots, so a request waking it may name one.
      * `max_model_len`: its configured context, which its card reports while no engine can
-     * (0: not configured, and the card says nothing until the model opens). */
+     * (0: not configured, and the card says nothing until the model opens).
+     * `request_defaults`: a JSON object of request fields (fill_defaults), or empty. */
     void add(const std::string& name, const std::vector<std::string>& aliases, int64_t wait_ms,
              bool required, const std::vector<std::string>& members = {}, bool cvec_names = false,
              int64_t max_model_len = 0, bool balance = false,
              const std::string& declared_caps = {}, const LoraConfig& lora = {},
-             const std::string& metadata = {});
+             const std::string& metadata = {}, const std::string& request_defaults = {});
     /* True for a virtual name (which no fleet command -- load, park, unload, pin, unpin --
      * addresses). */
     bool is_virtual(const std::string& name) const;
@@ -143,6 +144,15 @@ public:
     /* A virtual id's card capabilities: the routed member's, with the limits fits() reads widened
      * to the widest among the members whose cards are known (`members`). */
     static std::string pool_caps(const std::string& routed, const std::vector<std::string>& members);
+    /* A name's request defaults (docs/MULTIMODEL.md, Request Defaults): each field of the JSON
+     * object `defaults` that an image or video request on `path` leaves out or null is set in
+     * place, in the JSON body or as a form field. A request through a virtual id is filled from
+     * the id, then from the member that serves it, so the id's fields win. Fields the endpoint
+     * does not take are skipped: size on an edit, which keeps its picture's size, and each API's
+     * own; a request that names its size, guidance or adapters in another of its fields keeps
+     * them (`width`, `true_cfg_scale`, `target`, <lora:...> tags), and `loras: []` asks for none.
+     * The recommended ranges are the card's alone. */
+    static void fill_defaults(HttpRequest* q, const std::string& path, const std::string& defaults);
     /* Forgets a model (hot reload removed it): requests for it are 404 from now on. Waits for its
      * leases like detach(). */
     void remove(const std::string& name, bool abort_waiters = false);
@@ -150,7 +160,8 @@ public:
     void update(const std::string& name, const std::vector<std::string>& aliases, int64_t wait_ms,
                 bool required, bool cvec_names = false, int64_t max_model_len = 0,
                 const std::string& declared_caps = {}, bool reconfigured = false,
-                const LoraConfig& lora = {}, const std::string& metadata = {});
+                const LoraConfig& lora = {}, const std::string& metadata = {},
+                const std::string& request_defaults = {});
     /* Called when a request needs a Cold or Parked model, or a Failed one past its retry time, and
      * again on every wake-up while the request waits for it. It runs under the Front's lock, so it
      * must not block or call back into the Front; the fleet queues a load. */
@@ -289,6 +300,8 @@ public:
     bool caller_is_operator(const HttpRequest& q) const { return !operator_rule_ || operator_rule_(q); }
 
 private:
+    struct Entry;
+    static State shown(const Entry* e);
     struct Entry {
         std::string              name;
         std::vector<std::string> aliases;
@@ -311,6 +324,7 @@ private:
         }
         LoraConfig               lora;              /* --lora, --lora-dir: listed while not open */
         std::string              metadata;          /* add's metadata */
+        std::string              request_defaults;  /* add's request_defaults */
         uint64_t                 retry_ns = 0;      /* State::Failed: when a request may ask again */
         int64_t                  wait_ms = 0;
         bool                     required = false;
@@ -347,6 +361,9 @@ private:
      * `ask` (none: a request that asks nothing). Null when the pool names nothing the Front can
      * serve. `e` itself when ordinary. */
     Entry* routed_locked(Entry* e, const Ask* ask = nullptr) const;
+    /* fill_defaults from the member a request through a virtual id reached, after the id's own;
+     * not under mu_. */
+    void fill_member_defaults(HttpRequest* q, const std::string& model, const Entry* member);
     /* pool_caps() of a virtual id, from its members' cards as known now; under mu_. */
     std::string pool_caps_locked(const Entry* virt, const Entry* routed) const;
     /* Makes a leased request name the server it reached: `base:adapter` becomes the adapter's

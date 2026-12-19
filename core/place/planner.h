@@ -129,6 +129,9 @@ int access_strength(int access);
  */
 struct SlabClass {
     std::string name;            /* "expert", "layer", "model" plus the byte size */
+    int         kind = 0;        /* 2 expert, 1 layer, 0 model (build_classes) */
+    bool        pooled = false;  /* served from the kind's two-frontier arena on 2-width
+                                  * RAM-tiered MoE models */
     int64_t     stride = 0;      /* bytes per slot, aligned */
     int64_t     n_units = 0;     /* units of this class in the model */
     int64_t     n_slots = 0;     /* resident slots the planner bought in VRAM */

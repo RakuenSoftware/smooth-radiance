@@ -773,6 +773,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         d.pad_positions = 1;
         d.pad_token = (int32_t)rad_meta_geti(meta, "pad_token_id", 151643);
         RAD_ARCH_TRY(rad_declare_generator(b, &d));
+        /* The distilled release at its trained steps without guidance; the base around its 50 at
+         * 4. */
+        if (m.distilled) RAD_ARCH_TRY(rad_gen_recommend(b, 4, 4, 1.0, 1.0));
+        else RAD_ARCH_TRY(rad_gen_recommend(b, 30, 50, 3.0, 5.0));
     }
     rad_note(b, "rank %d/%d: FLUX.2 [klein]%s -- text encoder %d of %lld layers, DiT %zu double + "
                 "%zu single blocks (%lld heads a rank, ff %lld), %s linears",

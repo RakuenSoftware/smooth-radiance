@@ -1698,4 +1698,32 @@ TEST(lora_sidecar_rejects_escaping_symlinks_and_deeply_nested_json) {
     fs::remove(outside, ec);
 }
 
+/* The listing states each adapter's rank, the largest among its modules, from the shapes alone:
+ * a LoRA's down rows, a LoHa's two factor ranks multiplied; a file that is no adapter has none. */
+TEST(the_listing_states_each_adapters_rank) {
+    const std::string dir = new_dir("lora_listing_rank");
+    auto zeros = [](std::vector<int64_t> shape) {
+        int64_t n = 2;
+        for (int64_t d : shape) n *= d;
+        return TW{ "", "BF16", shape, std::vector<uint8_t>((size_t)n, 0) };
+    };
+    auto named = [](TW t, const char* name) { t.name = name; return t; };
+    write_st(dir + "/mixed.safetensors",
+             { named(zeros({ 4, 32 }), "lora_unet_a.lora_down.weight"),
+               named(zeros({ 32, 4 }), "lora_unet_a.lora_up.weight"),
+               named(zeros({ 16, 32 }), "lora_unet_b.lora_down.weight"),
+               named(zeros({ 32, 16 }), "lora_unet_b.lora_up.weight"),
+               named(zeros({ 32, 2 }), "lora_unet_c.hada_w1_a"),
+               named(zeros({ 2, 32 }), "lora_unet_c.hada_w1_b"),
+               named(zeros({ 32, 3 }), "lora_unet_c.hada_w2_a"),
+               named(zeros({ 3, 32 }), "lora_unet_c.hada_w2_b") });
+    { std::ofstream(dir + "/broken.safetensors") << "dummy"; }
+    const Json data = lora::listing(lora::discovered_adapters(dir));
+    REQUIRE_EQ(data.size(), (size_t)2);
+    CHECK_EQ(data[0].value("id", ""), "broken");
+    CHECK(!data[0].contains("rank"));
+    CHECK_EQ(data[1].value("id", ""), "mixed");
+    CHECK_EQ(data[1].value("rank", 0), 16);
+}
+
 RAD_TEST_MAIN()

@@ -1119,9 +1119,9 @@ static int nb_for(long words16, int max_nb) {
  * rows 47.1 at 8 against 44.2 at 4, and 128 rows 143.5 at 16 against 137.9 at 8. The block count
  * moves no byte: every word is folded by one thread in ascending rank order whatever the grid. */
 /* The chained two-shot (r4d_chain.h) where the row resolved with `chain`, for a decode-sized
- * message only (64 rows of an 8192-wide residual): DFlash2's verify-height reductions. */
+ * message only (up to kR4dChainMaxRows=32 rows of an 8192-wide residual). */
 static long ar_chain(const RadArgs* a, long numel) {
-    return RAD_AR_FN(geti_or)(a, "chain", 0) != 0 && numel <= 64L * 8192L ? 1L : 0L;
+    return RAD_AR_FN(geti_or)(a, "chain", 0) != 0 && numel <= 32L * 8192L ? 1L : 0L;
 }
 
 static constexpr long kTsDecodeShard = 43008;   /* 256 rows of 5376 at tp 4 */
@@ -2176,6 +2176,8 @@ static int rad_ar_rmsnorm_quant(const RadArgs* a, RadStream s, bool hi8) {
     if (M * K > wcap) { rows_w = wcap / K; if (rows_w < 1) return RAD_E_SHAPE; }
 #if RAD_AR_EXTENDED
     const int ce = RAD_AR_FN(ar_rmsnorm_quant_fp8_chunk_elems)();
+    const long gate = hi8 ? link_gate(a) : 0L;
+    const long early = (hi8 && !in->host) ? gate : 0L;
 #endif
     for (long r0 = 0; r0 < M; r0 += rows_w) {
         const long long mm = M - r0 < rows_w ? M - r0 : rows_w;
@@ -2186,9 +2188,46 @@ static int rad_ar_rmsnorm_quant(const RadArgs* a, RadStream s, bool hi8) {
                 groups * 4 > in->slot_bytes / 16 + 4096)
                 return RAD_E_SHAPE;
         }
-#endif
+        const long words16 = (long)(mm * K * 2 / 16);
+        const int coded = (hi8 && wire == 0 && (K % 256 == 0))
+                              ? (int)ar_coded(a, in, words16)
+                              : 0;
+        int nbw = nblocks;
+        if (hi8 && cfgv.nblocks <= 0) {
+            if (coded) {
+                /* For n <= 4096 the direct-in-register coded path runs 1 block/WGP across all 32
+                 * WGPs (nb = 32, unlocking S = 16 stages within nbw = 512 with zero WGP imbalance).
+                 * Wider rows keep the 48-block LDS-batched cap. */
+                const int coded_cap = (K <= 4096) ? 32 : RAD_AR_SYM(AR_CODED_NB_CAP);
+                const int nbc = nb_for(words16, coded_cap);
+                nbw = nbc < (int)mm ? nbc : (int)mm;
+            } else if (wire == 0 && !in->host && mm <= 64 &&
+                       (K <= 1024 || (K <= 4096 && (K % 256) == 0))) {
+                /* Cap chained wide-row decode grids at 16 blocks so nb * (K / 256) stays within
+                 * the AQL unbarred occupancy budget through M = 64 while keeping <= 4 rows/block
+                 * in registers. */
+                const int ch_dec = RAD_AR_FN(geti_or)(a, "chain", 0) != 0 ? 1 : 0;
+                const int nb_dec_cap = (ch_dec && mm <= 32 && K > 2048) ? 16 : 32;
+                nbw = (mm <= nb_dec_cap) ? (int)mm : nb_dec_cap;
+            } else {
+                const int nbp = nb_for(words16, in->nb_cap);
+                nbw = nbp < (int)mm ? nbp : (int)mm;
+            }
+            /* Overlapped prefill runs on lane 1 with <= 12 KiB LDS/block; 16 blocks keep the
+             * n=768 latent AR inside the ~790 us shared-expert window while preserving lane-0
+             * GEMM occupancy. */
+            if (RAD_AR_FN(geti_or)(a, "overlap", 0) != 0 && cfgv.nblocks <= 0 && mm > 64 && nbw > 16)
+                nbw = 16;
+            if (nbw > in->max_blocks) nbw = in->max_blocks;
+            if (nbw < 1) nbw = 1;
+        } else {
+            if (nbw > (int)mm) nbw = (int)mm;
+        }
+        const long ew = (r0 + mm < M) ? 0L : early;
+#else
         int nbw = nblocks;
         if (nbw > (int)mm) nbw = (int)mm;
+#endif
         const int e = hi8
             ? RAD_AR_FN(ar_rmsnorm_had_quant_i8g)(
                   in->peer_scratch[0], in->my_scratch,
@@ -2203,7 +2242,8 @@ static int rad_ar_rmsnorm_quant(const RadArgs* a, RadStream s, bool hi8) {
                   (long)(uintptr_t)s, nbw, nthreads, cfgv.drain, cfgv.acq, wire,
 #if RAD_AR_EXTENDED
                   in->locpack, in->slot_bytes / 2, in->my_stage, (int)grp,
-                  RAD_AR_FN(geti_or)(a, "chain", 0) != 0 ? 1 : 0)
+                  RAD_AR_FN(geti_or)(a, "chain", 0) != 0 ? 1 : 0,
+                  ew, ew ? in->gate_ctr : 0L, coded)
 #else
                   in->locpack, in->slot_bytes / 2, (int)grp)
 #endif
@@ -2225,7 +2265,11 @@ static int rad_ar_rmsnorm_quant(const RadArgs* a, RadStream s, bool hi8) {
 #endif
         if (e != 0) return RAD_E_SHAPE;
     }
+#if RAD_AR_EXTENDED
+    return early ? RAD_LINK_ENDED : RAD_OK;
+#else
     return RAD_OK;
+#endif
 }
 
 extern "C" int RAD_AR_FN(rad_ar_rmsnorm_quant_fp8)(const RadArgs* a, RadStream s) {
@@ -2355,6 +2399,14 @@ extern "C" int RAD_AR_FN(rad_ar_rmsnorm)(const RadArgs* a, RadStream s) {
     RAD_AR_FN(cfg_ar)(a, &cfgv);
     int nblocks = cfgv.nblocks > 0 ? cfgv.nblocks : (int)M;
     if (nblocks > (int)M) nblocks = (int)M;
+#if RAD_AR_EXTENDED
+    if (cfgv.nblocks <= 0 && !in->host && M <= 64) {
+        const int ch_dec = RAD_AR_FN(geti_or)(a, "chain", 0) != 0 ? 1 : 0;
+        const int nb_dec_cap = (ch_dec && M <= 32 && K > 2048 && K <= 4096 && (K % 256) == 0) ? 16 : 32;
+        if (nblocks > nb_dec_cap && (K <= 1024 || (K <= 4096 && (K % 256) == 0)))
+            nblocks = nb_dec_cap;
+    }
+#endif
     constexpr int kNbCap = 256;
     if (nblocks > kNbCap) nblocks = kNbCap;
     if (nblocks > in->max_blocks) nblocks = in->max_blocks;

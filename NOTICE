@@ -526,3 +526,28 @@ Parts of the DeepSeek-V4.1-Flash support are ported from mikoskinen/r9700-exact-
 (core/engine_bringup.cpp, tools/rad_sidecar.cpp), and the scheduler's depth-0 and lookup / head
 hybrid drafting (core/sched/draft.cpp, core/sched/scheduler.cpp). The commits each came from are
 named in this repository's history.
+
+Relic-Y2K
+---------
+
+The relicy2k architecture, checkpoint dispatch, IQ8R-V4 recipe and tests are adapted
+from Brilliance (https://github.com/adamczhang/Brilliance), Apache License 2.0.
+The model weights and tokenizer belong to General Reasoning and are distributed separately.
+
+radiance-nemochonk
+------------------
+
+Selected NemoChonk-Nano (mistrallarge5) optimizations are ported or adapted from
+Gostar's radiance-nemochonk fork (https://github.com/constantix/radiance-nemochonk,
+Apache License 2.0): chained layernorm_bf16 and dsa_rebase_cu, MTP BF16 core KV cache
+preservation beside an FP8 trunk, register-resident query tiling in dsa_token_score,
+MXFP4 decode chaining, GDP anchor replay bounds hardening, and wide-residual junction
+fusion designs.
+
+NemoArch
+--------
+
+Selected NemoChonk-Nano (mistrallarge5) optimizations are adapted from Code000-211's
+NemoArch repository (https://github.com/Code000-211/NemoArch, Apache License 2.0):
+SDSA short-context take-all bypass, MTP history-pass KV-only and proposal-only SDSA
+pruning, and adaptive draft depth support for greedy decoding.

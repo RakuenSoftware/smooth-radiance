@@ -10,6 +10,7 @@ Radiance serves multiple models from one process behind one port (`radiance --co
 - **Card ledger (fixed vs. flex memory):**
   - *Fixed* memory is a model's weights, activations and minimum KV floor.
   - *Flex* memory is extra KV cache beyond the floor; the fleet shrinks flex pools before evicting another resident model, allowing multiple smaller models to share a card simultaneously.
+  - A model no other model can share its cards with (every model that may be placed on them is an `exclusive` partner, or none may) loads with the memory it would take alone, as far as the cards have room (not on an integrated GPU); others load with their fixed memory and flex floors and grow from there.
 - **Parking & eviction:** When a requested model needs VRAM held by an idle model, the fleet either **parks** the idle model (moving weights to host RAM or `memory.disk-tier` for fast restore) or **unloads** it.
 - **Fault isolation:** If a worker faults during load or serving, it is marked failed and unloaded while other models continue serving. A request for a model whose load failed is refused with the failure's kind as the error's `code`: `insufficient_memory`, `load_timeout` or `load_failed` as a 503 with `Retry-After`, since asking again may succeed; `weights_unavailable` or `unsupported` as a 500, since it will not until the operator acts. A request whose wait (the load timeout) outlasts an `insufficient_memory` failure's retry window waits it out and asks for the load again rather than being refused. `GET /admin/fleet` shows the same code as the model's `error_code`.
 - **Hot reload:** Send `SIGHUP` or `POST /admin/reload` to re-read `radiance.yaml` (adding/removing models and updating fleet parameters without restarting the front).
@@ -85,7 +86,7 @@ An optional `capabilities:` mapping on a model supplies static fields to `/v1/mo
 
 With `server.capabilities-cache: FILE`, each model's capabilities from its last open are written to that file and describe its cold card after a restart, below a declared `capabilities:` mapping. An entry is used only while the engine's version and the model's configuration, cards and file size and modification time are unchanged, so a model needs one load after it is added or changed, or after an upgrade. Put the file on storage that outlives the process.
 
-A generator that is not open answers `GET /v1/loras` from its configuration without loading: the `.safetensors` files under its `lora-dir` and the adapters `lora:` names. It counts as a generator once its capabilities are known, declared or from an earlier open; adapters loaded or unloaded at runtime show once it opens. A generator with adapters states `loras: true` on its card, with `max_loras`, the adapter combinations it holds at once, and `max_lora_rank`, the rank each is sized for (a combination above it is truncated).
+A generator that is not open answers `GET /v1/loras` from its configuration without loading: the `.safetensors` files under its `lora-dir` and the adapters `lora:` names. It counts as a generator once its capabilities are known, declared or from an earlier open; adapters loaded or unloaded at runtime show once it opens. A generator with adapters states `loras: true` on its card, with `max_loras`, the adapter combinations it holds at once, and `max_lora_rank`, the rank each is sized for (a combination above it is truncated). Each adapter in `GET /v1/loras` states its `rank`, the largest among its modules, read from the file's tensor shapes.
 
 A `<stem>.metadata.json` beside an adapter's `<stem>.safetensors`, the file ComfyUI-Lora-Manager keeps, appears untouched as that adapter's `metadata` in `GET /v1/loras`, open or not, for example `{"id": "style/ink", "object": "lora", "metadata": {...}}`. Radiance does not read its keys. The file is read on each listing; one that is missing, over 1 MiB or not a JSON object leaves `metadata` out, and the last two are logged.
 
@@ -115,6 +116,21 @@ A `<stem>.metadata.json` beside an adapter's `<stem>.safetensors`, the file Comf
   ```
   When spare VRAM is available on a card, resident models grow their flex KV and `expert_tiered` expert slabs up to their ceilings (`max-tokens` / `max-mib`). When another model needs room to load or a higher-priority model claims memory, the fleet shrinks flex pools back toward their floors (`min-tokens` / `min-mib`) before parking or unloading any resident model.
 - **Model Metadata (`metadata:`):** A mapping of your own keys on a model or virtual id, with any YAML values (scalars, lists, mappings). Its `/v1/models` cards, and its aliases' cards, carry it as a top-level `metadata` object, cold, parked or resident alike, so a client can keep display names and hints in the fleet file. Radiance never reads it, a change applies on reload without touching the engine, and it cannot be a default.
+- **Request Defaults (`request-defaults:`):** Image and video request fields a request naming a model or virtual id gets when it leaves them out or sends null: `num_inference_steps`, `guidance_scale`, `size` (`WxH`), `loras` (a list of `{name, weight}`), `rebalance`, `latent_upscale` and `upscale_refine_steps`. A field the request names wins, in any of its spellings (`width` and `height`, `true_cfg_scale`, a video's `target`, `<lora:...>` tags); `loras: []` asks for no adapters. An edit keeps its picture's size, refine steps apply only to an upscaled video, and a field the endpoint does not take is not added; the model still checks each value. A virtual id's defaults lie over its member's, so a virtual id over one model is a variant of it that loads nothing more. Cards show the defaults as `request_defaults`, and the capabilities they change (`image_default_steps`, `image_default_size`, `image_default_guidance`, `image_negative_prompt`, `video_default_steps`, `video_default_size`, `video_upscale_refine_steps`) follow them. Two more keys change only the card: `recommended_steps` and `recommended_guidance`, each `[lowest, highest]`, replace the ranges the model's plugin recommends (`image_recommended_steps`, `image_recommended_guidance` and the `video_` pair), for a fine-tune trained to other settings than its base. Keys are checked when the file loads, and `/admin/reload` applies a change without touching the engine; they cannot be a default.
+  ```yaml
+  models:
+    qwen-image:
+      model: /models/qwen-image.rad
+      request-defaults: {num_inference_steps: 30, guidance_scale: 4, size: 1328x1328}
+    qwen-image-fast:                   # the same resident model, with a step-distilled adapter
+      pool: [qwen-image]
+      request-defaults:
+        loras: [{name: distill-8step, weight: 1}]
+        num_inference_steps: 8
+        guidance_scale: 1
+        recommended_steps: [6, 8]
+        recommended_guidance: [1, 1]
+  ```
 
 ### Pool Routing
 

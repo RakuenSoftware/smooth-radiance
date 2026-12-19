@@ -216,6 +216,17 @@ int Ctx::ensure_weight_table(uint64_t key, rad_weight first, int64_t n, size_t* 
         }
     }
     std::memset(t.host, 0, (size_t)n * sizeof(void*));
+    /* The device array is uploaded whole at the op's first issue. Until then it holds nulls, not
+     * what its block held before (rad_dev_alloc does not clear; after a reload that can be an
+     * earlier context's pointers into the same pools): the expert prefetch reads every table a
+     * weight is in, an op's that has not been issued included (xp_unit_slot). */
+    if (rad_memset_async(t.dev, 0, arr, cur_stream()) < 0) {
+        if (!t.carved) {
+            rad_dev_free(t.host, RAD_MEM_HOST_PINNED);
+            rad_dev_free(t.dev,  RAD_MEM_DEVICE);
+        }
+        return RAD_E_DEVICE;
+    }
     t.pend.reserve((size_t)n);
     *slot_out = wtabs_.size();
     if (wmemb_head_.size() < program_->weights.size())

@@ -95,7 +95,8 @@ TEST(ernie55_declares_43_layers_iq8r_trunk_mxfp4_experts_replicated_kv_and_head_
         CHECK_EQ(count_op(b, "mla_attn_sparse"), world == 3 ? 12 : 6);
         CHECK_EQ(count_op(b, "dsa_token_score"), 6);
         CHECK_EQ(count_op(b, "dsa_token_select"), 6);
-        CHECK_EQ(count_op(b, "situ_mul"), 42); /* 42 routed MXFP4 (dense + 42 shared fused) */
+        CHECK_EQ(count_op(b, "situ_mul"), 0); /* dense + 42 shared + 42 routed MXFP4 all fused */
+        CHECK_EQ(count_op(b, "gated_quant_fp8"), 42);
         CHECK_EQ(count_op(b, "gated_had_quant_i8g"), 43);
         CHECK_EQ(count_op(b, "router_ernie_topk"), 42);
         CHECK_EQ(count_op(b, "multimax"), 1);
@@ -136,9 +137,10 @@ TEST(ernie55_declares_43_layers_iq8r_trunk_mxfp4_experts_replicated_kv_and_head_
                      count_op(b, "gate_had_quant_i8g"),
                  80 + want_ghq);
         CHECK_EQ(count_op(b, "gate_had_quant_i8g"), want_ghq);
-        CHECK_EQ(count_op(b, "quant_act_fp8"), 84);
+        CHECK_EQ(count_op(b, "quant_act_fp8"), 42);
+        CHECK_EQ(count_op(b, "gated_quant_fp8"), 42);
         for (const RecOp& o : b.ops) {
-            if (o.op == "quant_act_fp8") {
+            if (o.op == "quant_act_fp8" || o.op == "gated_quant_fp8") {
                 CHECK_EQ(pint(&o, "group"), 32);
                 CHECK_EQ(pint(&o, "ue8m0"), 1);
             }
@@ -248,7 +250,7 @@ TEST(ernie55_declares_and_runs_block_fp8_trunk) {
                     } else if (dt == "i8a8h") {
                         ++n_i8a8h;
                     }
-                } else if (o.op == "quant_act_fp8") {
+                } else if (o.op == "quant_act_fp8" || o.op == "gated_quant_fp8") {
                     CHECK_EQ(pint(&o, "ue8m0"), 1);
                     const int64_t grp = pint(&o, "group");
                     if (grp == 128) ++n_q128;

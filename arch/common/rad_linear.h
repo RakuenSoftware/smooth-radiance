@@ -25,6 +25,7 @@
 #define RAD_LINEAR_H
 
 #include "rad_arch.h"
+#include "rad_calib_rows.h"
 #include "rad_ggml.h"
 
 #include <cstring>
@@ -620,8 +621,8 @@ inline void NormQuant::step_plain(RadCtx* c, int64_t T, int64_t r0, int64_t rows
 
     RAD_ISSUE_N(c, op, rows, brow_slice(src, r0, rows, n),
                 res ? brow_slice(res, r0, rows, n) : RAD_NONE, RAD_W(w),
-                brow_slice(a.q, r0, rows, n),
-                brow_slice(a.s, r0, rows, n / RAD_SCALE_GROUP),
+                brow_slice(hi8 ? a.q8 : a.q, r0, rows, n),
+                brow_slice(hi8 ? a.s8 : a.s, r0, rows, n / (hi8 ? a.g8 : (int64_t)RAD_SCALE_GROUP)),
                 brow_slice(a.x, r0, rows, n));
 }
 
@@ -723,8 +724,22 @@ struct GateQuant {
     rad_op op_q = 0;
     /* act "relu2" (Nemotron-H's ungated experts): `gate_up` is one part, n wide, and `op` is
      * act_mul's relu over it twice, relu(x)^2 into the bf16 plane, which `op_q` quantises (rotated
-     * for a rotated weight). No fused form yet: the plane is written either way. */
+     * for a rotated weight). No fused form yet: the plane is written either way.
+     *
+     * With `limit` > 0 the ungated product is Mistral's tanh-clamped one instead (NemoChonk's
+     * routed, shared and dense feed-forwards; the MistralLarge5 specification):
+     * `relu2_clamped`, max(limit tanh(x / limit), 0)^2, a single-operand op (`relu2_unary`). */
     bool   ungated = false;
+    bool   relu2_unary = false;
+    /* Set before declare, with "relu2" and a limit: round the clamp to the plane's dtype before
+     * squaring (`relu2_clamped`'s `round`), the routed-expert reference (per the reference MoE).
+     * Off: f32 throughout and one rounding, the dense/shared-expert kernel (ML5/mlp.py:17-35). */
+    bool   relu2_round = false;
+    /* Optional 1-element i32 active-row count (e.g., eoff[ne] on expert-parallel MoE) read by
+     * relu2_clamped_quant_fp8 to skip empty routed tail slots. Set before declare. */
+    rad_buf active_rows_buf = 0;
+    int64_t active_rows_off = 0;
+    bool    clamped_fp8 = false;
 
     /* Set before declare: the product in bf16 alone, as for bf16 linears, for a consumer that
      * quantises its input itself (an int8 linear's op_q). */
@@ -760,11 +775,12 @@ inline int GateQuant::declare(RadBuilder* b, const Geom& g, rad_buf gate_up, con
     bf16 = g.w_bf16 || silu_only;
     clipped = limit > 0;
     clamped_fused = false;
+    clamped_fp8 = false;
     if (!std::isfinite(limit) || limit < 0) return RAD_E_INVAL;
     ungated = std::strcmp(act_name, "relu2") == 0;
     situ = std::strcmp(act_name, "situ") == 0;
     if (situ) {
-        if (!gate_up || !a.x || n <= 0 || clipped || rot || (a.q8_fed && a.ue8m0) ||
+        if (!gate_up || (want_x && !a.x) || n <= 0 || clipped || rot || (a.q8_fed && a.ue8m0) ||
             !(situ_beta > 0) || !(situ_linear_beta > 0) || (!bf16 && (!a.cq() || !a.cs()))) {
             fprintf(stderr, "radiance: a SiTU gate is situ_mul over [gate|up] into the bf16 plane, "
                             "then an activation quantiser; unclamped, unrotated E4M3, positive "
@@ -782,11 +798,33 @@ inline int GateQuant::declare(RadBuilder* b, const Geom& g, rad_buf gate_up, con
                                        RAD_F64("up_cap", situ_linear_beta)),
                             RAD_NOWEIGHTS);
             if (op) {
+                if (want_x && !a.x) return RAD_E_INVAL;
                 const rad_buf wr[3] = { a.cq(), a.cs(), a.x };
                 rad_op_reads(b, op, &gate_up, 1);
                 rad_op_writes(b, op, wr, want_x ? 3 : 2);
                 return RAD_OK;
             }
+        }
+        if (!bf16 && !a.q8_fed && a.cg() == 32 && rad_op_declared(b, "gated_quant_fp8")) {
+            op_q = 0;
+            const RadParam ps[8] = {
+                RAD_RANGE("M", 1, rows), RAD_INT("n", n), RAD_INT("group", a.cg()),
+                RAD_STR("dtype", g.dtype), RAD_STR("act", "situ"),
+                RAD_F64("gate_cap", situ_beta), RAD_F64("up_cap", situ_linear_beta),
+                RAD_INT("ue8m0", 1),
+            };
+            op = rad_decl_op_optional(b, "gated_quant_fp8", ps, a.ue8m0 ? 8 : 7, RAD_NOWEIGHTS);
+            if (op) {
+                if (want_x && !a.x) return RAD_E_INVAL;
+                const rad_buf wr[3] = { a.cq(), a.cs(), a.x };
+                rad_op_reads(b, op, &gate_up, 1);
+                rad_op_writes(b, op, wr, want_x ? 3 : 2);
+                return RAD_OK;
+            }
+        }
+        if (!a.x) {
+            fprintf(stderr, "radiance: a SiTU gate requires a.x without gated_had_quant_i8g\n");
+            return RAD_E_INVAL;
         }
         want_x = true;
         op = rw(b, RAD_OP(b, "situ_mul",
@@ -812,28 +850,69 @@ inline int GateQuant::declare(RadBuilder* b, const Geom& g, rad_buf gate_up, con
         return op_q ? RAD_OK : RAD_E_INVAL;
     }
     if (ungated) {
-        if (!gate_up || !a.x || n <= 0 || clipped || (!bf16 && (!a.cq() || !a.cs())) ||
-            (rot && a.q8_fed))
+        /* A clamp is the tanh-clamped form; `step` and `alpha` are SwiGLU's and mean nothing here. */
+        if (!gate_up || (want_x && !a.x) || n <= 0 || step || alpha != 0.0 ||
+            (!bf16 && (!a.cq() || !a.cs())) || (rot && a.q8_fed))
             return RAD_E_INVAL;
         const int64_t rows = max_rows > 0 ? max_rows : g.max_tok;
+        if (clipped && !bf16 && !rot && !a.q8_fed && a.ue8m0 && a.cg() == 32 && (n & 31) == 0 &&
+            rad_op_declared(b, "relu2_clamped_quant_fp8")) {
+            op = RAD_OP(b, "relu2_clamped_quant_fp8",
+                        RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", n),
+                                   RAD_F64("limit", limit), RAD_INT("round", relu2_round ? 1 : 0),
+                                   RAD_INT("group", a.cg()), RAD_INT("ue8m0", 1),
+                                   RAD_STR("dtype", g.dtype)),
+                        RAD_NOWEIGHTS);
+            if (op) {
+                const rad_buf rd[2] = { gate_up, active_rows_buf };
+                const rad_buf wr[3] = { a.cq(), a.cs(), a.x };
+                rad_op_reads(b, op, rd, active_rows_buf ? 2 : 1);
+                rad_op_writes(b, op, wr, want_x ? 3 : 2);
+                clamped_fused = true;
+                clamped_fp8 = true;
+                return RAD_OK;
+            }
+        }
+        if (clipped && !bf16 && !rot && a.q8_fed && a.q8_rot && a.cg() == 128 && (n & 127) == 0 &&
+            rad_op_declared(b, "relu2_clamped_had_quant_i8g")) {
+            op = RAD_OP(b, "relu2_clamped_had_quant_i8g",
+                        RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", n),
+                                   RAD_F64("limit", limit), RAD_INT("round", relu2_round ? 1 : 0),
+                                   RAD_INT("group", a.cg()), RAD_STR("dtype", g.dtype)),
+                        RAD_NOWEIGHTS);
+            if (op) {
+                const rad_buf wr[3] = { a.cq(), a.cs(), a.x };
+                rad_op_reads(b, op, &gate_up, 1);
+                rad_op_writes(b, op, wr, want_x ? 3 : 2);
+                clamped_fused = true;
+                clamped_fp8 = false;
+                return RAD_OK;
+            }
+        }
+        if (!a.x) return RAD_E_INVAL;
         want_x = true;
-        op = rw(b, RAD_OP(b, "act_mul",
-                   RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", n), RAD_STR("act", "relu"),
-                              RAD_STR("dtype", g.dtype)),
-                   RAD_NOWEIGHTS),
-               { gate_up }, { a.x });
+        relu2_unary = clipped;
+        const RadParam pc[5] = { RAD_RANGE("M", 1, rows), RAD_INT("n", n),
+                                 RAD_F64("limit", limit), RAD_STR("dtype", g.dtype),
+                                 RAD_INT("round", 1) };
+        op = clipped
+            ? rw(b, rad_decl_op(b, "relu2_clamped", pc, relu2_round ? 5 : 4, RAD_NOWEIGHTS),
+                 { gate_up }, { a.x })
+            : rw(b, RAD_OP(b, "act_mul",
+                     RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", n), RAD_STR("act", "relu"),
+                                RAD_STR("dtype", g.dtype)),
+                     RAD_NOWEIGHTS),
+                 { gate_up }, { a.x });
         if (!op) return RAD_E_INVAL;
         if (bf16) return RAD_OK;
         /* Fed rotated int8 (ActQ::q8_rot: a rotated down projection under an int8 routed
-         * arm), had_quant_act_i8g at the pair's group. */
+         * arm), had_quant_act_i8g at the pair's group. E4M3 under E8M0 scales (ActQ::ue8m0, an
+         * MXFP4 expert's per-32 activation) takes quant_act_fp8's ue8m0 form. */
         const char* qn = rot ? "had_quant_act_fp8"
                        : a.q8_fed ? (a.q8_rot ? "had_quant_act_i8g" : "quant_act_i8g")
                                   : "quant_act_fp8";
-        op_q = rw(b, RAD_OP(b, qn,
-                     RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", n),
-                                RAD_INT("group", a.cg()), RAD_STR("dtype", g.dtype)),
-                     RAD_NOWEIGHTS),
-                 { a.x }, { a.cq(), a.cs() });
+        op_q = decl_quant_act_ex(b, qn, rows, n, a.cg(), g.dtype,
+                                 a.ue8m0 && !rot && !a.q8_fed, a.x, a.cq(), a.cs());
         return op_q ? RAD_OK : RAD_E_INVAL;
     }
     if (clipped) {
@@ -859,6 +938,7 @@ inline int GateQuant::declare(RadBuilder* b, const Geom& g, rad_buf gate_up, con
                 rad_op_reads(b, op, &gate_up, 1);
                 rad_op_writes(b, op, wr, want_x ? 3 : 2);
                 clamped_fused = true;
+                clamped_fp8 = false;
                 return RAD_OK;
             }
         }
@@ -877,6 +957,7 @@ inline int GateQuant::declare(RadBuilder* b, const Geom& g, rad_buf gate_up, con
                 rad_op_reads(b, op, &gate_up, 1);
                 rad_op_writes(b, op, wr, want_x ? 3 : 2);
                 clamped_fused = true;
+                clamped_fp8 = false;
                 return RAD_OK;
             }
         }
@@ -966,12 +1047,31 @@ inline void GateQuant::step(RadCtx* c, rad_buf gate_up, int64_t T, int64_t r0,
                                int64_t rows) const {
     if (rows <= 0) rows = T - r0;
     if (ungated) {
-        RAD_ISSUE_N(c, op, rows, brow_slice(gate_up, r0, rows, n), brow_slice(gate_up, r0, rows, n),
-                    brow_slice(a.x, r0, rows, n));
+        if (clamped_fused) {
+            if (clamped_fp8) {
+                RAD_ISSUE_N(c, op, rows, brow_slice(gate_up, r0, rows, n),
+                            brow_slice(a.cq(), r0, rows, n),
+                            brow_slice(a.cs(), r0, rows, n / a.cg()),
+                            want_x ? brow_slice(a.x, r0, rows, n) : RAD_NONE,
+                            active_rows_buf ? brow_slice(active_rows_buf, active_rows_off, 1, 1)
+                                            : RAD_NONE);
+            } else {
+                RAD_ISSUE_N(c, op, rows, brow_slice(gate_up, r0, rows, n),
+                            brow_slice(a.cq(), r0, rows, n),
+                            brow_slice(a.cs(), r0, rows, n / a.cg()),
+                            want_x ? brow_slice(a.x, r0, rows, n) : RAD_NONE);
+            }
+            return;
+        }
+        if (relu2_unary)
+            RAD_ISSUE_N(c, op, rows, brow_slice(gate_up, r0, rows, n), brow_slice(a.x, r0, rows, n));
+        else
+            RAD_ISSUE_N(c, op, rows, brow_slice(gate_up, r0, rows, n),
+                        brow_slice(gate_up, r0, rows, n), brow_slice(a.x, r0, rows, n));
         if (op_q)
             RAD_ISSUE_N(c, op_q, rows, brow_slice(a.x, r0, rows, n),
                         brow_slice(a.cq(), r0, rows, n),
-                        brow_slice(a.cs(), r0, rows, n / RAD_SCALE_GROUP));
+                        brow_slice(a.cs(), r0, rows, n / a.cg()));
         return;
     }
     if (clamped_fused) {
@@ -2368,10 +2468,13 @@ struct CalibTap {
     rad_op  op = 0;
     int64_t K = 0;
     mutable bool zeroed = false;   /* step() is const to the plugins' step functions */
+    /* RADIANCE_CALIB_ROWS: the row sample of this input, beside the Gram (rad_calib_rows.h). */
+    mutable CalibRows rows;
 
     int declare(RadBuilder* b, Names& nm, int64_t max_tok, const char* name, rad_buf a, int64_t k) {
         K = k;
         zeroed = false;
+        rows = CalibRows{};
         h = decl_b(b, nm.f("%s.gram", name), RAD_F32, { k, k }, RAD_BUF_PERSIST);
         if (!h) return RAD_E_INVAL;
         op = rw(b, RAD_OP(b, "gram_accum",
@@ -2395,12 +2498,26 @@ struct CalibTap {
     }
     void step(RadCtx* c, rad_buf a, int64_t T, bool live) const {
         if (!op || !live || !ensure_zeroed(c)) return;
+        rows.offer_bf16(c, a, 0, T, K, K);
         RAD_ISSUE_N(c, op, T, brows(a, T), RAD_NONE, brows(h, K));
     }
     /* The rows [first, first + n) only: the routed arm issues row chunks, not whole buffers. */
     void step_rows(RadCtx* c, rad_buf a, int64_t first, int64_t n, int64_t pitch, bool live) const {
         if (!op || !live || !ensure_zeroed(c)) return;
+        rows.offer_bf16(c, a, first, n, K, pitch);
         RAD_ISSUE_N(c, op, n, brow_slice(a, first, n, pitch), RAD_NONE, brows(h, K));
+    }
+    /* The row sample's file, written where the plugin writes this tap's Gram and under the same
+     * stem (`rows.r<rank>.<stem>.bin` beside `gram.r<rank>.<stem>.bin`: the plugin calls this with
+     * the stem it just gave calib_write(), once per stem when one input has several Grams, and a
+     * column-split input's stem ends `.part`, so its file holds this rank's columns only). A tap
+     * that kept no rows writes nothing. `last` false keeps the sample for the next stem of the same
+     * input; the last write lets go of it. */
+    bool write_rows(RadCtx* c, const char* dir, const char* stem, bool last = true,
+                    uint32_t domain = 0) const {
+        const bool ok = rows.write(dir, stem, rad_rank(c), domain);
+        if (last) rows.release();
+        return ok;
     }
 };
 

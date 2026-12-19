@@ -235,6 +235,11 @@ struct IPrefixCache {
         *off_device = 0;
         return lookup(r, nullptr, nullptr);
     }
+    /* Read-only, and unlike probe() it also sees entries whose VRAM copy has been given up to the
+     * host tier. Used before encoding to decide whether media rows are already covered. */
+    virtual CacheHit probe_cached(const Request& r, const HitCap* cap) const {
+        return lookup(r, nullptr, cap);
+    }
     virtual const std::vector<int32_t>& cached_groups() const = 0;
     /* The drafter's refill window (Scheduler::init): retention keeps a snapshot that deep below a
      * session's tip, so a refill-capped hit has one to end on (PrefixCache::set_drafter_floor). */
@@ -622,6 +627,12 @@ struct PCBinding final : IPrefixCache {
         *off_device = restore_fn
             ? (int64_t)m->restorable_from(r.prompt, mm_).size() * m->block_size() : 0;
         return h;
+    }
+    CacheHit probe_cached(const Request& r, const HitCap* cap) const override {
+        media_keys(r, &mm_, salt_id);
+        /* Read-only, including host-only entries: restore() would bring them back before the
+         * admission's lookup(), so media coverage may count them. */
+        return m->probe_hit(r.prompt, mm_, cap, /*include_host=*/true);
     }
 
     /* Installed by the engine when the idle tiers are on; empty otherwise. */

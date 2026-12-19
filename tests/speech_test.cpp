@@ -470,6 +470,53 @@ TEST(the_voice_library_lists_its_voices) {
     CHECK_EQ(t.get("/v1/audio/voices").status, 501);
 }
 
+/* An audio model's card states what it makes, its longest audio, its instructions, its voices and
+ * references, and its formats: a music model that needs instructions, then a speech model that
+ * clones from a library and names its own voices. */
+TEST(an_audio_models_card_states_what_a_request_may_carry) {
+    auto caps = [](Speech& s) {
+        const HttpResponse r = s.f->get("/v1/models");
+        CHECK_EQ(r.status, 200);
+        return json::parse(r.body, nullptr, false)["data"][0]["capabilities"];
+    };
+    Speech m;
+    m.gen.inf.kind = "music";
+    json c = caps(m);
+    CHECK_EQ(c["audio_generation"], true);
+    CHECK_EQ(c["audio_kind"], "music");
+    CHECK_EQ(c["audio_max_seconds"], 4.0);
+    CHECK_EQ(c["audio_instructions"], true);
+    CHECK_EQ(c["audio_instructions_required"], true);
+    CHECK_EQ(c["audio_voice"], false);
+    CHECK_EQ(c["audio_voice_library"], false);
+    CHECK_EQ(c["audio_max_references"], 0);
+    CHECK(c["audio_response_formats"] == json::array({ "wav", "pcm" }));
+
+    radtest::TempDir dir("voices", false, true);
+    REQUIRE(dir.ok());
+    Speech s(dir.path);
+    cloning_model(&s.gen.inf);
+    s.gen.inf.kind = "speech";
+    s.gen.inf.frame_rate_num = 25;
+    s.gen.inf.frame_rate_den = 2;
+    c = caps(s);
+    CHECK_EQ(c["audio_kind"], "speech");
+    CHECK_EQ(c["audio_max_seconds"], 8.0);
+    CHECK_EQ(c["audio_instructions"], true);
+    CHECK_EQ(c["audio_instructions_required"], false);
+    CHECK_EQ(c["audio_voice"], true);
+    CHECK_EQ(c["audio_voice_library"], true);
+    CHECK_EQ(c["audio_max_references"], 2);
+
+    Speech n;
+    n.gen.inf.tmpl.clear();
+    n.gen.inf.tmpl_plain = "<s>{input}";
+    c = caps(n);
+    CHECK(!c.contains("audio_kind"));
+    CHECK_EQ(c["audio_instructions"], false);
+    CHECK_EQ(c["audio_instructions_required"], false);
+}
+
 /* {ref_text} and {ref_audio}: each reference's transcript a segment of its own where the one
  * stands, every clip's frames (rows of token 0, numbered in order) where the other does.
  * Reference transcripts parse special tokens only when input_special is set, and one-branch

@@ -8,6 +8,8 @@
  *      corpus file), so no Python is needed here.
  *   3. Time both encoders (MB/s), and re-tokenising a growing conversation with and without the
  *      segment cache, as when an agent re-sends its whole history every turn.
+ *   4. With --roundtrip, decode the ids (special tokens rendered) and compare with the text, for a
+ *      tokenizer with no normaliser, such as a byte-level BPE (tools/tekken_to_hf.py output).
  *
  * Exits non-zero on any difference, so it can gate a change.
  */
@@ -37,6 +39,7 @@ void usage() {
         "                  (little-endian int32, encode(text, add_special_tokens=False))\n"
         "  --no-ref        skip the reference encoder, which is slow\n"
         "  --user          encode with parse_special off: a control token's spelling is text\n"
+        "  --roundtrip     check decode(encode(text)) == text (no normaliser in the vocab)\n"
         "  --turns N       turns in the multi-turn measurement (default 40, 0 skips it)\n"
         "  --repeat N      timing repeats, best taken (default 3)\n"
         "  --context N     ids shown either side of a difference (default 6)\n"
@@ -122,7 +125,7 @@ std::vector<std::string> conversation(const Vocab& v, const std::string& text, i
 
 int main(int argc, char** argv) {
     std::string hf_dir;
-    bool ref = true, parse_special = true;
+    bool ref = true, parse_special = true, roundtrip = false;
     int turns = 40, repeat = 3, ctx = 6;
     std::vector<std::string> args;
     for (int i = 1; i < argc; ++i) {
@@ -138,6 +141,7 @@ int main(int argc, char** argv) {
         else if (a == "--hf-dir")  hf_dir = next();
         else if (a == "--no-ref")  ref = false;
         else if (a == "--user")    parse_special = false;
+        else if (a == "--roundtrip") roundtrip = true;
         else if (a == "--turns")
             turns = (int)rad_flag_int("rad-tokcheck", "--turns", next(), 0, INT32_MAX);
         else if (a == "--repeat")
@@ -201,6 +205,19 @@ int main(int argc, char** argv) {
         total_bytes += text.size();
         total_new += best;
         total_ids += ids.size();
+
+        if (roundtrip) {
+            const std::string back = tok.decode(ids, /*render_special=*/true);
+            if (back == text) {
+                std::printf("    round trip identical\n");
+            } else {
+                size_t i = 0;
+                while (i < back.size() && i < text.size() && back[i] == text[i]) ++i;
+                std::printf("    round trip DIFFERENT at byte %zu (decoded %zu bytes, text %zu)\n",
+                            i, back.size(), text.size());
+                ++bad;
+            }
+        }
 
         if (ref) {
             std::vector<int32_t> rids;

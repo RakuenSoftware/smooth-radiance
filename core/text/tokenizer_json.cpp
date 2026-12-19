@@ -16,6 +16,7 @@
 #include "util/json.h"
 #include "rad_internal.h"
 
+#include <algorithm>
 #include <cstring>
 #include <new>
 
@@ -153,6 +154,25 @@ bool read_id(const json& v, uint64_t limit, int32_t* out) {
 constexpr std::string_view kDigitGroups3Pn = "\\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N}))";
 constexpr std::string_view kDigitGroups3D  = "\\d{1,3}(?=(?:\\d{3})*(?!\\d))";
 
+/* Whether `a` is exactly `cls` repeated at least once: `cls`, `cls+`, `cls{n}` or `cls{n,m}` /
+ * `cls{n,}` with n >= 1. Such an alternative matches only a non-empty run of `cls`, starting at
+ * one. */
+bool digit_run_only(std::string_view a, std::string_view cls) {
+    if (a.substr(0, cls.size()) != cls) return false;
+    std::string_view q = a.substr(cls.size());
+    if (q.empty() || q == "+") return true;
+    if (q.size() < 3 || q.front() != '{' || q.back() != '}') return false;
+    q = q.substr(1, q.size() - 2);
+    const size_t comma = q.find(',');
+    const std::string_view lo = q.substr(0, comma);
+    const std::string_view hi = comma == std::string_view::npos ? std::string_view() : q.substr(comma + 1);
+    auto digits = [](std::string_view d) {
+        return !d.empty() && std::all_of(d.begin(), d.end(), [](char c) { return c >= '0' && c <= '9'; });
+    };
+    if (!digits(lo) || lo.find_first_not_of('0') == std::string_view::npos) return false;  /* n >= 1 */
+    return hi.empty() || digits(hi);
+}
+
 /* Top-level alternatives of `pat`, split at the `|`s outside any group and any character
  * class (a class runs to its unescaped `]; a POSIX class's `[:...:]` closes one bracket early
  * and leaves exactly its final `]` outside, which no splitter cares about). When one or more
@@ -187,8 +207,19 @@ bool strip_digit_groups3(const std::string& pat, std::string* rest) {
     alts.push_back(std::move(cur));
     std::string out;
     size_t found = 0;
+    std::string_view cls;   /* the rule's digit class once it has been seen: \p{N} or \d */
     for (const std::string& a : alts) {
-        if (a == kDigitGroups3Pn || a == kDigitGroups3D) { ++found; continue; }
+        if (a == kDigitGroups3Pn || a == kDigitGroups3D) {
+            ++found;
+            cls = a == kDigitGroups3Pn ? std::string_view("\\p{N}") : std::string_view("\\d");
+            continue;
+        }
+        /* An alternative after the rule that can only match a run of the rule's own digit class
+         * never matches: the rule matches at every digit, and leftmost-first takes it first.
+         * Mistral's Tekken v15 pattern carries one (`...(?!\p{N}))|\p{N}{1,2}|...`). Kept, it
+         * would be a remaining alternative that matches digits, which the step's cut assumes
+         * there is none of; dropped, the split is the same. */
+        if (!cls.empty() && digit_run_only(a, cls)) continue;
         if (!out.empty()) out += '|';
         out += a;
     }

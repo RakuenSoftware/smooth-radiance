@@ -128,6 +128,8 @@ struct RouteSlot {
     /* Whether the drain has taken this bank. A bank recycled while this is false is an exact
      * count of one lost histogram. */
     bool       credited[kRouteBanks] = {};
+    /* Non-zero when every report into this bank came from a pure prefill pass. */
+    uint8_t    prefill[kRouteBanks]  = {};
     int        reported   = -1;      /* the last step this layer reported at all */
 };
 
@@ -373,7 +375,9 @@ public:
      * device ranges and unit strides. Where there is nothing to do it stays off and the three
      * calls are no-ops. */
     void xp_open(const uint64_t* lo, const uint64_t* hi, const uint64_t* stride, int n);
+    void xp_update_pools(const uint64_t* lo, const uint64_t* hi, const uint64_t* stride, int n);
     void xp_close();
+    bool xp_on() const { return xp_ != nullptr; }
     /* The CPU tail (cputail.h): host-pool experts computed on the CPU at decode. ct_open at
      * bringup under RADIANCE_CPU_TAIL=1, after placement has made its pinned pools. ct_post
      * returns 1 when it issued its kernel, and the block must then issue ct_merge. */
@@ -408,6 +412,8 @@ public:
     int               last_histogram_step(int layer, int bank) const;
     /* Reports into that bank: 1 normally, n_spec for a draft head. See RouteSlot::reports. */
     int               last_histogram_reports(int layer, int bank) const;
+    /* True when every report into that bank came from a pure prefill pass. */
+    bool              last_histogram_prefill(int layer, int bank) const;
     /* Histograms the ring lost: banks recycled for a later step while still uncredited, i.e. the
      * ring is shallower than the host's run-ahead. Another pass of the same step reporting into
      * its bank is not a loss (it counts in `reports`). */

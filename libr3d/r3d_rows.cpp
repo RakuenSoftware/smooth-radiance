@@ -1213,11 +1213,35 @@ static const RadConstraint cAttnDecodeH256Gqa2Bf16[] = {
         C_EQ("head_dim", HD), C_EQ("gqa", G), C_EQ("block_size", 16), C_GE("causal", 0),           \
         C_GE("window", WMIN), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", KV),                       \
     };
+R3D_WIN_C(cWinH128G8Bf16, 128, 8, "bf16", 1)
+R3D_WIN_C(cWinH128G8I8, 128, 8, "i8", 0)
 R3D_WIN_C(cWinH256G2Bf16, 256, 2, "bf16", 0)
 R3D_WIN_C(cWinH256G2I8, 256, 2, "i8", 0)
 R3D_WIN_C(cWinH512G8Bf16, 512, 8, "bf16", 0)
 R3D_WIN_C(cWinH512G8I8, 512, 8, "i8", 0)
 #undef R3D_WIN_C
+
+/* attn_paged_rel (Inkling 2's attention, r3dh_attn_rel.hip): head_dim 128 at gqa 1, 2, 3, 4 and
+ * 8, bf16 or int8 cache, any window (0 is full) and causal or not. One entry per cache form picks
+ * the kernel per launch: the WMMA prefill, the packed WMMA verify, the split-KV decode, or the
+ * generic kernel for the shapes the others do not take. */
+#define R3D_REL_C(NAME, G, KV, ...)                                                                \
+    static const RadConstraint NAME[] = {                                                          \
+        C_EQ("head_dim", 128), C_EQ("gqa", G), C_EQ("block_size", 16), C_GE("causal", 0),          \
+        C_GE("window", 0), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", KV),                          \
+        __VA_ARGS__                                                                               \
+    };
+R3D_REL_C(cRelG1Bf16, 1, "bf16") R3D_REL_C(cRelG1I8, 1, "i8")
+R3D_REL_C(cRelG2Bf16, 2, "bf16") R3D_REL_C(cRelG2I8, 2, "i8")
+R3D_REL_C(cRelG3Bf16, 3, "bf16") R3D_REL_C(cRelG3I8, 3, "i8")
+/* The dispatcher reads the band's upper bound for ragged Q. A block drafter's verify (block 8) has
+ * at most eight query rows per sequence, so its columns fit the packed kernel even when total rows
+ * do not. */
+R3D_REL_C(cRelG3ShortBf16, 3, "bf16", C_LE("q_len", 8))
+R3D_REL_C(cRelG3ShortI8, 3, "i8", C_LE("q_len", 8))
+R3D_REL_C(cRelG4Bf16, 4, "bf16") R3D_REL_C(cRelG4I8, 4, "i8")
+R3D_REL_C(cRelG8Bf16, 8, "bf16") R3D_REL_C(cRelG8I8, 8, "i8")
+#undef R3D_REL_C
 /* attn_paged_qrow_tree: the window rows' geometry, causal only (a tree mask is defined on a causal
  * row) and one verify block at most (q_len * gqa <= 64). */
 static const RadConstraint cWinTreeH256G2Bf16[] = {
@@ -1347,8 +1371,8 @@ static const RadConstraint cSampleCand[]  = { C_GE("n_cand", 1), C_LE("n_cand", 
 static const RadConstraint cGemmQW2A8[]  = { C_IN("dtype", "w2a8"), C_EQ("group", R3D_FP8_BLOCK),
                                              C_GE("M", 1), C_LE("M", 16), C_DIV("K", 128),
                                              C_GE("N", 1) };
-/* libhalo's skinny w2a8 row (r3dh_gemm_w2a8_nt.hip): the fragment-order grid, any M up to the shim's bound. Capped at 64 rows so the tiled row keeps the prefill-sized heights. */
-static const RadConstraint cGemmW2A8Halo[] = { C_DIV("K", 128), C_DIV("N", 16), C_EQ("group", R3D_FP8_BLOCK), C_IN("dtype", "w2a8"), C_GE("M", 1), C_LE("M", 64) };
+/* libhalo's skinny w2a8 row (r3dh_gemm_w2a8_nt.hip): the fragment-order grid, any M up to the shim's bound. */
+static const RadConstraint cGemmW2A8Halo[] = { C_DIV("K", 128), C_DIV("N", 16), C_EQ("group", R3D_FP8_BLOCK), C_IN("dtype", "w2a8"), C_GE("M", 1) };
 
 /* The packed-code grids at the heights gemm_nt_q_w2a8_m16 declines. The grid is the container's --
  * one scale and one zero per `group` of codes on a {1, group} plane -- so `group` is the block, and
@@ -1428,6 +1452,11 @@ static const RadConstraint cAttnDenseH80[] = {
 static const RadConstraint cAttnDenseH96[] = {
     C_EQ("head_dim", 96), C_EQ("gqa", 1), C_IN("dtype", "bf16"),
 };
+/* head_dim 160 without GQA: Cohere Transcribe 2's conformer, eight heads of 160 over a 1280-wide
+ * encoder. The kernel is libhalo's (halo_attn_dense_bf16.hip), which compiles that width now. */
+static const RadConstraint cAttnDenseH160[] = {
+    C_EQ("head_dim", 160), C_EQ("gqa", 1), C_IN("dtype", "bf16"),
+};
 /* Sequences of 32 rows or fewer stay on libgeneric's small kernel. */
 static const RadConstraint cAttnDenseH256G1[] = {
     C_EQ("head_dim", 256), C_EQ("gqa", 1), C_GE("max_seqlen", 33), C_IN("dtype", "bf16"),
@@ -1453,6 +1482,9 @@ static const RadConstraint cAttnDenseH512G8[] = {
 static const RadConstraint cAttnDenseH384[] = {
     C_EQ("head_dim", 384), C_EQ("gqa", 1), C_EQ("causal", 0), C_IN("dtype", "bf16"),
 };
+/* The dense lattice's remaining (head_dim, gqa) pairs, halo_attn_dense_bf16.hip's and
+ * halo_attn_gen.hip's wide kernel (the kernels are the same
+ * units libr3d already compiles for the h80/h128/h384 rows). */
 static const RadConstraint cAttnDenseH512[] = {
     C_EQ("head_dim", 512), C_EQ("gqa", 1), C_EQ("causal", 0), C_IN("dtype", "bf16"),
 };
@@ -1802,6 +1834,26 @@ static const RadConstraint cHaloArLnHadQuantI8[] = {
     C_P2P,
 };
 
+/* Inkling 2's drafter-side fusions (r3d_inkling.hip, ported from libr4d): the controller's bands
+ * and the two clip+norm+store fusions', as libr4d states them. */
+static const RadConstraint cLoopCtl[] = {
+    C_GE("M", 1), C_LE("M", 16), C_GE("n", 1), C_LE("n", 8192),
+    C_GE("rank", 1), C_LE("rank", 256), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cLoopCtlBlend[] = {
+    C_GE("n", 1), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cKvClipNormStoreBf16[] = {
+    C_GE("block_size", 1), C_DIV("head_dim", 4), C_LE("head_dim", 256),
+    C_IN("kv_dtype", "bf16"),
+};
+static const RadConstraint cKvClipNormStoreI8[] = {
+    C_GE("block_size", 1), C_DIV("head_dim", 4), C_LE("head_dim", 256),
+    C_IN("kv_dtype", "i8"),
+};
+static const RadConstraint cQrL2Clip[] = {
+    C_GE("nq", 1), C_GE("gq", 1), C_GE("nr", 1), C_GE("gr", 1), C_IN("dtype", "bf16"),
+};
 extern "C" {
 int  halo_rad_ar_init(const RadParam*, int, int rank, int world, void** out);
 void halo_rad_ar_fini(void*);
@@ -1900,6 +1952,11 @@ ROW_DEV_NOTUNE("attn_dense_h96_bf16", "attn_dense", "attn",
     "head_dim 96, multi-head (no GQA), q/k/v/o at their own token pitches",
     "bf16 operands, f32 accumulation",
     R3D_PRIO_ONLY, cAttnDenseH96, halo_rad_attn_dense),
+ROW_DEV_NOTUNE("attn_dense_h160_bf16", "attn_dense", "attn",
+    "dense attention over cu_seqlens, causal or bidirectional (halo_attn_dense_bf16.hip)",
+    "head_dim 160, multi-head (no GQA), q/k/v/o at their own token pitches",
+    "bf16 operands, f32 accumulation",
+    R3D_PRIO_ONLY, cAttnDenseH160, halo_rad_attn_dense),
 
 ROW_DEV_NOTUNE("attn_dense_h256_bf16", "attn_dense", "attn",
     "dense attention over cu_seqlens, causal or bidirectional (halo_attn_dense_bf16.hip)",
@@ -2605,7 +2662,7 @@ ROW_DEV_NOTUNE("attn_prefill_h128_gqa8_wmma_bf16", "attn_paged", "attn",
     "single-sequence causal WMMA prefill with online softmax and batch fallback",
     "head_dim 128, gqa 8, block 16, full context, q_len >= 64",
     "bf16 q, kv and out, bf16 QK and f16 PV on the matrix path",
-    R3D_PRIO_ATTN_PREFILL + 5, cAttnPrefillH128G8Wmma, r3dh_rad_attn_window_h128_gqa8_bf16,
+    R3D_PRIO_ATTN_PREFILL + 5, cAttnPrefillH128G8Wmma, r3dh_rad_attn_prefill_h128_gqa8_bf16,
     nullptr, nullptr, nullptr, r3d_shape_attn_paged),
 
 ROW_DEV_NOTUNE("attn_paged_bf16_prefill", "attn_paged", "attn",
@@ -2880,6 +2937,8 @@ ROW_DEV_NOTUNE("attn_qrow_decode_h256_gqa2_bf16kv", "attn_paged_qrow", "attn",
   nullptr, nullptr, r3dh_rad_attn_window_h##HD##_gqa##G##_##KVS,                                   \
   r3dh_rad_attn_window_h##HD##_scratch,                                                             \
   nullptr, nullptr, SH },
+R3D_WIN_ROW(128, 8, bf16kv, bf16, cWinH128G8Bf16, "bf16", r3d_shape_attn_paged)
+R3D_WIN_ROW(128, 8, i8kv, i8, cWinH128G8I8, "int8 (an f16 scale of K and of V per token and head)", r3d_shape_attn_paged_i8)
 R3D_WIN_ROW(256, 2, bf16kv, bf16, cWinH256G2Bf16, "bf16", r3d_shape_attn_paged)
 R3D_WIN_ROW(256, 2, i8kv, i8, cWinH256G2I8, "int8 (an f16 scale of K and of V per token and head)", r3d_shape_attn_paged_i8)
 R3D_WIN_ROW(512, 8, bf16kv, bf16, cWinH512G8Bf16, "bf16", r3d_shape_attn_paged)
@@ -2899,6 +2958,32 @@ ROW_DEV_NOTUNE("attn_qrow_tree_h256_gqa2_bf16kv", "attn_paged_qrow_tree", "attn"
     "bf16 query (any row pitch), bf16 kv cache, i32 spec_parent, bf16 out, f32 partials",
     R3D_PRIO_ONLY, cWinTreeH256G2Bf16, r3dh_rad_attn_window_tree_h256_gqa2_bf16, r3dh_rad_attn_window_h256_scratch, nullptr, nullptr, r3d_shape_attn_paged_tree),
 
+
+/* attn_paged_rel rows: the short gqa 3 pair first, as libr4d orders them -- a block drafter's
+ * verify (q_len <= 8) is banded tighter than the plain gqa 3 row. */
+#define R3D_REL_ROW(G, KVN, KVS, C, KVDOC)                                                        \
+{ "attn_rel_h128_gqa" #G "_" #KVN, "attn_paged_rel", "attn",                                      \
+  "paged attention with a relative-position bias and a sink logit per row; a workgroup a (row, "  \
+  "head) pair, one thread a dimension",                                                            \
+  "head_dim 128, " #G " queries per kv head, paged block 16, any q_len, varlen, any window",      \
+  "bf16 query, bf16 r, rel_proj and sinks, " KVDOC " kv cache, bf16 out, f32 math",               \
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,                                                               \
+  ROW(C), NOTUNE,                                                                                  \
+  nullptr, nullptr, r3dh_rad_attn_rel_h128_##KVS, r3dh_rad_attn_rel_scratch, nullptr, nullptr,    \
+  r3d_shape_attn_paged_rel, nullptr, nullptr, RAD_KERNEL_CAP_DYNAMIC_PREFILL_SPLIT },
+R3D_REL_ROW(3, bf16kv_short, bf16kv, cRelG3ShortBf16, "bf16")
+R3D_REL_ROW(3, i8kv_short, i8kv, cRelG3ShortI8, "int8 (an f16 scale of K and of V per token and head)")
+R3D_REL_ROW(1, bf16kv, bf16kv, cRelG1Bf16, "bf16")
+R3D_REL_ROW(1, i8kv, i8kv, cRelG1I8, "int8 (an f16 scale of K and of V per token and head)")
+R3D_REL_ROW(2, bf16kv, bf16kv, cRelG2Bf16, "bf16")
+R3D_REL_ROW(2, i8kv, i8kv, cRelG2I8, "int8 (an f16 scale of K and of V per token and head)")
+R3D_REL_ROW(3, bf16kv, bf16kv, cRelG3Bf16, "bf16")
+R3D_REL_ROW(3, i8kv, i8kv, cRelG3I8, "int8 (an f16 scale of K and of V per token and head)")
+R3D_REL_ROW(4, bf16kv, bf16kv, cRelG4Bf16, "bf16")
+R3D_REL_ROW(4, i8kv, i8kv, cRelG4I8, "int8 (an f16 scale of K and of V per token and head)")
+R3D_REL_ROW(8, bf16kv, bf16kv, cRelG8Bf16, "bf16")
+R3D_REL_ROW(8, i8kv, i8kv, cRelG8I8, "int8 (an f16 scale of K and of V per token and head)")
+#undef R3D_REL_ROW
 ROW_DEV_NOTUNE("attn_prefill_h256_gqa6_bf16kv", "attn_paged", "attn",
     D_5,
     "head_dim 256, 6 queries per kv head, paged block 16, varlen",
@@ -3475,6 +3560,47 @@ ROW_DEV("ar_gather_hc_write_4rank", "ar_gather_hc_write", "norm",
     "bf16 throughout; the gather's sums and narrows are moe_gather's (round-to-nearest-even, the shared arm's product rounded before the add), the sum in fp32 in ascending rank order and rounded to bf16 exactly as the four-rank exact all-reduce stores it, and the write in hc_write's arithmetic over that bf16 value -- byte-identical to the three kernels it replaces",
     R3D_PRIO_ONLY, cHaloArGatherHcWrite4, ROW(tHaloAr), nullptr, halo_rad_ar_hc_wide_init, halo_rad_ar_fini, halo_rad_ar_gather_hc_write_4rank, halo_rad_ar_gather_hc_write_scratch, nullptr, nullptr, nullptr, nullptr, r3d_fuse_ar_gather_hc_write),
 
+/* ------------------------------------------------------------------ r3d_inkling.hip
+ *
+ * Inkling 2's drafter-side fusions, ported from libr4d (r4d_inkling.hip) for RDNA3. The kernels
+ * are libr4d's arithmetic over the library's own wave sums, so a row's bytes do not depend on
+ * the plugin; the chain tag keeps libr4d's spelling for the engine's chained dispatch.
+ */
+ROW_DEV_NOTUNE("loop_ctl_bf16", "loop_ctl", "elem",
+    "Inkling 2 fused controller: two weightless RMS norms, down projection into f32 scratch, gain and forget projections, tanh and gated blend",
+    "M <= 16, n <= 8192, rank <= 256; two chained launches",
+    "bf16 x, msg, w_down, w_gain, w_forget and y",
+    R3D_PRIO_ONLY, cLoopCtl, r3d_rad_loop_ctl, r3d_rad_loop_ctl_scratch, nullptr, nullptr, r3d_shape_loop_ctl),
+
+ROW_DEV_NOTUNE("loop_ctl_blend_bf16", "loop_ctl_blend", "elem",
+    "Inkling 2 controller elementwise tail: (1 - tanh(fp)) * x + tanh(gp) * msg",
+    "any M and n",
+    "bf16 x, msg, gp, fp and y",
+    R3D_PRIO_ONLY, cLoopCtlBlend, r3d_rad_loop_ctl_blend, nullptr, nullptr, nullptr, r3d_shape_loop_ctl_blend),
+
+ROW_DEV_NOTUNE("plane_copy_bf16", "plane_copy", "elem",
+    "copy ref->shape[0] rows of width n from src to dst across [M, n] and [1, MT, n] planes",
+    "any M and n; 16-byte vectorised when n and pitches are multiples of 8",
+    "bf16 src, ref and dst",
+    R3D_PRIO_ONLY, cLoopCtlBlend, r3d_rad_plane_copy, nullptr, nullptr, nullptr, r3d_shape_plane_copy),
+
+ROW_DEV_NOTUNE("kv_clip_norm_store_bf16", "kv_clip_norm_store", "attn",
+    "Inkling 2 fused K L2 clip + V weightless RMS norm + paged bf16 KV cache scatter, 1 wave/head",
+    "head_dim <= 256 and a multiple of 4; negative or out-of-range slots are skipped",
+    "bf16 k, v and kv_cache; i32 slot_mapping",
+    R3D_PRIO_ONLY, cKvClipNormStoreBf16, r3d_rad_kv_clip_norm_store, nullptr, nullptr, nullptr, r3d_shape_kv_clip_norm_store),
+
+ROW_DEV_NOTUNE("kv_clip_norm_store_i8", "kv_clip_norm_store", "attn",
+    "Inkling 2 fused K L2 clip + V weightless RMS norm + paged int8 KV cache scatter, 1 wave/head",
+    "head_dim <= 256 and a multiple of 4; negative or out-of-range slots are skipped",
+    "bf16 k and v; int8 kv_cache with per-head f16 scales; i32 slot_mapping",
+    R3D_PRIO_ONLY, cKvClipNormStoreI8, r3d_rad_kv_clip_norm_store, nullptr, nullptr, nullptr, r3d_shape_kv_clip_norm_store),
+
+ROW_DEV_NOTUNE("qr_l2_clip_bf16", "qr_l2_clip", "elem",
+    "Inkling 2 fused Q and R per-group L2 clip with optional position tau, one wave per group",
+    "gq dividing nq, gr dividing nr; optional position tau applied equally to both Q and R",
+    "bf16 xq, wq, xr, wr, yq and yr; optional i32 positions",
+    R3D_PRIO_ONLY, cQrL2Clip, r3d_rad_qr_l2_clip, nullptr, nullptr, nullptr, r3d_shape_qr_l2_clip),
 };
 #undef ROW_DEV_NOTUNE
 #undef ROW_DEV

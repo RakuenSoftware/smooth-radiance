@@ -91,6 +91,9 @@ struct Delta {
     std::function<void(const float* X, int64_t l, float* Y)> apply, apply_t;
 };
 
+/* The most rank a module's delta can have (Delta::rank_bound), from its tensors' shapes alone. */
+int64_t rank_bound(const FileModule& m);
+
 /* The delta of one module at strength `w`. RAD_E_SHAPE / RAD_E_DTYPE / RAD_E_FORMAT name the
  * tensor. */
 int module_delta(const FileModule& m, double w, Delta* out, std::string* err);

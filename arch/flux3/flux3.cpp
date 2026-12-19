@@ -788,6 +788,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         d.pad_token = (int32_t)rad_meta_geti(meta, "pad_token_id",
                                             rad_meta_geti(meta, "text_config.pad_token_id", 151643));
         RAD_ARCH_TRY(rad_declare_generator(b, &d));
+        /* The distilled release at its trained steps without guidance; the base around its 50 at
+         * 3.5. */
+        if (m.flow_map) RAD_ARCH_TRY(rad_gen_recommend(b, 16, 16, 1.0, 1.0));
+        else RAD_ARCH_TRY(rad_gen_recommend(b, 30, 50, 2.5, 5.0));
     }
     rad_note(b, "rank %d/%d: FLUX.3 [klein]%s -- text encoder %d of %lld layers, DiT %zu x 3 early "
                 "+ %zu joint blocks (%lld heads a rank, ff %lld), %s linears",

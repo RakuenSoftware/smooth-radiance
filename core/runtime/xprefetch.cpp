@@ -131,7 +131,7 @@ void Ctx::xp_open(const uint64_t* lo, const uint64_t* hi, const uint64_t* stride
     auto x = std::make_unique<XpState>();
     x->device = device_;
     for (int i = 0; i < n && x->pools.n < kXpMaxPools; ++i) {
-        if (stride[i] == 0 || stride[i] > kXpMaxUnit || hi[i] <= lo[i]) continue;
+        if (stride[i] == 0 || stride[i] > kXpMaxUnit || hi[i] < lo[i]) continue;
         x->pools.lo[x->pools.n] = lo[i];
         x->pools.hi[x->pools.n] = hi[i];
         x->pools.stride[x->pools.n] = stride[i];
@@ -147,7 +147,7 @@ void Ctx::xp_open(const uint64_t* lo, const uint64_t* hi, const uint64_t* stride
     x->nrec   = (int32_t*)rad_dev_alloc(4 * kXpGroups, RAD_MEM_DEVICE);
     x->stats  = (XpStats*)rad_dev_alloc((int64_t)sizeof(XpStats), RAD_MEM_DEVICE);
     x->logits = (float*)rad_dev_alloc(4 * (int64_t)kXpGroups * kXpMaxRows * kXpMaxNe, RAD_MEM_DEVICE);
-    x->maps   = (void**)rad_dev_alloc(nl * kXpMaxNe * kXpParts * (int64_t)sizeof(void*), RAD_MEM_DEVICE);
+    x->maps   = (void**)rad_dev_alloc(nl * kXpMaxNe * kXpEnts * (int64_t)sizeof(void*), RAD_MEM_DEVICE);
     x->places = (int32_t*)rad_dev_alloc(nl * kXpMaxNe * 4, RAD_MEM_DEVICE);
     x->box    = (XpBox*)rad_dev_alloc((int64_t)sizeof(XpBox) * kXpGroups, RAD_MEM_HOST_PINNED);
     x->done   = (uint32_t*)rad_dev_alloc(4 * kXpGroups, RAD_MEM_HOST_PINNED);
@@ -181,6 +181,19 @@ void Ctx::xp_open(const uint64_t* lo, const uint64_t* hi, const uint64_t* stride
     RAD_INFO("rank %d: expert prefetch on: %d copies a routed layer by DMA, ring %s", rank_, kXpSlots,
              humanb(ring).c_str());
     xp_ = std::move(x);
+}
+
+void Ctx::xp_update_pools(const uint64_t* lo, const uint64_t* hi, const uint64_t* stride, int n) {
+    if (!xp_) return;
+    XpPools p{};
+    for (int i = 0; i < n && p.n < kXpMaxPools; ++i) {
+        if (stride[i] == 0 || stride[i] > xp_->slot || hi[i] < lo[i]) continue;
+        p.lo[p.n] = lo[i];
+        p.hi[p.n] = hi[i];
+        p.stride[p.n] = stride[i];
+        ++p.n;
+    }
+    xp_->pools = p;
 }
 
 void Ctx::xp_close() {
@@ -289,31 +302,37 @@ void Ctx::xp_serve(XpState& x) {
     }
 }
 
-/* Builds the layer's expert -> table-entry map; false until all its tables are bound. An expert
- * whose weights are not each in exactly one table is left out. */
+/* Builds the layer's expert -> table-entry map; false until all its tables are bound. A weight is
+ * reached through every table that holds it (two ops may read one run: MoeQ's moe_gemm_q and the
+ * fused moe_gemm_q_gated each have a table of the routed gate_up), so the map keeps each of those
+ * entries and the step redirects them all. An expert with a weight in no table, or in more than
+ * kXpTabs, is left out. */
 bool Ctx::xp_bind(XpLayer& L, int layer) {
     const RadPrefetchNext& nx = L.next;
-    std::vector<void**> hm((size_t)kXpMaxNe * kXpParts, nullptr);
+    std::vector<void**> hm((size_t)kXpMaxNe * kXpEnts, nullptr);
     std::vector<int32_t> hp((size_t)kXpMaxNe, -1);
     for (int64_t e = 0; e < nx.n_expert; ++e) {
-        void** ent[kXpParts] = {};
+        void** ent[kXpEnts] = {};
         bool usable = true;
         for (int64_t k = 0; k < nx.n_parts && usable; ++k) {
             const rad_weight w = nx.parts[e * nx.n_parts + k];
             if (!w) continue;
             if ((size_t)w >= wmemb_head_.size() || wmemb_head_[w] < 0) { usable = false; break; }
-            const WMemb& m = wmemb_[(size_t)wmemb_head_[w]];
-            if (m.next >= 0) { usable = false; break; }
-            const WeightTable& t = wtabs_[(size_t)m.slot];
-            if (!t.dev) return false;
-            ent[k] = (void**)t.dev + m.entry;
+            int a = 0;
+            for (int32_t mi = wmemb_head_[w]; mi >= 0; mi = wmemb_[(size_t)mi].next) {
+                if (a == kXpTabs) { usable = false; break; }
+                const WMemb& m = wmemb_[(size_t)mi];
+                const WeightTable& t = wtabs_[(size_t)m.slot];
+                if (!t.dev) return false;
+                ent[k * kXpTabs + a++] = (void**)t.dev + m.entry;
+            }
         }
         if (usable)
-            for (int k = 0; k < kXpParts; ++k) hm[(size_t)(e * kXpParts + k)] = ent[k];
+            for (int k = 0; k < kXpEnts; ++k) hm[(size_t)(e * kXpEnts + k)] = ent[k];
         hp[(size_t)e] = nx.count_at ? nx.count_at[e] : (int32_t)e;
     }
     XpState& x = *xp_;
-    void** map = x.maps + (size_t)layer * kXpMaxNe * kXpParts;
+    void** map = x.maps + (size_t)layer * kXpMaxNe * kXpEnts;
     int32_t* place = x.places + (size_t)layer * kXpMaxNe;
     /* Runs once per layer at first issue, so this host wait is off the step path. */
     if (rad_memcpy_async(map, hm.data(), (int64_t)hm.size() * (int64_t)sizeof(void*), stream_) < 0 ||

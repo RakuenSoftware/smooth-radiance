@@ -293,7 +293,7 @@ request's total output allowance cannot also hold the reasoning close and an ans
   {"type": "text", "text": "Summarise the second section."}
 ]}
 ```
-Each page becomes a header (`--- report.pdf, page 3 of 12 ---`), a picture of the page for a model that takes images, and the page's text, as the hosted APIs give a PDF to their models. The picture is drawn to a token budget (`document-page-tokens`; a part's `detail: "low"|"high"` changes it), not at a resolution. The PDF is read by `rad-pdf` (pdfium) in a process of its own with memory, CPU and time limits, so a broken or hostile file fails its own request only. Pages render deterministically and the prefix cache keys a picture by its pixels, so a conversation that sends the same file every turn reuses its prefix; the read itself is cached by content (`document-cache-mib`). A text file (by its type or name, valid UTF-8) becomes one text part under its name. Scanned pages have no text layer: the picture carries them. Fonts a PDF does not embed are drawn with pdfium's built-in fallbacks, so a CJK document without embedded fonts may draw poorly while its text still reads.
+Each page becomes a header (`--- report.pdf, page 3 of 12 ---`), a picture of the page for a model that takes images, and the page's text, as the hosted APIs give a PDF to their models. The picture is drawn to a token budget (`document-page-tokens`; a part's `detail: "low"|"high"` changes it), not at a resolution. The PDF is read by `rad-pdf` (pdfium) in a process of its own with memory, CPU and time limits, so a broken or hostile file fails its own request only. Pages render deterministically and the prefix cache keys a picture by its pixels, so a conversation that sends the same file every turn reuses its prefix; the read itself is cached by content (`document-cache-mib`). A text file (by its type or name, valid UTF-8) becomes one text part under its name. Scanned pages have no text layer: the picture carries them. Fonts a PDF does not embed are drawn with pdfium's built-in fallbacks, so a CJK document without embedded fonts may draw poorly while its text still reads. A chat model that reads files states `documents: true` on its card.
 
 **Image generation:**
 ```sh
@@ -322,6 +322,15 @@ curl -s localhost:8000/v1/images/edits -F model=imagesr -F image=@in.png -F scal
   | python3 -c 'import sys,json,base64; open("out.png","wb").write(base64.b64decode(json.load(sys.stdin)["data"][0]["b64_json"]))'
 ```
 
+**Subject masks:** a mask model (U^2-Net or IS-Net) answers `/v1/images/mask` with a grey PNG of the
+picture's size, white where its subject is; `background=transparent` returns the picture with the
+mask as its alpha instead. The picture is sent as for an edit; `output_format` is png (default) or
+webp, and jpeg for a plain mask. Its card states `image_mask`.
+```sh
+curl -s localhost:8000/v1/images/mask -F model=u2netp -F image=@in.png -F background=transparent \
+  | python3 -c 'import sys,json,base64; open("out.png","wb").write(base64.b64decode(json.load(sys.stdin)["data"][0]["b64_json"]))'
+```
+
 **Speech / Music (`/v1/audio/speech`) & ASR (`/v1/audio/transcriptions`):**
 ```sh
 curl -s localhost:8000/v1/audio/speech -H 'Content-Type: application/json' \
@@ -329,6 +338,11 @@ curl -s localhost:8000/v1/audio/speech -H 'Content-Type: application/json' \
 
 curl -s localhost:8000/v1/audio/transcriptions \
   -F model=qwen3-asr -F file=@speech.wav
+
+# Word timestamps, on a model whose encoder times them (Cohere Transcribe 2)
+curl -s localhost:8000/v1/audio/transcriptions \
+  -F model=cohere-transcribe-2 -F file=@speech.wav -F 'timestamp_granularities[]=word' \
+  -F response_format=verbose_json | jq '.words[:3]'
 ```
 
 A model that reads a passage best a few clauses at a time (Ming-3.0-TTS) declares a piece size: a
@@ -336,6 +350,13 @@ longer `input` is cut at its clauses into pieces of at most that many words (a C
 as one), each generated in turn and returned or streamed as one response; a voice described by
 `instructions` is held across the pieces. `"split_granularity"` overrides the cut per request:
 `"none"` keeps the input whole, `"sentence"` or `"clause"` picks where it may be cut.
+
+An audio model's card states what a request may carry: `audio_kind` (`"speech"`, or `"music"`
+whose `input` is the lyrics), `audio_max_seconds` (the longest `duration`, a piece's on a model
+that cuts its input; without one the model ends the audio itself), `audio_instructions` and
+`audio_instructions_required`, `audio_voice` (a `voice` names one of the model's own),
+`audio_voice_library` (`GET /v1/audio/voices` lists voices for it), `audio_max_references` and
+`audio_response_formats`.
 
 **Voice library:** a model that clones a voice can serve one from `voice-dir`. The layout is
 audio.cpp's, so one folder serves both:

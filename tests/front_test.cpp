@@ -16,6 +16,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <filesystem>
+#include <map>
 #include <fstream>
 #include <ctime>
 #include <algorithm>
@@ -1891,6 +1892,144 @@ TEST(a_pool_card_states_the_widest_lora_slots_and_rank) {
     CHECK_EQ(c.value("max_lora_rank", 0), 128);
     CHECK(!json::parse(Front::pool_caps(few, { few, R"({"loras":true})" })).contains("max_loras"));
     CHECK(!json::parse(Front::pool_caps(none, { none })).contains("max_loras"));
+}
+
+/* Request defaults fill what an image or video request leaves out or sends null, in a JSON body
+ * or as form fields; what the request names wins, under any of its spellings, and a field the
+ * endpoint does not take stays out. */
+TEST(request_defaults_fill_what_a_request_leaves_out) {
+    const std::string d = R"({"num_inference_steps":4,"guidance_scale":1.0,"size":"768x1024",)"
+                          R"("loras":[{"name":"fast","weight":0.8}],"rebalance":"balanced",)"
+                          R"("latent_upscale":2.0,"upscale_refine_steps":3})";
+    auto filled = [&](const char* path, const std::string& body) {
+        HttpRequest q;
+        q.method = "POST";
+        q.path = path;
+        q.body = body;
+        Front::fill_defaults(&q, path, d);
+        return json::parse(q.body, nullptr, false);
+    };
+    json b = filled("/v1/images/generations", R"({"model":"m","prompt":"x","guidance_scale":null})");
+    CHECK_EQ(b.value("num_inference_steps", 0), 4);
+    CHECK_EQ(b.value("guidance_scale", 0.0), 1.0);
+    CHECK_EQ(b.value("size", ""), "768x1024");
+    CHECK_EQ(b["loras"][0].value("name", ""), "fast");
+    CHECK_EQ(b.value("rebalance", ""), "balanced");
+    CHECK(!b.contains("latent_upscale"));
+    CHECK(!b.contains("upscale_refine_steps"));
+
+    b = filled("/v1/images/generations",
+               R"({"prompt":"x <lora:mine>","num_inference_steps":20,"true_cfg_scale":4,"width":512,"height":512})");
+    CHECK_EQ(b.value("num_inference_steps", 0), 20);
+    CHECK(!b.contains("guidance_scale"));
+    CHECK(!b.contains("size"));
+    CHECK(!b.contains("loras"));
+    CHECK_EQ(filled("/v1/images/generations", R"({"prompt":"x","loras":[]})")["loras"].size(), 0u);
+    b = filled("/v1/images/edits", R"({"prompt":"x"})");
+    CHECK(!b.contains("size"));
+    CHECK_EQ(b.value("num_inference_steps", 0), 4);
+
+    b = filled("/v1/videos", R"({"prompt":"x","target":{"aspect_ratio":"16:9"}})");
+    CHECK(!b.contains("size"));
+    CHECK(!b.contains("rebalance"));
+    CHECK_EQ(b.value("latent_upscale", 0.0), 2.0);
+    CHECK_EQ(b.value("upscale_refine_steps", 0), 3);
+    b = filled("/v1/videos", R"({"prompt":"x","latent_upscale":1})");
+    CHECK(!b.contains("upscale_refine_steps"));
+
+    /* Only a generation is filled, and a body that is not an object is left for its refusal. */
+    CHECK(!filled("/v1/chat/completions", R"({"messages":[]})").contains("num_inference_steps"));
+    HttpRequest bad;
+    bad.method = "POST";
+    bad.body = "[1]";
+    Front::fill_defaults(&bad, "/v1/images/generations", d);
+    CHECK_EQ(bad.body, "[1]");
+
+    HttpRequest form;
+    form.method = "POST";
+    form.form = { FormPart{ "prompt", "", "", "x" }, FormPart{ "num_inference_steps", "", "", "8" },
+                  FormPart{ "image", "a.png", "image/png", "..." } };
+    Front::fill_defaults(&form, "/v1/images/edits", d);
+    std::map<std::string, std::string> fields;
+    for (const FormPart& p : form.form) fields[p.name] = p.data;
+    CHECK_EQ(fields["num_inference_steps"], "8");
+    CHECK_EQ(fields["guidance_scale"], "1.0");
+    CHECK_EQ(fields["rebalance"], "balanced");
+    CHECK_EQ(json::parse(fields["loras"])[0].value("weight", 0.0), 0.8);
+    CHECK(!fields.count("size"));
+}
+
+/* A card shows the defaults its name is served with, a virtual id's over its member's, and the
+ * capabilities they change; a name without them has no field. */
+TEST(cards_show_the_request_defaults) {
+    LoopbackFront lf;
+    Front& front = lf.front;
+    const json caps = {{"image_generation", true}, {"image_default_steps", 50},
+                       {"image_default_guidance", 3.0}, {"image_negative_prompt", true},
+                       {"image_guidance_off", 1.0}, {"image_default_size", "1024x1024"}};
+    front.add("img", {}, 100, false, {}, false, 0, false, caps.dump(), {}, {},
+              R"({"guidance_scale":4.0,"size":"768x1024"})");
+    front.add("img-fast", {}, 100, false, {"img"}, false, 0, false, {}, {}, {},
+              R"({"num_inference_steps":4,"guidance_scale":1.0})");
+    front.add("plain", {}, 100, false, {}, false, 0, false, caps.dump());
+    REQUIRE(lf.start());
+    httplib::Client client = lf.client(2);
+    const auto list = client.Get("/v1/models");
+    REQUIRE(list && list->status == 200);
+    const json data = json::parse(list->body)["data"];
+    REQUIRE(find_card(data, "img-fast"));
+    const auto one = client.Get("/v1/models/img-fast");
+    REQUIRE(one && one->status == 200);
+    for (const json& c : { *find_card(data, "img-fast"), json::parse(one->body) }) {
+        CHECK_EQ(c["request_defaults"].dump(),
+                 R"({"guidance_scale":1.0,"size":"768x1024","num_inference_steps":4})");
+        const json& k = c["capabilities"];
+        CHECK_EQ(k.value("image_default_steps", 0), 4);
+        CHECK_EQ(k.value("image_default_size", ""), "768x1024");
+        CHECK(!k.value("image_negative_prompt", true));
+        CHECK(!k.contains("image_default_guidance"));
+    }
+    const json* img = find_card(data, "img");
+    REQUIRE(img);
+    CHECK_EQ((*img)["capabilities"].value("image_default_guidance", 0.0), 4.0);
+    CHECK_EQ((*img)["capabilities"].value("image_default_steps", 0), 50);
+    const json* plain = find_card(data, "plain");
+    REQUIRE(plain);
+    CHECK(!plain->contains("request_defaults"));
+    CHECK_EQ((*plain)["capabilities"], caps);
+}
+
+/* The recommended ranges in request defaults replace the card's own and are no request field;
+ * a video's default refine steps follow its defaults too. */
+TEST(request_defaults_replace_the_recommended_ranges_on_the_card) {
+    LoopbackFront lf;
+    Front& front = lf.front;
+    const json image = {{"image_generation", true}, {"image_recommended_steps", {30, 50}},
+                        {"image_recommended_guidance", {2.5, 4.0}}};
+    const json video = {{"video_generation", true}, {"video_upscale_refine_steps", 3},
+                        {"video_latent_upscale_max", 2.0}};
+    front.add("img", {}, 100, false, {}, false, 0, false, image.dump(), {}, {},
+              R"({"recommended_steps":[4,8],"recommended_guidance":[1.0,1.0]})");
+    front.add("vid", {}, 100, false, {}, false, 0, false, video.dump(), {}, {},
+              R"({"latent_upscale":2.0,"upscale_refine_steps":5})");
+    REQUIRE(lf.start());
+    httplib::Client client = lf.client(2);
+    const auto img = client.Get("/v1/models/img");
+    REQUIRE(img && img->status == 200);
+    const json i = json::parse(img->body);
+    CHECK(!i.contains("request_defaults"));
+    CHECK_EQ(i["capabilities"]["image_recommended_steps"], json::array({ 4, 8 }));
+    CHECK_EQ(i["capabilities"]["image_recommended_guidance"], json::array({ 1.0, 1.0 }));
+    const auto vid = client.Get("/v1/models/vid");
+    REQUIRE(vid && vid->status == 200);
+    CHECK_EQ(json::parse(vid->body)["capabilities"].value("video_upscale_refine_steps", 0), 5);
+
+    HttpRequest q;
+    q.method = "POST";
+    q.path = "/v1/images/generations";
+    q.body = R"({"prompt":"x"})";
+    Front::fill_defaults(&q, q.path, R"({"recommended_steps":[4,8]})");
+    CHECK_EQ(q.body, R"({"prompt":"x"})");
 }
 
 RAD_TEST_MAIN()

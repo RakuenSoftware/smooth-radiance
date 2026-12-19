@@ -21,7 +21,10 @@
 #include "mm/imaging.h"
 #include "mm/media.h"
 #include "mm/mp4.h"
+#include "text/tokenizer.h"
+#include "mm/align.h"
 #include "mm/processor.h"
+#include "cohereasr_golden.h"
 #include "gemma4_golden.h"
 #include "gemma4u_golden.h"
 #include "glimmer_golden.h"
@@ -2045,6 +2048,118 @@ TEST(the_qwen3_asr_front_end_is_the_references) {
     CHECK(why.find("longer than one audio encoder pass") != std::string::npos);
 }
 
+/* Cohere Transcribe 2's front end is the reference's, dither and all, and its word times are the
+ * reference's: cohereasr_golden.h holds 23456 samples of the same two-tone clip as above and an
+ * alignment case whose CTC path is torchaudio's own. The dither is the part that must be exact --
+ * another draw is still noise, but another *sequence* moves every mel bin, and the encoder's
+ * convolutions average over them. */
+TEST(the_cohere_transcribe_front_end_is_the_references) {
+    mm::AudioConfig c;
+    c.family = mm::AudioFamily::CohereAsr;
+    c.rate = 16000; c.frame_length = 400; c.hop = 160; c.fft = 512; c.n_mels = 128;
+    c.win_length = 400; c.dither = 1e-5; c.preemphasis = 0.97;
+    c.preemphasis = 0.97;
+    c.min_freq = 0.0; c.max_freq = 8000.0; c.mel_floor = std::ldexp(1.0, -24);
+    c.merge = 8; c.max_frames = 8 * 3500;
+    c.max_samples = 35 * 16000;                     /* the extractor's max_audio_clip_s */
+    c.align_word = "\xe2\x96\x81";
+    mm::Processor p;
+    std::string why;
+    REQUIRE_EQ(p.init_audio(c, &why), RAD_OK);
+    auto tone = [](int n) {
+        std::vector<float> x((size_t)n);
+        for (int i = 0; i < n; ++i) {
+            const float t = (float)i / 16000.0f;
+            x[(size_t)i] = 0.5f * std::sin(2.0f * 3.14159265358979f * 440.0f * t) +
+                           0.25f * std::sin(2.0f * 3.14159265358979f * 3000.0f * t);
+        }
+        return x;
+    };
+    std::shared_ptr<mm::Item> it;
+    REQUIRE_EQ(p.audio_from(tone(23456), &it, &why), RAD_OK);
+    REQUIRE(it != nullptr);
+    CHECK_EQ(it->valid, kCohereFeReal);
+    CHECK_EQ((int64_t)it->pixels.size(), (int64_t)kCohereFeStaged * 128);
+    double abs_sum = 0.0, abs_max = 0.0;
+    for (int64_t i = 0; i < (int64_t)kCohereFeKept * 128; ++i) {
+        const double a = std::fabs((double)rad_bf16_to_f32(it->pixels[(size_t)i]));
+        abs_sum += a;
+        abs_max = std::max(abs_max, a);
+    }
+    CHECK_NEAR(abs_sum, kCohereFeAbsSum, 0.01 * kCohereFeAbsSum);
+    CHECK_NEAR(abs_max, kCohereFeMax, 0.01 * kCohereFeMax);
+    /* The reference's transform is float32 and radiance's is double; in the loud bins they agree
+     * to a bf16 step, and in the quiet high bins the log and the per-bin standardisation leave
+     * them a couple of tenths of a standard deviation apart. */
+    for (const auto& w : kCohereFe) {
+        const float got = rad_bf16_to_f32(it->pixels[(size_t)(w.frame * 128 + w.bin)]);
+        CHECK_NEAR(got, w.v, 0.1f + 0.02f * std::fabs(w.v));
+    }
+    /* The frames past the clip's are the processor's zeros, staged so the encoder sees a whole
+     * number of rows. */
+    for (int64_t i = (int64_t)kCohereFeKept * 128; i < (int64_t)it->pixels.size(); ++i)
+        CHECK_EQ(it->pixels[(size_t)i], 0);
+    /* Longer than the extractor's clip is refused, not cut. */
+    CHECK_EQ(p.audio_from(std::vector<float>(35u * 16000u + 1u, 0.0f), &it, &why), RAD_E_INVAL);
+}
+
+/* The word times, against torchaudio's own CTC path and the reference's boundary program. The
+ * alignment vocabulary here is seven classes -- six characters and a blank -- so the labels of
+ * "ab cde f" are 0..5, and the goldens are the times those heads produce. */
+TEST(the_heads_an_encoder_pass_leaves_behind_time_a_transcripts_words) {
+    VocabBuild vb;
+    vb.kind = RAD_TOK_BPE;
+    vb.tokens = { "a", "b", "c", "d", "e", "f", "\xe2\x96\x81" };
+    auto av = std::make_shared<Vocab>();
+    REQUIRE_EQ(av->load(std::move(vb)), RAD_OK);
+    Tokenizer at;
+    REQUIRE_EQ(at.init(av), RAD_OK);
+
+    mm::Item it;
+    it.n_seg = 1;
+    it.seg_rows = (int32_t)kCohereAlignRows;
+    it.align_dim = kCohereAlignDim;
+    it.align.assign(kCohereAlignLogits, kCohereAlignLogits + kCohereAlignRows * kCohereAlignDim);
+    it.bound_dim = 2;
+    it.bound.assign(kCohereAlignBound, kCohereAlignBound + kCohereAlignFrames * 2);
+
+    mm::AlignConfig cfg;
+    cfg.hop = 160; cfg.rate = 16000; cfg.merge = 8;
+    cfg.blank = kCohereAlignBlank;
+    std::vector<mm::AlignWord> got;
+    std::string why;
+    REQUIRE_EQ(mm::align_words(it, "ab cde f", RAD_ALIGN_WORDS_SPACE, kCohereAlignFrames,
+                               cfg, &at, nullptr, &got, &why), RAD_OK);
+    REQUIRE_EQ((int)got.size(), kCohereAlignWords);
+    for (int i = 0; i < kCohereAlignWords; ++i) {
+        CHECK_EQ(got[(size_t)i].text, kCohereAlignWordText[i]);
+        CHECK_NEAR(got[(size_t)i].start, kCohereAlignWordTime[i][0], 1e-9);
+        CHECK_NEAR(got[(size_t)i].end, kCohereAlignWordTime[i][1], 1e-9);
+    }
+    /* The words are in order and none runs backwards, which is the contract the boundary program
+     * keeps whatever the heads say. */
+    for (int i = 1; i < (int)got.size(); ++i)
+        CHECK(got[(size_t)i].start >= got[(size_t)(i - 1)].end - 1e-9);
+    for (const mm::AlignWord& w : got) CHECK(w.end >= w.start);
+
+    /* A word the alignment vocabulary cannot spell contributes no label, so it is left out of the
+     * times rather than timed at nothing. */
+    got.clear();
+    REQUIRE_EQ(mm::align_words(it, "ab . cde", RAD_ALIGN_WORDS_SPACE, kCohereAlignFrames,
+                               cfg, &at, nullptr, &got, &why), RAD_OK);
+    CHECK_EQ((int)got.size(), 2);
+    CHECK_EQ(got[0].text, std::string("ab"));
+    CHECK_EQ(got[1].text, std::string("cde"));
+
+    /* More labels than the clip's rows can hold, even with every frame split in two: a refusal
+     * that names both counts, not a silent truncation. */
+    got.clear();
+    it.seg_rows = 1;
+    REQUIRE_EQ(mm::align_words(it, "ab cde f", RAD_ALIGN_WORDS_SPACE, 8, cfg, &at, nullptr,
+                               &got, &why), RAD_OK);
+    CHECK(why.find("too few") != std::string::npos);
+    CHECK(got.empty());
+}
 /* The FFT a front end runs is one it has: Qwen3-ASR's mixed radix takes any length, a power of
  * two included, and puts a tone in the same mel bin at 512 points as at 400; Gemma 4's radix-2
  * transform refuses a length that is not a power of two, by name. */
@@ -2900,6 +3015,43 @@ TEST(deepseek41_typed_span_n_rows_matches_layout_run) {
         CHECK_EQ(r.n, (int32_t)span);
         CHECK(r.row0 + r.n <= it->n_rows());
     }
+}
+
+/* DeepSeek-V4.1 images whose unpadded patch grid fits max_patches can still exceed
+ * max_patches / merge^2 merged rows once ceil-padded to merge cells; image_deepseek41 must
+ * refuse such images at ingest rather than letting them overflow the vision pass. */
+TEST(deepseek41_refuses_image_exceeding_merged_row_capacity) {
+    VisionConfig c;
+    c.family = Family::DeepSeek41;
+    c.patch = 14;
+    c.temporal = 1;
+    c.merge = 3;
+    c.max_image_tokens = 16;
+    c.image_token = "<image>";
+    c.tok_image = 100;
+    c.image_min_pixels = c.video_min_pixels = 14 * 14;
+    c.image_max_pixels = c.video_max_pixels = 1024 * 1024;
+    /* Pass holds 18 patches -> 2 merged rows (merge=3 -> 9 patches/row). A 14x56 image (1x4
+     * patches = 4 <= 18) ceil-merges to 1x2 = 2 rows (fits); a 14x98 image (1x7 patches = 7 <= 18)
+     * ceil-merges to 1x3 = 3 > 2 rows (must be refused). */
+    c.max_patches = 18;
+    c.min_frames = 1;
+    c.max_frames = 1;
+    c.fps = 1.0;
+
+    Processor p;
+    REQUIRE_EQ(p.init(c, one_tok), RAD_OK);
+
+    std::shared_ptr<Item> ok_it;
+    std::string why;
+    CHECK_EQ(p.image_from(frame(0, 14, 56), &ok_it, &why), RAD_OK);
+    CHECK(ok_it != nullptr);
+
+    std::shared_ptr<Item> bad_it;
+    why.clear();
+    CHECK_EQ(p.image_from(frame(0, 14, 98), &bad_it, &why), RAD_E_INVAL);
+    CHECK(bad_it == nullptr);
+    CHECK(!why.empty());
 }
 
 RAD_TEST_MAIN()

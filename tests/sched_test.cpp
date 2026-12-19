@@ -1048,9 +1048,19 @@ TEST(prefill_chunks_span_intervals_on_the_same_pieces) {
     /* A budget short of the span steps back to the last boundary it crosses. */
     CHECK_EQ(f.sch.plan_chunk(256, 2000, 500, &ck), 256);
     CHECK_EQ(ck, 512);
-    /* Off the interval (a resume from a tail checkpoint) the chunk ends at the next boundary. */
-    CHECK_EQ(f.sch.plan_chunk(960, 3000, 512, &ck), 64);
-    CHECK_EQ(ck, 1024);
+    /* Off the interval (a resume from a tail checkpoint): nearest (Fixture default) spans to an
+     * interval-aligned end; exact cuts at the next interval boundary. */
+    CHECK_EQ(f.sch.plan_chunk(960, 3000, 512, &ck), 320);
+    CHECK_EQ(ck, 1280);
+    {
+        Fixture ex;
+        ex.cfg.prefill_span = 2;
+        ex.cfg.prefix_exact = true;
+        CHECK_OK(ex.start());
+        int64_t eck = -1;
+        CHECK_EQ(ex.sch.plan_chunk(960, 3000, 512, &eck), 64);
+        CHECK_EQ(eck, -1);
+    }
 
     /* --prefill-span-first on: the first interval is spanned too; the rest is as above. */
     Fixture s;
@@ -11448,6 +11458,34 @@ TEST(the_suffix_index_proposes_the_latest_recurrence_and_cuts_by_path_score) {
     CHECK_NEAR(ow.score, 1.0, 1e-4);   /* a pattern seen once, followed once: D = 1 */
 }
 
+/* A gated-delta-net state under the anchor form keeps replay records for 16 verified rows a
+ * sequence (abi/rad_gdn_anchor.h, head_k = head_v = 128), and the recurrent kernel leaves a longer
+ * verify's state and output unwritten. A suffix chain of up to 24 is cut to 15 drafts there; with
+ * no such op it is verified whole. */
+TEST(a_suffix_chain_is_cut_to_the_rows_an_anchor_state_keeps) {
+    for (const bool anchor : { false, true }) {
+        Fixture f;
+        suffix_setup(f, 3, 24);
+        if (anchor) {
+            OpInfo op;
+            op.op = "gdn_recurrent_update";
+            op.base.set_i("head_k", 128);
+            op.base.set_i("head_v", 128);
+            op.base.set_s("state_form", "anchor");
+            f.prog.ops.push_back(op);
+        }
+        CHECK_OK(f.start());
+        const uint64_t a = ngram_cycle_request(f);
+        f.step_commit(100);
+        CHECK_OK(f.sch.set_draft(a, kHeadDraft, 3));
+        const RadBatch* b = f.step_req();
+        const int want = anchor ? 15 : 24;
+        CHECK_EQ(b->n_spec, want);
+        CHECK_EQ(b->n_tok, (int64_t)want + 1);
+        CHECK(f.sch.plan().e[0].suffix);
+    }
+}
+
 TEST(a_recurring_history_selects_a_suffix_step_in_place_of_the_heads_draft) {
     Fixture f;
     suffix_setup(f);
@@ -11993,4 +12031,89 @@ TEST(max_in_flight_counts_took_across_multi_admission_with_deferred_running_seq)
         if (b) f.commit_plain(7);
     }
     CHECK_OK(f.sch.cancel(mm_req));
+}
+
+TEST(prefix_cache_skips_covered_media_and_encodes_uncovered_items) {
+    /* Pure paged model (linear=false) with prefix cache seeded at 64 tokens. */
+    Fixture f(4096, 64, 512, 4096, /*windowed=*/false, /*linear=*/false);
+    f.cfg.prefix_cache = true;
+    CHECK_OK(f.start());
+    f.pc.seed(64);
+
+    auto make_media_req = [&](int n_prompt, int run_tok, int run_n,
+                              std::shared_ptr<mm::Item>* out_item) {
+        auto r = f.request(n_prompt, 8);
+        auto it = std::make_shared<mm::Item>();
+        r->media = std::make_shared<mm::PromptMedia>();
+        r->media->items.push_back(mm::Placed{ it, run_tok });
+        mm::RopeLayout::Run run{};
+        run.tok = run_tok;
+        run.n = run_n;
+        run.item = 0;
+        r->media->rope.runs.push_back(run);
+        *out_item = it;
+        return f.add(std::move(r));
+    };
+
+    /* Case 1: media run [4, 36) is inside the 64-token prefix hit -> encoder skipped, admitted immediately. */
+    std::shared_ptr<mm::Item> covered;
+    const uint64_t r1 = make_media_req(96, 4, 32, &covered);
+    REQUIRE(r1 != 0);
+    const RadBatch* b1 = f.sch.step();
+    REQUIRE(b1 != nullptr);
+    CHECK(!f.sch.encodes_pending());
+    CHECK(covered->encoded);
+    CHECK(covered->prefix_covered);
+    f.commit_plain(1);
+    CHECK_OK(f.sch.cancel(r1));
+
+    /* Case 2: media run [48, 80) extends past the 64-token hit -> queued for encoder. */
+    std::shared_ptr<mm::Item> partial;
+    const uint64_t r2 = make_media_req(96, 48, 32, &partial);
+    REQUIRE(r2 != 0);
+    CHECK(f.sch.step() == nullptr);
+    CHECK(f.sch.encodes_pending());
+    CHECK(!partial->encoded);
+    CHECK(!partial->prefix_covered);
+    std::vector<std::shared_ptr<mm::Item>> encs;
+    f.sch.take_encodes(&encs);
+    REQUIRE_EQ(encs.size(), (size_t)1);
+    CHECK(encs[0].get() == partial.get());
+    CHECK_OK(f.sch.cancel(r2));
+}
+
+TEST(fail_media_item_fails_owning_request_and_cancels_siblings) {
+    Fixture f;
+    f.cfg.max_seqs = 4;
+    CHECK_OK(f.start());
+
+    auto a1 = std::make_shared<mm::Item>();
+    a1->n_seg = 1;
+    a1->seg_rows = 8;
+    a1->grid_h = 4;
+    a1->grid_w = 4;
+    auto a2 = std::make_shared<mm::Item>();
+    a2->n_seg = 1;
+    a2->seg_rows = 8;
+    a2->grid_h = 4;
+    a2->grid_w = 4;
+
+    auto r = f.request(32, 4);
+    r->media = std::make_shared<mm::PromptMedia>();
+    r->media->items.push_back(mm::Placed{ a1, 4 });
+    r->media->items.push_back(mm::Placed{ a2, 16 });
+    r->media->layout();
+    const uint64_t id = f.add(std::move(r));
+    REQUIRE(id != 0);
+    /* Trigger media queuing without encoding. */
+    CHECK(f.sch.step() == nullptr);
+    CHECK(f.sch.encodes_pending());
+
+    CHECK_EQ(f.sch.fail_media_item(a1.get(), RAD_E_INVAL, "media item exceeds encoder pass capacity"), 1);
+    CHECK(a1->cancelled.load());
+    CHECK(a2->cancelled.load());
+    CHECK(!f.sch.encodes_pending());
+    const Request* got = f.sch.find(id);
+    REQUIRE(got != nullptr);
+    CHECK_EQ((int)got->state, (int)ReqState::Failed);
 }
