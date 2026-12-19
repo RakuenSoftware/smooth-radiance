@@ -196,6 +196,7 @@ extern "C" int halo_rad_gdn_chunk_scan(const RadArgs* a, RadStream s);
  * decode against the paged state cache, in either state form (per_candidate or anchor). */
 extern "C" int r3dh_rad_gdn_recurrent_update(const RadArgs* a, RadStream s);
 extern "C" int r3dh_rad_gdn_conv_recurrent_update(const RadArgs* a, RadStream s);
+extern "C" int r3dh_rad_gdn_conv_recurrent_update_had(const RadArgs* a, RadStream s);
 
 /* --- ../libhalo/halo_gemm_nt_bias.hip: the bf16 tiled WMMA GEMM with the bias, activation and
  * residual epilogue, C = res + act(A @ W^T + bias), three RNE roundings in the store. --- */
@@ -317,6 +318,7 @@ extern "C" int r3d_rad_gdn_conv_recurrent_update_had_tree(const RadArgs* a, RadS
 /* --- r3d_gdn_tree_fold.hip: the same fold over a tree verify (anchor state, operand 18
  * `spec_parent`). */
 extern "C" int r3d_rad_gdn_conv_recurrent_update_tree(const RadArgs* a, RadStream s);
+extern "C" int r3d_rad_gdn_conv_recurrent_update_had_tree_fused(const RadArgs* a, RadStream s);
 
 /* --- r3d_gated_had_quant_i8g.hip: a gated product, 128-wide Hadamard, then per-group int8. */
 int r3d_rad_gated_had_quant_i8g(const RadArgs* a, RadStream s);

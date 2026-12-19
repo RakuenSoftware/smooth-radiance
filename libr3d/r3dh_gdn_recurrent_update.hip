@@ -220,6 +220,7 @@ extern "C" int r3dh_gdn_recurrent_update_k128_v128_bf16_fp32state(
 // sharing a block must not overlap: different streams get different blocks, and launches on one
 // stream sharing an output are ordered by their dependency.
 constexpr unsigned kMaxConvCtr = 4096;
+static_assert(kRuPairCtr * 2 == kMaxConvCtr, "the pairs' counters are the block's upper half");
 
 // The blocks live as long as their output's memory: the core reports each device range it frees
 // (rad_plugin_freed below), and the blocks of outputs inside it go, since nothing launched against
@@ -287,8 +288,10 @@ static int ru_conv_recurrent_launch(const RuConv& cv, const void* a, const void*
   const bool nt = flood <= (long)RU_NT_MB * 1024 * 1024;
   const dim3 grid(N, H, 1), blk(RU_V * 2);
 #define RC_LAUNCH(NTC, ANCC, SDTC)                                                            \
-  do { if (oq_i8) RC_LAUNCH_NM(2, NTC, ANCC, SDTC); else RC_LAUNCH_NM(1, NTC, ANCC, SDTC); }    \
-  while (0)
+  do { if (oq_i8 == 3) RC_LAUNCH_NM(4, NTC, ANCC, SDTC);                                      \
+       else if (oq_i8 == 2) RC_LAUNCH_NM(3, NTC, ANCC, SDTC);                                 \
+       else if (oq_i8) RC_LAUNCH_NM(2, NTC, ANCC, SDTC);                                      \
+       else            RC_LAUNCH_NM(1, NTC, ANCC, SDTC); } while (0)
 #define RC_LAUNCH_NM(NM, NTC, ANCC, SDTC) \
   do { if (chain) RC_LAUNCH_CH(NM, NTC, ANCC, SDTC, r4dchain); \
        else       RC_LAUNCH_CH(NM, NTC, ANCC, SDTC, HaloUnchained); } while (0)
@@ -440,7 +443,7 @@ enum { OPD_CR_X = 0, OPD_CR_CW, OPD_CR_CB, OPD_CR_CSTATE, OPD_CR_CIDX, OPD_CR_A,
        OPD_CR_ALOG, OPD_CR_DTB, OPD_CR_STATE, OPD_CR_SIDX, OPD_CR_NACC, OPD_CR_CU, OPD_CR_Z,
        OPD_CR_NORMW, OPD_CR_O, OPD_CR_OQ, OPD_CR_OS };
 
-extern "C" int r3dh_rad_gdn_conv_recurrent_update(const RadArgs* a, RadStream s) {
+static int gdn_conv_recurrent_entry(const RadArgs* a, RadStream s, bool had) {
     if (gdn_dims_ok() != RAD_OK) return R3DH_NO(RAD_E_SHAPE);
     const RadTensor* x     = r3dh_opt(a, OPD_CR_X);
     const RadTensor* cw    = r3dh_opt(a, OPD_CR_CW);
@@ -466,6 +469,7 @@ extern "C" int r3dh_rad_gdn_conv_recurrent_update(const RadArgs* a, RadStream s)
         !z || !nw || !o)
         return R3DH_NO(RAD_E_INVAL);
     if ((oq != nullptr) != (os != nullptr)) return R3DH_NO(RAD_E_INVAL);
+    if (had && (!oq || oq->dtype != RAD_I8)) return R3DH_NO(RAD_E_INVAL);
     if (x->rank != 2 || cst->rank != 3 || o->rank != 3 || ta->rank != 2 || tb->rank != 2)
         return R3DH_NO(RAD_E_SHAPE);
     if (state->rank < 2 || sidx->rank < 1 || cidx->rank < 1) return R3DH_NO(RAD_E_SHAPE);
@@ -495,6 +499,14 @@ extern "C" int r3dh_rad_gdn_conv_recurrent_update(const RadArgs* a, RadStream s)
     const long long nhv = r3dh_geti_or(a, "n_head_v", 0);
     if (nhv > 0 && nhv != H) return R3DH_NO(RAD_E_SHAPE);
     if ((long long)N * Hg > (long long)kMaxConvCtr) return R3DH_NO(RAD_E_SHAPE);
+    /* `group` 256 (the `_had` op alone): one scale per two value heads, whose arrival counters
+     * share the block with the key heads'. */
+    const long long qgrp = r3dh_geti_or(a, "group", RU_V);
+    const bool wide = had && qgrp == 2 * RU_V;
+    if (had && qgrp != RU_V && !wide) return R3DH_NO(RAD_E_UNSUPPORTED);
+    if (wide && (H % 2 || (long long)N * Hg > (long long)kRuPairCtr ||
+                 (long long)N * (H / 2) > (long long)kRuPairCtr))
+        return R3DH_NO(RAD_E_SHAPE);
 
     const long long xpitch = r3dh_row_pitch(x);
     if (xpitch < 0) return R3DH_NO(RAD_E_STRIDE);
@@ -548,5 +560,14 @@ extern "C" int r3dh_rad_gdn_conv_recurrent_update(const RadArgs* a, RadStream s)
         os ? (long)r3dh_row_pitch(os) : 0, cu->data, sidx->data, (long)sidx->stride[0], sidx_w,
         nacc ? nacc->data : nullptr, z->data, (long)z_row, nw->data, neps, nact, N, (int)H,
         (int)Hg, scale, thr, state->dtype == RAD_F16 ? 1 : 0, s,
-        oq && oq->dtype == RAD_I8 ? 1 : 0, anc != 0, r3dh_geti_or(a, "chain", 0) != 0);
+        wide ? 3 : had ? 2 : oq && oq->dtype == RAD_I8 ? 1 : 0, anc != 0,
+        r3dh_geti_or(a, "chain", 0) != 0);
+}
+
+extern "C" int r3dh_rad_gdn_conv_recurrent_update(const RadArgs* a, RadStream s) {
+    return gdn_conv_recurrent_entry(a, s, false);
+}
+
+extern "C" int r3dh_rad_gdn_conv_recurrent_update_had(const RadArgs* a, RadStream s) {
+    return gdn_conv_recurrent_entry(a, s, true);
 }

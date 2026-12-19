@@ -2129,7 +2129,7 @@ static int hcf_launch_lr(const RadArgs* a, RadStream s, const HcPlan& p, float e
     }
     if (hipGetLastError() != hipSuccess) return R3DH_NO(RAD_E_DEVICE);
 
-    const int RTu = rows <= 16 ? 1 : 2, BM = 16 * RTu;
+    const int RTu = (rows <= 16 || (BF && rows <= 32)) ? 1 : 2, BM = 16 * RTu;
     /* d, then a quarter of W_up's codes staged beside it; the plane form (bf16) stages d alone and
      * its gates a row tile a pass. */
     const size_t stage = BF ? (size_t)BM * (lr + 8) * 2
