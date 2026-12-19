@@ -1,10 +1,14 @@
 /* ckpt_store_test.cpp -- unit tests for CheckpointStore (pinned host RAM mode). */
 #include "rad_test.h"
 
+#include "device/vmm_guard.h"
 #include "mem/ckpt_store.h"
 #include "mem/disk_store.h"
+#include "mem/host_range_lock.h"
 #include "mem/prefix.h"
 #include "mem/psi_guard.h"
+#include "mem/semantic_ckpt.h"
+#include "runtime/beside_yield.h"
 #include "sample/accept.h"
 #include "sample/grammar_draft.h"
 #include "sample/script_guard.h"
@@ -319,6 +323,75 @@ TEST(bitplane_vhead_screen_is_100pct_lossless_topk) {
         CHECK(std::fabs(top20[(size_t)i].logit - ref[(size_t)i].logit) < 1e-4f);
     }
     CHECK(n_s2_top20 < V / 2);
+}
+
+TEST(host_range_lock_tracks_headroom_and_trims_under_pressure) {
+    HostRangeLock::Config cfg;
+    cfg.headroom_bytes = 4LL << 30;
+    cfg.cap_bytes = 0;
+    cfg.dry_run = true;
+    HostRangeLock lock(cfg);
+
+    alignas(4096) uint8_t buf1[8192] = {};
+    alignas(4096) uint8_t buf2[8192] = {};
+    /* Plenty of RAM (8 GiB avail): locks succeed. */
+    CHECK(lock.try_lock(1, buf1, sizeof(buf1), 8LL << 30));
+    CHECK(lock.try_lock(2, buf2, sizeof(buf2), 8LL << 30));
+    CHECK_EQ(lock.count(), 2u);
+    CHECK_EQ(lock.locked_bytes(), 16384ll);
+    /* Tight RAM (below 4 GiB headroom): new lock refused. */
+    alignas(4096) uint8_t buf3[8192] = {};
+    CHECK(!lock.try_lock(3, buf3, sizeof(buf3), (4LL << 30) - 4096));
+    /* Pressure trim unlocks coldest range first. */
+    const int64_t freed = lock.trim_for_pressure((4LL << 30) - 4096);
+    CHECK_EQ(freed, 8192ll);
+    CHECK_EQ(lock.count(), 1u);
+}
+
+TEST(semantic_ckpt_finds_root_media_and_turn_excluding_tail_role) {
+    /* Tokens: [SYS... <im_end>(2)] [USER ... <img_pad>(9) <img_pad>(9) ... <im_end>(2)]
+     *         [<im_start>(1) assistant(5)] [<im_start>(1) effort(7) high] */
+    const int32_t toks[] = {
+        1, 10, 11, 2,                /* root_at = 4 */
+        1, 20, 9, 9, 21, 2,          /* media_at = 8 */
+        1, 5, 30,                    /* turn_at = 10 (real assistant turn) */
+        1, 7, 31                     /* tail reasoning-effort turn -> skipped! */
+    };
+    const auto b = find_semantic_boundaries(toks, 16, /*start=*/1, /*end=*/2,
+                                            /*media=*/9, /*tail_role=*/7);
+    CHECK_EQ(b.root_at, 4ll);
+    CHECK_EQ(b.media_at, 8ll);
+    CHECK_EQ(b.turn_at, 10ll);
+    const auto cuts = b.cut_points(16, 4);
+    CHECK_EQ(cuts.size(), 2u);   /* 4 and 8 (10 aligns down to 8, deduplicated) */
+    CHECK_EQ(cuts[0], 4ll);
+    CHECK_EQ(cuts[1], 8ll);
+}
+
+TEST(vmm_range_table_resolves_rocm_coalesced_access_and_min_gran) {
+    CHECK_EQ(VmmRangeTable::effective_granularity(4096), (size_t)(2 << 20));
+    CHECK_EQ(VmmRangeTable::effective_granularity(4 << 20), (size_t)(4 << 20));
+    VmmRangeTable t;
+    const uintptr_t base = 0x700000000000ull;
+    t.record_reserve(base, 64ull << 20);
+    uintptr_t ob = 0;
+    size_t olen = 0;
+    CHECK(t.resolve_coalesced_access(base + (8ull << 20), 2ull << 20, &ob, &olen));
+    CHECK_EQ(ob, base);
+    CHECK_EQ(olen, (size_t)(10ull << 20));
+    t.forget_reserve(base);
+    CHECK(!t.resolve_coalesced_access(base + (8ull << 20), 2ull << 20, &ob, &olen));
+}
+
+TEST(beside_yield_signals_prefill_without_blocking) {
+    BesideYield by;
+    CHECK(!by.active());
+    CHECK(!by.maybe_yield(4));
+    by.request_yield();
+    CHECK(by.active());
+    CHECK(by.maybe_yield(2));
+    by.release_yield();
+    CHECK(!by.active());
 }
 
 }  /* namespace */
