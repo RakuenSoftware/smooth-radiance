@@ -26,7 +26,7 @@ permissions:
 
 concurrency:
   group: release-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build-deb:
@@ -61,6 +61,7 @@ jobs:
           apt-get install -y --no-install-recommends \
             build-essential \
             ca-certificates \
+            ccache \
             cmake \
             curl \
             debhelper \
@@ -116,15 +117,30 @@ jobs:
           } > debian/changelog.new
           mv debian/changelog.new debian/changelog
 
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-trixie-${{ inputs.gpu_targets || 'gfx1100;gfx906' }}-${{ github.sha }}
+          restore-keys: |
+            ccache-trixie-${{ inputs.gpu_targets || 'gfx1100;gfx906' }}-
+
       - name: Build smooth-radiance .deb
         shell: bash
         env:
           GPU_TARGETS: ${{ inputs.gpu_targets || 'gfx1100;gfx906' }}
+          CCACHE_DIR: ${{ github.workspace }}/.ccache
+          CCACHE_MAXSIZE: 4G
+          CCACHE_COMPRESS: "true"
+          CCACHE_SLOPPINESS: pch_defines,time_macros,include_file_mtime,include_file_ctime
+          RAD_USE_CCACHE: "ON"
         run: |
+          ccache -z || true
           ./scripts/build-deb.sh \
             --targets "${GPU_TARGETS}" \
             --rocm-path /opt/rocm/core-10.2 \
             -o dist
+          ccache -s || true
 
       - name: Verify built .deb contents
         shell: bash
