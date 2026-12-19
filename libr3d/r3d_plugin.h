@@ -405,6 +405,8 @@ int r3d_shape_dequant         (const RadParam* p, int n_p, int operand, RadOpdDe
 int r3d_shape_gemm_nt         (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_gemm_nt_q       (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_gemm_nt_q_mxfp4a8(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int r3d_shape_gemm_nt_q_mxfp8a8(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int r3d_shape_gemm_nt_q_nvfp4a8(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 
 /* --- r3d_shapes.cpp: the fused-op, attention and sampler shape hooks --- */
 extern "C" int r3d_shape_silu_mul          (const RadParam*, int, int, RadOpdDesc*);
@@ -610,6 +612,10 @@ extern "C" int r3d_layout_gemm_q_fp8_weight(const RadParam*, int, int, const Rad
  * E4M3 codes and block scale. */
 int r3d_rad_gemm_nt_q_mxfp4a8_m16  (const RadArgs* a, RadStream s);
 int r3d_rad_gemm_nt_q_mxfp4a8_tiled(const RadArgs* a, RadStream s);
+int r3d_rad_gemm_nt_q_mxfp8a8_m16  (const RadArgs* a, RadStream s);
+int r3d_rad_gemm_nt_q_mxfp8a8_tiled(const RadArgs* a, RadStream s);
+int r3d_rad_gemm_nt_q_nvfp4a8_m16  (const RadArgs* a, RadStream s);
+int r3d_rad_gemm_nt_q_nvfp4a8_tiled(const RadArgs* a, RadStream s);
 
 /* --- r3d_gemm_inta8.hip: the symmetric int4 and int8 weight grids at decode heights. The weight
  * is signed codes (I4 two per byte, or I8) with a plain f16 scale per (row, 128 of K). No zero

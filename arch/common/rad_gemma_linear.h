@@ -22,11 +22,16 @@ struct G4Linear {
      * `codes=u5 zero=u8 group=128 scale=f16`), ParoQuant int5's grid with no rotation. Read by
      * w5a8i8 and w5a16 where a4 reads w4a8i8_asym and w4a16_asym, over the same activations. */
     bool       w5 = false;
+    /* true: OCP-MXFP8 (e4m3 codes + e8m0 scale per 32) or NVFP4 (e2m1 codes + f32 scale per 16),
+     * both over quant_act_fp8's per-(row, 128) E4M3 activation pair. */
+    bool       mxfp8 = false;
+    bool       nvfp4 = false;
+    bool       fp8_act() const { return mxfp8 || nvfp4; }
     bool       grouped() const { return i8g || a4; }
     /* reads an int8 pair a junction can write, at either grid */
     bool       pair() const { return quant || grouped(); }
     /* the pair's scales a row: one, or one per 128 columns */
-    int64_t    scale_w() const { return grouped() ? K / RAD_SCALE_GROUP : 1; }
+    int64_t    scale_w() const { return (grouped() || fp8_act()) ? K / RAD_SCALE_GROUP : 1; }
     rad_buf    in = 0;            /* the bf16 input row `a` given at declare */
     /* a4 at decode heights, as LinearQ's w4 (rad_linear.h): up to kA4Split rows the bf16 input is
      * cast to f16 (`a16`) for w4a16_asym's skinny kernel; w4a8i8_asym has only a prefill kernel,
@@ -108,6 +113,45 @@ inline int G4Linear::declare(RadBuilder* b, Names& nm, const Geom& g, const char
      * at w8a8 reads the same int8 activation and per-row scale as w4a8, so the quantiser is
      * shared. A recipe uses it for linears int4 hurts (attention, down_proj). */
     const uint32_t cdt = known && enc.n_planes > 0 ? enc.plane[0].dtype : 0;
+    if (known && rad_enc_is(&enc, "affine") && enc.n_planes == 2 && !enc.transform[0]) {
+        const RadEncPlane* sc = rad_enc_plane(&enc, "scale");
+        if (sc && cdt == RAD_F8E4M3 && (sc->dtype == RAD_E8M0 || sc->dtype == RAD_U8) &&
+            sc->block[0] == 1 && sc->block[1] == RAD_MX_GROUP) {
+            mxfp8 = true;
+        } else if (sc && cdt == RAD_FP4E2M1 && sc->dtype == RAD_F32 &&
+                   sc->block[0] == 1 && sc->block[1] == 16) {
+            nvfp4 = true;
+        }
+    }
+    if (fp8_act()) {
+        if (N % 16 || K % RAD_SCALE_GROUP) {
+            fprintf(stderr, "radiance: '%s' is %lldx%lld per rank; %s takes rows in 16s and K in "
+                            "whole %d-column activation scale groups\n",
+                    base, (long long)N, (long long)K, mxfp8 ? "mxfp8" : "nvfp4", RAD_SCALE_GROUP);
+            return RAD_E_INVAL;
+        }
+        const RadEncPlane* sc = rad_enc_plane(&enc, "scale");
+        const int64_t sblk = nvfp4 ? 16 : RAD_MX_GROUP;
+        w  = decl_view(b, wn, nullptr, "codes", cdt, { N, K }, RAD_ACCESS_PER_TOKEN, shard, grp,
+                       parts, np);
+        ws = decl_view(b, nm.f("%s.scale", base), wn, "scale", sc->dtype, { N, K / sblk },
+                       RAD_ACCESS_PER_TOKEN, shard, grp, parts, np);
+        if (!w || !ws) return RAD_E_INVAL;
+        if (in_from && in_from->fp8_act() && in_from->q8 && in_from->K == K) {
+            q8 = in_from->q8;
+            s8 = in_from->s8;
+            shared_in = true;
+        } else {
+            q8 = decl_b(b, nm.f("%s.q8", base), RAD_F8E4M3, { g.max_tok, K });
+            s8 = decl_b(b, nm.f("%s.s8", base), RAD_F32,    { g.max_tok, K / RAD_SCALE_GROUP });
+            if (!q8 || !s8) return RAD_E_INVAL;
+            op_q = decl_quant_act(b, "quant_act_fp8", g.max_tok, K, RAD_SCALE_GROUP, a, q8, s8);
+            if (!op_q) return RAD_E_INVAL;
+        }
+        op = decl_gemm_q(b, g.max_tok, N, K, RAD_SCALE_GROUP,
+                         mxfp8 ? "mxfp8a8" : "nvfp4a8", w, ws, { q8, s8 }, y);
+        return op ? RAD_OK : RAD_E_INVAL;
+    }
     i8g = known && linear_is_w8(enc);
     a4 = known && (linear_is_asym(enc, RAD_U4) || linear_is_asym(enc, RAD_U5));
     w5 = a4 && cdt == RAD_U5;
@@ -213,8 +257,8 @@ inline void G4Linear::step(RadCtx* c, rad_buf a, rad_buf y, int64_t T) const {
         RAD_ISSUE_N(c, op_a16, T, brows(a, T), brows(a16, T));
         RAD_ISSUE_N(c, op_dec, T, brows(a16, T), RAD_NONE, RAD_W(w), RAD_W(ws), brows(y, T),
                     RAD_NONE, RAD_NONE);
-    } else if (grouped()) {
-        /* quant_act_i8g takes x, q, scale: no optional `asum`. */
+    } else if (grouped() || fp8_act()) {
+        /* quant_act_i8g / quant_act_fp8 takes x, q, scale: no optional `asum`. */
         if (!shared_in)
             RAD_ISSUE_N(c, op_q, T, brows(a, T), brows(q8, T), brows(s8, T));
         gemm(c, y, T);
@@ -241,11 +285,11 @@ inline void G4Linear::step_rows(RadCtx* c, rad_buf a, rad_buf y, int64_t r0, int
                     brow_slice(y, r0, n, N), RAD_NONE, RAD_NONE);
         return;
     }
-    if (!quant && !grouped()) {
+    if (!quant && !grouped() && !fp8_act()) {
         RAD_ISSUE_N(c, op, n, brow_slice(a, r0, n, K), RAD_W(w), brow_slice(y, r0, n, N));
         return;
     }
-    if (!shared_in && grouped())
+    if (!shared_in && (grouped() || fp8_act()))
         RAD_ISSUE_N(c, op_q, n, brow_slice(a, r0, n, K), brow_slice(q8, r0, n, K),
                     brow_slice(s8, r0, n, scale_w()));
     else if (!shared_in)

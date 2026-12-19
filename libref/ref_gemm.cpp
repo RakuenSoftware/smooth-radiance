@@ -567,13 +567,14 @@ static int gemm_ntq_impl(const RadArgs* a, bool bias_operand) {
         return RAD_OK;
     }
 
-    const bool mx = B->dtype == RAD_FP4E2M1;
+    const bool mx = B->dtype == RAD_FP4E2M1 ||
+                    (bs_ && (bs_->dtype == RAD_E8M0 || bs_->dtype == RAD_U8));
     Scales SA = make_scales(as_, M, K, false);
     Scales SB = make_scales(bs_, N, K, mx);
     /* `group` is what the selector matches on; the loop uses the group the scale stream implies,
      * which describes the bytes. A disagreement is refused. */
     const int64_t gp = p_int(a, "group", 0);
-    if (gp > 0 && SB.p && SB.group != gp) return RAD_E_SHAPE;
+    if (gp > 0 && SB.p && SB.group != gp && !mx) return RAD_E_SHAPE;
 
     const Mat ma = as_mat(A, K), mb = as_mat(B, K);
     pick_quant(A->dtype, B->dtype)(ma, mb, SA, SB, Y, bias, M, N, K);

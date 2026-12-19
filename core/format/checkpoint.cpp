@@ -3747,6 +3747,16 @@ void Checkpoint::detect_import() {
             else if (la.second == "Q8_0") mo_blocks_[la.first] = 8;
         }
         const std::string top = qc("quant_algo");
+        if (top == "MXFP8") {
+            if (!qc("group_size").empty() && qc("group_size") != "32")
+                import_why_ = "modelopt: MXFP8 here has group_size " + qc("group_size") +
+                              "; it is read in groups of 32";
+            else {
+                fp8_br_ = 1;
+                fp8_bc_ = 32;
+                import_ = Import::Fp8Mx;
+            }
+        } else {
         if (top != "MIXED_PRECISION") algos.push_back(top);
         if ((top == "NVFP4" || top == "W4A16_NVFP4") && !qc("group_size").empty() && qc("group_size") != "16" &&
             import_why_.empty())
@@ -3758,16 +3768,21 @@ void Checkpoint::detect_import() {
          * serves either way: activations are quantised from their own values, never from a stored
          * input scale. NVIDIA's Muse Glimmer release states it per layer beside FP8. */
         {
+            bool has_mxfp8 = false;
             std::set<std::string> seen;
-            for (const std::string& a : algos)
+            for (const std::string& a : algos) {
+                if (a == "MXFP8") { has_mxfp8 = true; continue; }
                 if (a != "NVFP4" && a != "W4A16_NVFP4" && a != "FP8" && a != "IQ2_XXS" && a != "Q8_0" &&
                     seen.insert(a).second && import_why_.empty())
                     import_why_ = "ModelOpt's quant_algo '" + a + "' is not one this reads; NVFP4, "
-                                  "W4A16_NVFP4, FP8 (per tensor) and the GGUF blocks IQ2_XXS and Q8_0, "
+                                  "W4A16_NVFP4, MXFP8, FP8 (per tensor) and the GGUF blocks IQ2_XXS and Q8_0, "
                                   "alone or per layer, are";
+            }
+            if (has_mxfp8) { fp8_br_ = 1; fp8_bc_ = 32; }
         }
         if (import_why_.empty()) import_ = Import::ModelOpt;
         else import_why_ = "modelopt: " + import_why_;
+        }
     } else if (qm == "paroquant") {
         /* z-lab's ParoQuant at integer widths: "int5-bitplane" (AWQ nibbles for the low four bits
          * plus a fifth-bit plane) or AWQ-packed int4, group 128, asymmetric, with the learned
@@ -3811,6 +3826,12 @@ void Checkpoint::detect_import() {
         } else
             import_why_ = "mxfp8 without the MX form's [1, 32] weight_block_size is not one "
                           "this reads";
+    } else if (qm == "fractional_q4") {
+        /* Meta's Muse Glimmer 1.5 QAT INT4 release: language modules ship weight_packed (U8 [N, K/2],
+         * low nibble even col) + weight_scale (F16 [N, K/256]) + weight_offset (F16 [N, K/256]);
+         * vision modules ship int4_affine (weight_packed + weight_scale + weight_min, group 32) or
+         * int8_symmetric (weight I8 + weight_scale F16, group 32). */
+        import_ = Import::FractionalQ4;
     }
     /* Rename the tool's quantization_config: plugins read that key as the served format
      * (qwen35_fp8 checks quant_method is "fp8"), while an imported checkpoint states each weight's
@@ -3987,6 +4008,89 @@ int Checkpoint::import_piece(const std::string& name, const SrcTensor** codes,
         return commit(p, push_view(std::move(sv)));
     }
 
+    if (im == Import::FractionalQ4) {
+        std::string base;
+        if (!weight_base(name, &base)) return RAD_E_NOTFOUND;
+        if (const SrcTensor* pk = find(base + ".weight_packed")) {
+            const SrcTensor* sc = find(base + ".weight_scale");
+            const SrcTensor* off = find(base + ".weight_offset");
+            const SrcTensor* mn = find(base + ".weight_min");
+            if (!sc || (!off && !mn) || pk->rad_dtype != RAD_U8 || pk->shape.size() != 2 ||
+                sc->rad_dtype != RAD_F16 || sc->shape.size() != 2)
+                return refuse(RAD_E_FORMAT, "'" + pk->name + "' lacks matching f16 weight_scale "
+                                            "and weight_offset/weight_min for fractional_q4");
+            const int64_t N = pk->shape[0], K = pk->shape[1] * 2;
+            const int64_t ng = sc->shape[1];
+            if (sc->shape[0] != N || ng <= 0 || (K % ng))
+                return refuse(RAD_E_SHAPE, "'" + sc->name + "' does not divide [" +
+                                           std::to_string(N) + ", " + std::to_string(K) + "]");
+            const int64_t gs = K / ng;
+            const SrcTensor* zp = off ? off : mn;
+            if (zp->rad_dtype != RAD_F16 || zp->shape != sc->shape)
+                return refuse(RAD_E_FORMAT, "'" + zp->name + "' does not match weight_scale");
+            const int64_t nel = N * K;
+            auto raw = std::make_unique<uint8_t[]>((size_t)nel * 2);
+            uint16_t* dst = reinterpret_cast<uint16_t*>(raw.get());
+            const uint8_t* src = static_cast<const uint8_t*>(pk->data);
+            const uint16_t* sc_h = static_cast<const uint16_t*>(sc->data);
+            const uint16_t* zp_h = static_cast<const uint16_t*>(zp->data);
+            const bool is_off = (off != nullptr);
+            for (int64_t n = 0; n < N; ++n) {
+                const uint8_t* srow = src + n * (K / 2);
+                uint16_t* drow = dst + n * K;
+                for (int64_t g = 0; g < ng; ++g) {
+                    const float s = rad_f16_to_f32(sc_h[n * ng + g]);
+                    const float z = rad_f16_to_f32(zp_h[n * ng + g]);
+                    const int64_t k0 = g * gs;
+                    for (int64_t j = 0; j < gs / 2; ++j) {
+                        const uint8_t v = srow[(k0 / 2) + j];
+                        const float q0 = (float)(v & 0x0Fu), q1 = (float)(v >> 4);
+                        drow[k0 + 2 * j + 0] = rad_f32_to_bf16(is_off ? (q0 + z) * s : q0 * s + z);
+                        drow[k0 + 2 * j + 1] = rad_f32_to_bf16(is_off ? (q1 + z) * s : q1 * s + z);
+                    }
+                }
+            }
+            owned_bytes_ += (size_t)nel * 2;
+            owned_.push_back(std::move(raw));
+            SrcTensor bv = *pk;
+            bv.name = name;
+            bv.rad_dtype = RAD_BF16;
+            bv.shape = { N, K };
+            bv.data = owned_.back().get();
+            bv.bytes = nel * 2;
+            return commit(push_view(std::move(bv)), nullptr);
+        }
+        if (const SrcTensor* w = find(base + ".weight")) {
+            const SrcTensor* sc = find(base + ".weight_scale");
+            if (w->rad_dtype == RAD_I8 && w->shape.size() == 2 && sc && sc->rad_dtype == RAD_F16 &&
+                sc->shape.size() == 2 && sc->shape[0] == w->shape[0] && sc->shape[1] > 0 &&
+                (w->shape[1] % sc->shape[1]) == 0) {
+                const int64_t N = w->shape[0], K = w->shape[1], ng = sc->shape[1], gs = K / ng;
+                const int64_t nel = N * K;
+                auto raw = std::make_unique<uint8_t[]>((size_t)nel * 2);
+                uint16_t* dst = reinterpret_cast<uint16_t*>(raw.get());
+                const int8_t* src = static_cast<const int8_t*>(w->data);
+                const uint16_t* sc_h = static_cast<const uint16_t*>(sc->data);
+                for (int64_t n = 0; n < N; ++n) {
+                    for (int64_t g = 0; g < ng; ++g) {
+                        const float s = rad_f16_to_f32(sc_h[n * ng + g]);
+                        const int64_t k0 = g * gs;
+                        for (int64_t j = 0; j < gs; ++j)
+                            dst[n * K + k0 + j] = rad_f32_to_bf16((float)src[n * K + k0 + j] * s);
+                    }
+                }
+                owned_bytes_ += (size_t)nel * 2;
+                owned_.push_back(std::move(raw));
+                SrcTensor bv = *w;
+                bv.rad_dtype = RAD_BF16;
+                bv.data = owned_.back().get();
+                bv.bytes = nel * 2;
+                return commit(push_view(std::move(bv)), nullptr);
+            }
+        }
+        return RAD_E_NOTFOUND;
+    }
+
     if (im == Import::Fp8Mx) {
         std::string base;
         if (!weight_base(name, &base)) return RAD_E_NOTFOUND;
@@ -3995,6 +4099,7 @@ int Checkpoint::import_piece(const std::string& name, const SrcTensor** codes,
         const SrcTensor* e = find(base + ".scale");
         if (!e) {
             const SrcTensor* s = find(base + ".weight_scale_inv");
+            if (!s) s = find(base + ".weight_scale");
             if (!s) return RAD_E_NOTFOUND;
             if (s->rad_dtype == RAD_U8 && w->rad_dtype == RAD_F8E4M3) {
                 /* The MX plane is an e8m0 exponent byte; read as plain U8 it would
@@ -4204,7 +4309,62 @@ int Checkpoint::import_piece(const std::string& name, const SrcTensor** codes,
         const SrcTensor* p = nullptr;
         if (!dsc.codes_suffix) {
             p = find(name);
-            if (!p || p->rad_dtype != RAD_U8) return RAD_E_NOTFOUND;
+            if (!p) return RAD_E_NOTFOUND;
+            if (im == Import::ModelOpt && p->rad_dtype == RAD_F8E4M3 && p->shape.size() == 2 &&
+                weight_base(name, &base)) {
+                const bool is_vis = name.find("vision_tower") != std::string::npos;
+                const SrcTensor* e = find(base + ".weight_scale");
+                if (!e) e = find(base + ".weight_scale_inv");
+                if (e && (e->rad_dtype == RAD_U8 || e->rad_dtype == RAD_E8M0) &&
+                    e->shape.size() == 2 && e->shape[0] == p->shape[0] &&
+                    e->shape[1] == (p->shape[1] + 31) / 32) {
+                    if (is_vis) {
+                        const int64_t N = p->shape[0], K = p->shape[1], ng = (K + 31) / 32;
+                        auto raw = std::make_unique<uint8_t[]>((size_t)(N * K) * 2);
+                        uint16_t* dst = reinterpret_cast<uint16_t*>(raw.get());
+                        const uint8_t* src = static_cast<const uint8_t*>(p->data);
+                        const uint8_t* sc = static_cast<const uint8_t*>(e->data);
+                        for (int64_t n = 0; n < N; ++n) {
+                            for (int64_t k = 0; k < K; ++k) {
+                                const uint8_t eb = sc[n * ng + (k / 32)];
+                                const float s = (eb == 0 || eb == 255) ? 0.0f : std::ldexp(1.0f, (int)eb - 127);
+                                dst[n * K + k] = rad_f32_to_bf16(rad_fp8e4m3_to_f32(src[n * K + k]) * s);
+                            }
+                        }
+                        owned_bytes_ += (size_t)(N * K) * 2;
+                        owned_.push_back(std::move(raw));
+                        SrcTensor bv = *p;
+                        bv.rad_dtype = RAD_BF16;
+                        bv.data = owned_.back().get();
+                        bv.bytes = N * K * 2;
+                        return commit(push_view(std::move(bv)), nullptr);
+                    }
+                    if (e->rad_dtype == RAD_U8) {
+                        SrcTensor x = *e;
+                        x.rad_dtype = RAD_E8M0;
+                        e = push_view(std::move(x));
+                    }
+                    return commit(p, e);
+                }
+                if (is_vis && e && e->rad_dtype == RAD_F32 && e->bytes == 4) {
+                    float sc = 1.0f;
+                    std::memcpy(&sc, e->data, 4);
+                    const int64_t nel = p->shape[0] * p->shape[1];
+                    auto raw = std::make_unique<uint8_t[]>((size_t)nel * 2);
+                    uint16_t* dst = reinterpret_cast<uint16_t*>(raw.get());
+                    const uint8_t* src = static_cast<const uint8_t*>(p->data);
+                    for (int64_t i = 0; i < nel; ++i)
+                        dst[i] = rad_f32_to_bf16(rad_fp8e4m3_to_f32(src[i]) * sc);
+                    owned_bytes_ += (size_t)nel * 2;
+                    owned_.push_back(std::move(raw));
+                    SrcTensor bv = *p;
+                    bv.rad_dtype = RAD_BF16;
+                    bv.data = owned_.back().get();
+                    bv.bytes = nel * 2;
+                    return commit(push_view(std::move(bv)), nullptr);
+                }
+            }
+            if (p->rad_dtype != RAD_U8) return RAD_E_NOTFOUND;
             if (!weight_base(name, &base) || p->shape.size() != 2)
                 return refuse(RAD_E_FORMAT, "'" + name + "' is a U8 tensor and not the [N, K/2] "
                                             "codes of a " + std::string(dsc.label) + " linear");
@@ -4251,6 +4411,44 @@ int Checkpoint::import_piece(const std::string& name, const SrcTensor** codes,
             if (!std::isfinite(tab[i]))
                 return refuse(RAD_E_FORMAT, "'" + s->name + "' holds a scale that is not finite "
                                             "at element " + std::to_string(i));
+        }
+        const bool dequant_bf16 = (im == Import::ModelOpt) &&
+                                  (name.find("embed_tokens") != std::string::npos ||
+                                   name.find("lm_head") != std::string::npos ||
+                                   name.find("vision_tower") != std::string::npos);
+        if (dequant_bf16) {
+            static const float kE2M1[16] = {
+                0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+                -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
+            };
+            const int64_t nel = N * K;
+            auto braw = std::make_unique<uint8_t[]>((size_t)nel * 2);
+            uint16_t* dst = reinterpret_cast<uint16_t*>(braw.get());
+            const uint8_t* src = static_cast<const uint8_t*>(p->data);
+            const int64_t ng = K / 16;
+            for (int64_t n = 0; n < N; ++n) {
+                const uint8_t* srow = src + n * (K / 2);
+                uint16_t* drow = dst + n * K;
+                const float* scrow = tab + n * ng;
+                for (int64_t g = 0; g < ng; ++g) {
+                    const float sc = scrow[g];
+                    const uint8_t* sg = srow + g * 8;
+                    uint16_t* dg = drow + g * 16;
+                    for (int b = 0; b < 8; ++b) {
+                        const uint8_t v = sg[b];
+                        dg[2 * b + 0] = rad_f32_to_bf16(kE2M1[v & 0x0F] * sc);
+                        dg[2 * b + 1] = rad_f32_to_bf16(kE2M1[v >> 4] * sc);
+                    }
+                }
+            }
+            owned_bytes_ += (size_t)nel * 2;
+            owned_.push_back(std::move(braw));
+            SrcTensor bv = *p;
+            bv.rad_dtype = RAD_BF16;
+            bv.shape = { N, K };
+            bv.data = owned_.back().get();
+            bv.bytes = nel * 2;
+            return commit(push_view(std::move(bv)), nullptr);
         }
         owned_bytes_ += (size_t)nsc * 4;
         owned_.push_back(std::move(raw));
@@ -5952,9 +6150,7 @@ int ckpt_resolve(Checkpoint& ck, const Program& prog, const std::string& name, b
             out->why = "its NVFP4 pieces are joined along a column, across their global scales";
         } else {
             out->imported = true;
-            out->why = "it is NVFP4 (e2m1 codes, an e4m3 scale per 16 of K and an f32 global "
-                       "scale per tensor), which no kernel serves; rad-convert decodes it for a "
-                       "recipe rule";
+            out->trivial = true;
             set_enc("affine", RAD_FP4E2M1, RAD_F32, 1, 16);
         }
     } else if (dt == RAD_FP4E2M1 && scaled && ck.imports() == Checkpoint::Import::ParoM2) {

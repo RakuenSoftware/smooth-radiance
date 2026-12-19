@@ -159,7 +159,7 @@ struct MxWQ {
  * are staged as f16 with their scale folded in. The weight's e2m1 nibbles unpack to e4m3 and are
  * staged as f16 without the block scale, which is applied to the partials at the chunk's end.
  */
-template <int NT, int ALU>   /* ALU: 1 decode in registers, 0 through the LDS table */
+template <int NT, int ALU, int FMT = 0>   /* FMT: 0=mxfp4a8, 1=mxfp8a8, 2=nvfp4a8 */
 __global__ void __launch_bounds__(kBlockThreads) R3D_WAVES(2)
 mxfp4a8_tiled_kernel(const uint8_t* __restrict__ a, ActQ aq, MxWQ h, void* __restrict__ y,
                      int M, int N, int K, int a_ld, int y_ld)
@@ -167,7 +167,9 @@ mxfp4a8_tiled_kernel(const uint8_t* __restrict__ a, ActQ aq, MxWQ h, void* __res
     __shared__ __align__(16) uint16_t sA[kTM * kKC];
     __shared__ __align__(16) uint16_t sB[kTN * kKC];
     __shared__ __align__(16) uint16_t sTbl[R3D_E4M3_TBL];
-    __shared__ uint8_t sE8[kTN];         /* the chunk's e8, one per tile row */
+    __shared__ uint8_t sE8[kTN];         /* FMT 0/1: the chunk's e8, one per tile row */
+    __shared__ float sNV0[FMT == 2 ? kTN : 1];   /* FMT 2: first 16-block f32 scale */
+    __shared__ float sNV1[FMT == 2 ? kTN : 1];   /* FMT 2: second 16-block f32 scale */
 
     const int tid = (int)threadIdx.x;
     if (!ALU) r3d_e4m3_f16_init(sTbl, tid, kBlockThreads);
@@ -215,57 +217,122 @@ mxfp4a8_tiled_kernel(const uint8_t* __restrict__ a, ActQ aq, MxWQ h, void* __res
             const int n = n0 + nn;
             uint4 st[4] = { make_uint4(0, 0, 0, 0), make_uint4(0, 0, 0, 0),
                             make_uint4(0, 0, 0, 0), make_uint4(0, 0, 0, 0) };
-            /* The column's e8, written even past N (as zero), so the flush multiplies a staged
-             * zero by a defined value. */
-            sE8[nn] = (n < N) ? h.e8[(long long)n * h.e8_row + blk] : 0;
+            if constexpr (FMT == 2) {
+                const float* sf = reinterpret_cast<const float*>(h.e8);
+                sNV0[nn] = (n < N) ? sf[(long long)n * h.e8_row + (blk * 2 + 0)] : 0.0f;
+                sNV1[nn] = (n < N) ? sf[(long long)n * h.e8_row + (blk * 2 + 1)] : 0.0f;
+            } else {
+                sE8[nn] = (n < N) ? h.e8[(long long)n * h.e8_row + blk] : 0;
+            }
             if (n < N) {
-                /* 32 codes, 16 bytes, one load, aligned because k0 is a multiple of 32 and the
-                 * row pitch a multiple of 16 bytes. */
-                uint4 cv;
-                __builtin_memcpy(&cv, h.codes + (long long)n * h.code_row + (k0 >> 1), 16);
-                const uint32_t d[4] = { cv.x, cv.y, cv.z, cv.w };
-                uint32_t w[16];
+                if constexpr (FMT == 1) {
+                    /* MXFP8: 32 E4M3 bytes (two uint4 loads) decoded to 16 f16x2 words. */
+                    uint4 c0, c1;
+                    __builtin_memcpy(&c0, h.codes + (long long)n * h.code_row + k0, 16);
+                    __builtin_memcpy(&c1, h.codes + (long long)n * h.code_row + k0 + 16, 16);
+                    uint32_t w[16];
+                    r3d_e4m3x4_decode<ALU>(sTbl, c0.x, w + 0);
+                    r3d_e4m3x4_decode<ALU>(sTbl, c0.y, w + 2);
+                    r3d_e4m3x4_decode<ALU>(sTbl, c0.z, w + 4);
+                    r3d_e4m3x4_decode<ALU>(sTbl, c0.w, w + 6);
+                    r3d_e4m3x4_decode<ALU>(sTbl, c1.x, w + 8);
+                    r3d_e4m3x4_decode<ALU>(sTbl, c1.y, w + 10);
+                    r3d_e4m3x4_decode<ALU>(sTbl, c1.z, w + 12);
+                    r3d_e4m3x4_decode<ALU>(sTbl, c1.w, w + 14);
+                    st[0] = make_uint4(w[0], w[1], w[2], w[3]);
+                    st[1] = make_uint4(w[4], w[5], w[6], w[7]);
+                    st[2] = make_uint4(w[8], w[9], w[10], w[11]);
+                    st[3] = make_uint4(w[12], w[13], w[14], w[15]);
+                } else {
+                    /* MXFP4 / NVFP4: 32 e2m1 codes, 16 bytes, one load. */
+                    uint4 cv;
+                    __builtin_memcpy(&cv, h.codes + (long long)n * h.code_row + (k0 >> 1), 16);
+                    const uint32_t d[4] = { cv.x, cv.y, cv.z, cv.w };
+                    uint32_t w[16];
 #pragma unroll
-                for (int q = 0; q < 4; ++q) mxfp4_unpack8_f16(d[q], w + 4 * q);
-                st[0] = make_uint4(w[0], w[1], w[2], w[3]);
-                st[1] = make_uint4(w[4], w[5], w[6], w[7]);
-                st[2] = make_uint4(w[8], w[9], w[10], w[11]);
-                st[3] = make_uint4(w[12], w[13], w[14], w[15]);
+                    for (int q = 0; q < 4; ++q) mxfp4_unpack8_f16(d[q], w + 4 * q);
+                    st[0] = make_uint4(w[0], w[1], w[2], w[3]);
+                    st[1] = make_uint4(w[4], w[5], w[6], w[7]);
+                    st[2] = make_uint4(w[8], w[9], w[10], w[11]);
+                    st[3] = make_uint4(w[12], w[13], w[14], w[15]);
+                }
             }
 #pragma unroll
             for (int q = 0; q < 4; ++q) *(uint4*)&sB[srow(nn, q, kKC)] = st[q];
         }
         asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
 
-        /* The chunk's e8 for the lane's eight columns, in registers for the flush. sE8 holds
-         * this tile's 128 columns, so the index is tile-local. */
-        float e8s[8];
+        if constexpr (FMT == 2) {
+            float s0[8], s1[8];
 #pragma unroll
-        for (int j = 0; j < 8; ++j) e8s[j] = e8_scale(sE8[cg * 8 + j]);
+            for (int j = 0; j < 8; ++j) { s0[j] = sNV0[cg * 8 + j]; s1[j] = sNV1[cg * 8 + j]; }
+#pragma unroll
+            for (int kc = 0; kc < 16; kc += 2) {
+                uint32_t af[8], bf[8];
+#pragma unroll
+                for (int i = 0; i < 8; ++i)
+                    af[i] = *(const uint32_t*)&sA[srow_pair(rg * 8 + i, kc, kKC)];
+#pragma unroll
+                for (int j = 0; j < 8; ++j)
+                    bf[j] = *(const uint32_t*)&sB[srow_pair(cg * 8 + j, kc, kKC)];
+#pragma unroll
+                for (int i = 0; i < 8; ++i)
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) acc[i][j] = dot2_f16x2(af[i], bf[j], acc[i][j]);
+            }
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+#pragma unroll
+                for (int j = 0; j < 8; ++j) { total[i][j] += acc[i][j] * s0[j]; acc[i][j] = 0.0f; }
+#pragma unroll
+            for (int kc = 16; kc < 32; kc += 2) {
+                uint32_t af[8], bf[8];
+#pragma unroll
+                for (int i = 0; i < 8; ++i)
+                    af[i] = *(const uint32_t*)&sA[srow_pair(rg * 8 + i, kc, kKC)];
+#pragma unroll
+                for (int j = 0; j < 8; ++j)
+                    bf[j] = *(const uint32_t*)&sB[srow_pair(cg * 8 + j, kc, kKC)];
+#pragma unroll
+                for (int i = 0; i < 8; ++i)
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) acc[i][j] = dot2_f16x2(af[i], bf[j], acc[i][j]);
+            }
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+#pragma unroll
+                for (int j = 0; j < 8; ++j) { total[i][j] += acc[i][j] * s1[j]; acc[i][j] = 0.0f; }
+        } else {
+            /* The chunk's e8 for the lane's eight columns, in registers for the flush. sE8 holds
+             * this tile's 128 columns, so the index is tile-local. */
+            float e8s[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) e8s[j] = e8_scale(sE8[cg * 8 + j]);
 
 #pragma unroll
-        for (int kc = 0; kc < kKC; kc += 2) {
-            uint32_t af[8], bf[8];
+            for (int kc = 0; kc < kKC; kc += 2) {
+                uint32_t af[8], bf[8];
 #pragma unroll
-            for (int i = 0; i < 8; ++i)
-                af[i] = *(const uint32_t*)&sA[srow_pair(rg * 8 + i, kc, kKC)];
+                for (int i = 0; i < 8; ++i)
+                    af[i] = *(const uint32_t*)&sA[srow_pair(rg * 8 + i, kc, kKC)];
 #pragma unroll
-            for (int j = 0; j < 8; ++j)
-                bf[j] = *(const uint32_t*)&sB[srow_pair(cg * 8 + j, kc, kKC)];
+                for (int j = 0; j < 8; ++j)
+                    bf[j] = *(const uint32_t*)&sB[srow_pair(cg * 8 + j, kc, kKC)];
 #pragma unroll
-            for (int i = 0; i < 8; ++i)
+                for (int i = 0; i < 8; ++i)
 #pragma unroll
-                for (int j = 0; j < 8; ++j) acc[i][j] = dot2_f16x2(af[i], bf[j], acc[i][j]);
-        }
-        /* The 32-block boundary: scale the partial by the block's factor, add it to the running
-         * sum in ascending k, reset the partial. */
-#pragma unroll
-        for (int i = 0; i < 8; ++i)
-#pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                total[i][j] += acc[i][j] * e8s[j];
-                acc[i][j] = 0.0f;
+                    for (int j = 0; j < 8; ++j) acc[i][j] = dot2_f16x2(af[i], bf[j], acc[i][j]);
             }
+            /* The 32-block boundary: scale the partial by the block's factor, add it to the running
+             * sum in ascending k, reset the partial. */
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    total[i][j] += acc[i][j] * e8s[j];
+                    acc[i][j] = 0.0f;
+                }
+        }
         __builtin_amdgcn_s_barrier();
     }
 
@@ -446,7 +513,7 @@ __device__ __forceinline__ void mxfp4_f16x8(uint32_t wv, uint32_t* o)
     o[3] = __builtin_amdgcn_perm(bo, be, 0x070C030Cu);
 }
 
-template <int MT, int RW>
+template <int MT, int RW, int FMT = 0>
 __global__ void __launch_bounds__(kBlockThreads)
 gemm_mxfp4a8_mrow_kernel(const uint8_t* __restrict__ a, const float* __restrict__ sa, int sa_stride,
                          const uint8_t* __restrict__ b, const uint8_t* __restrict__ e8, int e8_row,
@@ -495,37 +562,91 @@ gemm_mxfp4a8_mrow_kernel(const uint8_t* __restrict__ a, const float* __restrict_
             const int bc = st * kWave + lane;
             if (bc >= nbc) break;
             const int kb = k0 / kMX + bc;
-            uint32_t w[RW][16];
-            float sc[RW];
+            /* Process one weight row at a time (16 VGPRs instead of RW*16=64 VGPRs) while reading
+             * activations from LDS, doubling gfx1100 wave occupancy across MXFP4, MXFP8, and NVFP4. */
+            uint32_t av0[MT == 1 ? 16 : 1];
+            if constexpr (MT == 1) {
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const uint4 t = sAct[(st * 4 + j) * kWave + lane];
+                    av0[4 * j] = t.x; av0[4 * j + 1] = t.y; av0[4 * j + 2] = t.z; av0[4 * j + 3] = t.w;
+                }
+            }
 #pragma unroll
             for (int r = 0; r < RW; ++r) {
                 const int n = n0 + r;
-                uint4 q = make_uint4(0, 0, 0, 0);
-                sc[r] = 0.0f;
-                if (n < N) {
-                    q = *(const uint4*)(b + (long long)n * (K >> 1) + (long long)kb * 16);
-                    sc[r] = e8_scale(e8[(long long)n * e8_row + kb]);
+                if (n >= N) continue;
+                uint32_t wr[16];
+                float sc0 = 0.0f, sc1 = 0.0f;
+                if constexpr (FMT == 1) {
+                    const uint4 q0 = *(const uint4*)(b + (long long)n * K + (long long)kb * 32);
+                    const uint4 q1 = *(const uint4*)(b + (long long)n * K + (long long)kb * 32 + 16);
+                    sc0 = e8_scale(e8[(long long)n * e8_row + kb]);
+                    r3d_e4m3x4_decode<1>(nullptr, q0.x, &wr[0]);
+                    r3d_e4m3x4_decode<1>(nullptr, q0.y, &wr[2]);
+                    r3d_e4m3x4_decode<1>(nullptr, q0.z, &wr[4]);
+                    r3d_e4m3x4_decode<1>(nullptr, q0.w, &wr[6]);
+                    r3d_e4m3x4_decode<1>(nullptr, q1.x, &wr[8]);
+                    r3d_e4m3x4_decode<1>(nullptr, q1.y, &wr[10]);
+                    r3d_e4m3x4_decode<1>(nullptr, q1.z, &wr[12]);
+                    r3d_e4m3x4_decode<1>(nullptr, q1.w, &wr[14]);
+                } else {
+                    const uint4 q = *(const uint4*)(b + (long long)n * (K >> 1) + (long long)kb * 16);
+                    if constexpr (FMT == 2) {
+                        const float* sf = reinterpret_cast<const float*>(e8);
+                        sc0 = sf[(long long)n * e8_row + (kb * 2 + 0)];
+                        sc1 = sf[(long long)n * e8_row + (kb * 2 + 1)];
+                    } else {
+                        sc0 = e8_scale(e8[(long long)n * e8_row + kb]);
+                    }
+                    const uint32_t qd[4] = { q.x, q.y, q.z, q.w };
+#pragma unroll
+                    for (int d = 0; d < 4; ++d) mxfp4_f16x8(qd[d], &wr[4 * d]);
                 }
-                const uint32_t qd[4] = { q.x, q.y, q.z, q.w };
+                if constexpr (MT == 1) {
+                    if constexpr (FMT == 2) {
+                        float p0 = 0.0f, p1 = 0.0f;
 #pragma unroll
-                for (int d = 0; d < 4; ++d) mxfp4_f16x8(qd[d], &w[r][4 * d]);
-            }
+                        for (int e = 0; e < 4; ++e)
+                            p0 = dot4_f16x4(av0[2 * e], av0[2 * e + 1], wr[2 * e], wr[2 * e + 1], p0);
 #pragma unroll
-            for (int m = 0; m < MT; ++m) {
-                if (m >= M) break;
-                uint32_t av[16];
+                        for (int e = 4; e < 8; ++e)
+                            p1 = dot4_f16x4(av0[2 * e], av0[2 * e + 1], wr[2 * e], wr[2 * e + 1], p1);
+                        acc[r][0] = fmaf(p1, sc1, fmaf(p0, sc0, acc[r][0]));
+                    } else {
+                        float p = 0.0f;
 #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    const uint4 t = sAct[((m * steps + st) * 4 + j) * kWave + lane];
-                    av[4 * j] = t.x; av[4 * j + 1] = t.y; av[4 * j + 2] = t.z; av[4 * j + 3] = t.w;
-                }
+                        for (int e = 0; e < 8; ++e)
+                            p = dot4_f16x4(av0[2 * e], av0[2 * e + 1], wr[2 * e], wr[2 * e + 1], p);
+                        acc[r][0] = fmaf(p, sc0, acc[r][0]);
+                    }
+                } else {
 #pragma unroll
-                for (int r = 0; r < RW; ++r) {
-                    float p = 0.0f;
+                    for (int m = 0; m < MT; ++m) {
+                        if (m >= M) break;
+                        uint32_t av[16];
 #pragma unroll
-                    for (int e = 0; e < 8; ++e)
-                        p = dot4_f16x4(av[2 * e], av[2 * e + 1], w[r][2 * e], w[r][2 * e + 1], p);
-                    acc[r][m] = fmaf(p, sc[r], acc[r][m]);
+                        for (int j = 0; j < 4; ++j) {
+                            const uint4 t = sAct[((m * steps + st) * 4 + j) * kWave + lane];
+                            av[4 * j] = t.x; av[4 * j + 1] = t.y; av[4 * j + 2] = t.z; av[4 * j + 3] = t.w;
+                        }
+                        if constexpr (FMT == 2) {
+                            float p0 = 0.0f, p1 = 0.0f;
+#pragma unroll
+                            for (int e = 0; e < 4; ++e)
+                                p0 = dot4_f16x4(av[2 * e], av[2 * e + 1], wr[2 * e], wr[2 * e + 1], p0);
+#pragma unroll
+                            for (int e = 4; e < 8; ++e)
+                                p1 = dot4_f16x4(av[2 * e], av[2 * e + 1], wr[2 * e], wr[2 * e + 1], p1);
+                            acc[r][m] = fmaf(p1, sc1, fmaf(p0, sc0, acc[r][m]));
+                        } else {
+                            float p = 0.0f;
+#pragma unroll
+                            for (int e = 0; e < 8; ++e)
+                                p = dot4_f16x4(av[2 * e], av[2 * e + 1], wr[2 * e], wr[2 * e + 1], p);
+                            acc[r][m] = fmaf(p, sc0, acc[r][m]);
+                        }
+                    }
                 }
             }
         }
@@ -554,6 +675,7 @@ gemm_mxfp4a8_mrow_kernel(const uint8_t* __restrict__ a, const float* __restrict_
 
 /* The launch: kc the chunk of K whose MT activation rows fill the LDS (at most 4096), a multiple
  * of 1024; RW four weight rows a wave where that still gives the card two blocks a WGP, else one. */
+template <int FMT>
 static int mrow_launch(const uint8_t* a, const float* sa, int sa_stride, const uint8_t* b,
                        const uint8_t* e8, int e8_row, uint16_t* y, int M, int N, int K, int mt,
                        int a_pitch, int y_pitch, hipStream_t stream)
@@ -574,7 +696,7 @@ static int mrow_launch(const uint8_t* a, const float* sa, int sa_stride, const u
     }
     const bool four = mt < 16 && (N + kWaves * 4 - 1) / (kWaves * 4) >= 2 * cus;
 #define R3D_MROW(MT_, RW_)                                                                          \
-    R3D_KLAUNCH(R3D_KNAME((gemm_mxfp4a8_mrow_kernel<MT_, RW_>)),                                     \
+    R3D_KLAUNCH(R3D_KNAME((gemm_mxfp4a8_mrow_kernel<MT_, RW_, FMT>)),                               \
                 dim3((N + kWaves * (RW_) - 1) / (kWaves * (RW_))), dim3(kBlockThreads), stream,      \
                 a, sa, sa_stride, b, e8, e8_row, y, M, N, K, kc, a_pitch, y_pitch)
 #define R3D_MROW_MT(MT_) do { if (four) R3D_MROW(MT_, 4); else R3D_MROW(MT_, 1); } while (0)
@@ -634,9 +756,9 @@ extern "C" int r3d_gemm_nt_q_mxfp4a8_m16(long a, long a_scale, long b, long b_sc
     {
         int mtn = 1;
         while (mtn < M) mtn *= 2;
-        return mrow_launch((const uint8_t*)a, (const float*)a_scale, K / kGroup, (const uint8_t*)b,
-                           (const uint8_t*)b_scale, (int)e8_row, (uint16_t*)y, M, N, K, mtn, a_ld,
-                           y_ld, (hipStream_t)stream);
+        return mrow_launch<0>((const uint8_t*)a, (const float*)a_scale, K / kGroup, (const uint8_t*)b,
+                              (const uint8_t*)b_scale, (int)e8_row, (uint16_t*)y, M, N, K, mtn, a_ld,
+                              y_ld, (hipStream_t)stream);
     }
 
     const dim3 grid((N + kWaves - 1) / kWaves), block(kBlockThreads);
@@ -937,6 +1059,172 @@ extern "C" int r3d_rad_gemm_nt_q_mxfp4a8_tiled(const RadArgs* a, RadStream s)
     R3dGemmCfg c;
     r3d_cfg_gemm(a, &c);
     return r3d_mxfp4a8_tiled_dispatch(a, s, c.impl);
+}
+
+template <int FMT>
+static int r3d_mx_extra_m16_dispatch(const RadArgs* a, RadStream s)
+{
+    if (!a) return R3D_NO(RAD_E_INVAL);
+    const char* expect = (FMT == 1) ? "mxfp8a8" : "nvfp4a8";
+    const char* dt = r3d_gets(a, "dtype");
+    if (dt && std::strcmp(dt, expect) != 0) return R3D_NO(RAD_E_DTYPE);
+
+    const RadTensor* A = r3d_opt(a, 0);
+    const RadTensor* AS = r3d_opt(a, 1);
+    const RadTensor* B = r3d_opt(a, 2);
+    const RadTensor* BS = r3d_opt(a, 3);
+    const RadTensor* Y = r3d_opt(a, 4);
+    const RadTensor* ASUM = r3d_opt(a, 5);
+    if (!r3d_p(A) || !r3d_p(AS) || !r3d_p(B) || !r3d_p(BS) || !r3d_p(Y))
+        return R3D_NO(RAD_E_INVAL);
+    if (r3d_has(ASUM)) return R3D_NO(RAD_E_DTYPE);
+    if (!r3d_is_e4m3(A) || !r3d_is_f32(AS) || !r3d_is_bf16(Y)) return R3D_NO(RAD_E_DTYPE);
+    if constexpr (FMT == 1) {
+        if (B->dtype != RAD_F8E4M3 && B->dtype != RAD_U8) return R3D_NO(RAD_E_DTYPE);
+        if (BS->dtype != RAD_E8M0 && BS->dtype != RAD_U8) return R3D_NO(RAD_E_DTYPE);
+    } else {
+        if (B->dtype != RAD_FP4E2M1 && B->dtype != RAD_U8) return R3D_NO(RAD_E_DTYPE);
+        if (!r3d_is_f32(BS)) return R3D_NO(RAD_E_DTYPE);
+    }
+
+    const long long N = r3d_geti_or(a, "N", 0), K = r3d_geti_or(a, "K", 0);
+    const int kBlk = (FMT == 2) ? 16 : kMX;
+    if (N < 1 || K < 1 || (K % kGroup) || (K % kBlk)) return R3D_NO(RAD_E_SHAPE);
+    const long long ynel = r3d_numel(Y);
+    if (ynel % N) return R3D_NO(RAD_E_SHAPE);
+    const long long M = ynel / N;
+    if (M < 1 || M > kMTMax) return R3D_NO(RAD_E_SHAPE);
+    if (r3d_numel(A) < M * K || r3d_numel(AS) < M * (K / kGroup)) return R3D_NO(RAD_E_SHAPE);
+    const long long bbytes = (FMT == 1) ? r3d_numel(B) : (B->dtype == RAD_FP4E2M1 ? r3d_numel(B) / 2 : r3d_numel(B));
+    const long long need_b = (FMT == 1) ? N * K : N * (K / 2);
+    if (bbytes < need_b || r3d_numel(BS) < N * (K / kBlk)) return R3D_NO(RAD_E_SHAPE);
+
+    const long long ap = r3d_row_pitch(A);
+    if (ap < K || (ap % 4)) return R3D_NO(RAD_E_STRIDE);
+    const long long as_p = r3d_row_pitch(AS);
+    if (as_p < K / kGroup) return R3D_NO(RAD_E_STRIDE);
+    if (!r3d_contig(B) || !r3d_contig(BS)) return R3D_NO(RAD_E_STRIDE);
+    long long yrows = 0;
+    const long long yp = r3d_rows_pitch(Y, N, &yrows);
+    if (yp < N) return R3D_NO(RAD_E_STRIDE);
+    if (!r3d_aligned(r3d_p(A), 4) || !r3d_aligned(r3d_p(B), 16)) return R3D_NO(RAD_E_ALIGN);
+    if constexpr (FMT == 1) {
+        if (!e8_scan_once(r3d_p(BS), N * (K / kMX))) return R3D_NO(RAD_E_INVAL);
+    }
+
+    int mtn = 1;
+    while (mtn < (int)M) mtn *= 2;
+    const int rc = mrow_launch<FMT>((const uint8_t*)r3d_p(A), (const float*)r3d_p(AS), (int)(K / kGroup),
+                                    (const uint8_t*)r3d_p(B), (const uint8_t*)r3d_p(BS),
+                                    (int)r3d_row_pitch(BS), (uint16_t*)r3d_p(Y), (int)M, (int)N, (int)K,
+                                    mtn, (int)ap, (int)yp, (hipStream_t)s);
+    return rc == 0 ? RAD_OK : R3D_NO(RAD_E_DEVICE);
+}
+
+template <int FMT>
+static int r3d_mx_extra_tiled_dispatch(const RadArgs* a, RadStream s, int alu)
+{
+    if (!a) return R3D_NO(RAD_E_INVAL);
+    const char* expect = (FMT == 1) ? "mxfp8a8" : "nvfp4a8";
+    const char* dt = r3d_gets(a, "dtype");
+    if (dt && std::strcmp(dt, expect) != 0) return R3D_NO(RAD_E_DTYPE);
+
+    const RadTensor* A = r3d_opt(a, 0);
+    const RadTensor* AS = r3d_opt(a, 1);
+    const RadTensor* B = r3d_opt(a, 2);
+    const RadTensor* BS = r3d_opt(a, 3);
+    const RadTensor* Y = r3d_opt(a, 4);
+    const RadTensor* ASUM = r3d_opt(a, 5);
+    if (!r3d_p(A) || !r3d_p(AS) || !r3d_p(B) || !r3d_p(BS) || !r3d_p(Y))
+        return R3D_NO(RAD_E_INVAL);
+    if (r3d_has(ASUM)) return R3D_NO(RAD_E_DTYPE);
+    if (!r3d_is_e4m3(A) || !r3d_is_f32(AS) || !r3d_is_bf16(Y)) return R3D_NO(RAD_E_DTYPE);
+    if constexpr (FMT == 1) {
+        if (B->dtype != RAD_F8E4M3 && B->dtype != RAD_U8) return R3D_NO(RAD_E_DTYPE);
+        if (BS->dtype != RAD_E8M0 && BS->dtype != RAD_U8) return R3D_NO(RAD_E_DTYPE);
+    } else {
+        if (B->dtype != RAD_FP4E2M1 && B->dtype != RAD_U8) return R3D_NO(RAD_E_DTYPE);
+        if (!r3d_is_f32(BS)) return R3D_NO(RAD_E_DTYPE);
+    }
+
+    const long long M_band = r3d_geti_or(a, "M", 0);
+    const long long N0 = r3d_geti_or(a, "N", 0), K0 = r3d_geti_or(a, "K", 0);
+    const long long N = N0 > 0 ? N0 : r3d_dim(B, 0);
+    const long long K = K0 > 0 ? K0
+                    : ((FMT == 1 || B->dtype == RAD_FP4E2M1) ? r3d_dim(B, 1) : 2 * r3d_dim(B, 1));
+    const int kBlk = (FMT == 2) ? 16 : kMX;
+    if (N <= 0 || K <= 0 || K > (1 << 24) || (K % kGroup) || (K % kBlk)) return R3D_NO(RAD_E_SHAPE);
+
+    long long a_rows = 0;
+    const long long ap = r3d_rows_pitch(A, K, &a_rows);
+    if (ap < K || a_rows < 1 || (ap % 8)) return R3D_NO(RAD_E_STRIDE);
+    const long long M = a_rows;
+    if (M_band > 0 && M > M_band) return R3D_NO(RAD_E_SHAPE);
+    if (M < kMMin) return R3D_NO(RAD_E_UNSUPPORTED);
+    const long long ynel = r3d_numel(Y);
+    if ((ynel % N) || ynel / N < M) return R3D_NO(RAD_E_SHAPE);
+    if (r3d_numel(A) < M * K || r3d_numel(AS) < M * (K / kGroup)) return R3D_NO(RAD_E_SHAPE);
+    const long long bbytes = (FMT == 1) ? r3d_numel(B) : (B->dtype == RAD_FP4E2M1 ? r3d_numel(B) / 2 : r3d_numel(B));
+    const long long need_b = (FMT == 1) ? N * K : N * (K / 2);
+    if (bbytes < need_b || r3d_numel(BS) < N * (K / kBlk)) return R3D_NO(RAD_E_SHAPE);
+
+    const long long as_p = r3d_row_pitch(AS);
+    if (as_p < K / kGroup) return R3D_NO(RAD_E_STRIDE);
+    const long long cp0 = r3d_row_pitch(B);
+    const long long cp = (FMT == 1) ? cp0 : (B->dtype == RAD_FP4E2M1 ? cp0 / 2 : cp0);
+    if (cp < ((FMT == 1) ? K : K / 2) || (cp & 15)) return R3D_NO(RAD_E_ALIGN);
+    const long long e8p = r3d_row_pitch(BS);
+    if (e8p < K / kBlk) return R3D_NO(RAD_E_STRIDE);
+    long long yrows = 0;
+    const long long yp = r3d_rows_pitch(Y, N, &yrows);
+    if (yp < N || (yp % 8)) return R3D_NO(RAD_E_STRIDE);
+    if (!r3d_aligned(r3d_p(A), 8) || !r3d_aligned(r3d_p(AS), 4) ||
+        !r3d_aligned(r3d_p(B), 16) || !r3d_aligned(r3d_p(Y), 8))
+        return R3D_NO(RAD_E_ALIGN);
+    if constexpr (FMT == 1) {
+        if (!e8_scan_once(r3d_p(BS), N * (K / kMX))) return R3D_NO(RAD_E_INVAL);
+    }
+
+    const dim3 blk(kBlockThreads);
+    const dim3 grd((unsigned)((N + kTN - 1) / kTN), (unsigned)((M + kTM - 1) / kTM));
+    ActQ aq{};
+    aq.scale = (const float*)r3d_p(AS);
+    aq.row = (long long)as_p;
+    aq.gmode = 1;
+    MxWQ h{};
+    h.codes = (const uint8_t*)r3d_p(B);
+    h.e8 = (const uint8_t*)r3d_p(BS);
+    h.code_row = cp;
+    h.e8_row = e8p;
+    hipStream_t st = (hipStream_t)s;
+    if (alu)
+        mxfp4a8_tiled_kernel<0, 1, FMT><<<grd, blk, 0, st>>>(
+            (const uint8_t*)r3d_p(A), aq, h, (void*)r3d_p(Y), (int)M, (int)N, (int)K, (int)ap, (int)yp);
+    else
+        mxfp4a8_tiled_kernel<0, 0, FMT><<<grd, blk, 0, st>>>(
+            (const uint8_t*)r3d_p(A), aq, h, (void*)r3d_p(Y), (int)M, (int)N, (int)K, (int)ap, (int)yp);
+    return hipGetLastError() == hipSuccess ? RAD_OK : R3D_NO(RAD_E_DEVICE);
+}
+
+extern "C" int r3d_rad_gemm_nt_q_mxfp8a8_m16(const RadArgs* a, RadStream s)
+{
+    return r3d_mx_extra_m16_dispatch<1>(a, s);
+}
+extern "C" int r3d_rad_gemm_nt_q_mxfp8a8_tiled(const RadArgs* a, RadStream s)
+{
+    R3dGemmCfg c;
+    r3d_cfg_gemm(a, &c);
+    return r3d_mx_extra_tiled_dispatch<1>(a, s, c.impl);
+}
+extern "C" int r3d_rad_gemm_nt_q_nvfp4a8_m16(const RadArgs* a, RadStream s)
+{
+    return r3d_mx_extra_m16_dispatch<2>(a, s);
+}
+extern "C" int r3d_rad_gemm_nt_q_nvfp4a8_tiled(const RadArgs* a, RadStream s)
+{
+    R3dGemmCfg c;
+    r3d_cfg_gemm(a, &c);
+    return r3d_mx_extra_tiled_dispatch<2>(a, s, c.impl);
 }
 
 }  // namespace
