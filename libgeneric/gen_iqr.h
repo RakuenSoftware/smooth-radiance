@@ -3,7 +3,7 @@
 #pragma once
 #include <cstdint>
 
-#if defined(__HIPCC__) || defined(__HIP__)
+#if defined(__HIPCC__) || defined(__HIP__) || defined(__CUDACC__)
 #define GEN_IQR_HD __host__ __device__
 #else
 #define GEN_IQR_HD

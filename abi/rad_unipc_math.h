@@ -8,7 +8,7 @@ enum Coefficient {
     PREDICT_SAMPLE, PREDICT_CLEAN, PREDICT_DELTA, COUNT,
 };
 
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(__CUDACC__)
 __host__ __device__
 #endif
 inline float advance(const float* coefficients, float sample, float velocity,

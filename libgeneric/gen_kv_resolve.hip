@@ -67,7 +67,11 @@ constexpr int kThreads = 1024;
 
 /* A 16-byte vector as a builtin type: `uint4` copies through a memcpy call, which keeps a load and
  * its store adjacent, and the miss copy needs its four loads issued first (step 6). */
+#if defined(__CUDACC__)
+typedef uint4 kv_v16;
+#else
 typedef unsigned int kv_v16 __attribute__((ext_vector_type(4)));
+#endif
 
 /* The next power of two at or above `n`, clamped to what an i32 can index: the sort pads to one and
  * the row's scratch is sized from the same expression. */

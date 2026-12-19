@@ -1705,7 +1705,12 @@ __global__ __launch_bounds__(kT) void irfft_kernel(const float* __restrict__ x, 
                                                    const float* __restrict__ w,
                                                    float* __restrict__ y, long long y_ld, int N,
                                                    IrfftPlan P) {
+#if defined(__CUDACC__)
+    extern __shared__ float2 irfft_dyn[];
+    float2* buf[2] = { irfft_dyn, irfft_dyn + N };
+#else
     __shared__ float2 buf[2][kFftMax];
+#endif
     const int m = blockIdx.x, K = N / 2 + 1;
     const float* xr = x + (size_t)m * x_ld;
     for (int k = threadIdx.x; k < N; k += kT) {
@@ -1757,9 +1762,20 @@ extern "C" int gen_rad_irfft(const RadArgs* a, RadStream s) {
             n /= R;
         }
     if (n != 1) return GEN_NO(RAD_E_UNSUPPORTED);
+#if defined(__CUDACC__)
+    const size_t dyn_smem = (size_t)2 * (size_t)N * sizeof(float2);
+    if (dyn_smem > 48u * 1024u) {
+        (void)cudaFuncSetAttribute(irfft_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                   (int)dyn_smem);
+    }
+    hipLaunchKernelGGL(irfft_kernel, dim3((unsigned)M), dim3(kT), dyn_smem, (hipStream_t)s,
+                       (const float*)x->data, xl, (const float*)w->data, (float*)y->data, yl,
+                       (int)N, P);
+#else
     hipLaunchKernelGGL(irfft_kernel, dim3((unsigned)M), dim3(kT), 0, (hipStream_t)s,
                        (const float*)x->data, xl, (const float*)w->data, (float*)y->data, yl,
                        (int)N, P);
+#endif
     return st_of(hipGetLastError());
 }
 

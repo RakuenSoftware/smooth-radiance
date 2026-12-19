@@ -403,7 +403,7 @@ __global__ __launch_bounds__(kThreads) void unary_row_kernel(
             const TX raw = x[(size_t)m * x_ld + i];
             TY out;
             if constexpr (OP == U_WIDEN)     out = bf2f(raw);
-            else if constexpr (OP == U_F16)  out = __builtin_bit_cast(uint16_t, (_Float16)bf2f(raw));
+            else if constexpr (OP == U_F16)  out = gen_f2h_bits(bf2f(raw));
             else if constexpr (OP == U_BF16) out = f32_to_bf16(raw);
             else if constexpr (OP == U_RELU) { const float v = bf2f(raw); out = f32_to_bf16(v > 0.0f ? v : 0.0f); }
             else if constexpr (OP == U_SILU) { const float v = bf2f(raw); out = f32_to_bf16(v * (1.0f / (1.0f + expf(-v)))); }

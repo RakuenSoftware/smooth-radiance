@@ -23,6 +23,7 @@ Rules-Requires-Root: no
 
 Package: smooth-radiance
 Architecture: amd64
+Build-Profiles: <!cuda>
 Depends:
  ${shlibs:Depends},
  ${misc:Depends},
@@ -30,12 +31,33 @@ Depends:
  jq,
  ca-certificates
 Provides: radiance
-Conflicts: radiance
+Conflicts: radiance, smooth-radiance-cuda
 Description: Bare-metal AMD GPU inference server (SmoothLLM distribution of Radiance)
  Smooth Radiance is a bare-metal C++20/HIP inference server for AMD GPUs
  packaged for SmoothLLM. It serves language, vision-language, embedding,
  reranker, audio, image, video, and 3D models over OpenAI, Anthropic, vLLM,
  and llama-server compatible HTTP/WebSocket APIs.
+ .
+ Installs the engine, CLI tools, architecture/kernel/quantiser plugins,
+ conversion recipes, and plugin ABI headers under /opt/radiance with
+ convenience symlinks in /usr/bin.
+
+Package: smooth-radiance-cuda
+Architecture: amd64
+Build-Profiles: <cuda>
+Depends:
+ ${shlibs:Depends},
+ ${misc:Depends},
+ curl,
+ jq,
+ ca-certificates
+Provides: radiance, smooth-radiance
+Conflicts: radiance, smooth-radiance
+Description: Bare-metal NVIDIA CUDA GPU inference server (SmoothLLM distribution of Radiance)
+ Smooth Radiance (CUDA) is a bare-metal C++20/CUDA inference server for NVIDIA
+ GPUs (Ampere, Ada Lovelace, and Blackwell) packaged for SmoothLLM. It shares
+ the vendor-neutral Radiance engine and generic GPU kernel library while
+ providing native CUDA kernels (libcuda) and CUDA Driver VMM elastic memory.
  .
  Installs the engine, CLI tools, architecture/kernel/quantiser plugins,
  conversion recipes, and plugin ABI headers under /opt/radiance with

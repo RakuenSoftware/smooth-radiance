@@ -13,7 +13,7 @@
 #include <stdint.h>
 #include <math.h>
 
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(__CUDACC__)
 #define RAD_PHILOX_HD __host__ __device__ __forceinline__
 #else
 #define RAD_PHILOX_HD static inline

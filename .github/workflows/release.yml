@@ -18,6 +18,11 @@ on:
         required: false
         default: "gfx1100;gfx906"
         type: string
+      cuda_archs:
+        description: "Semicolon-separated NVIDIA CUDA SM architectures (default: 80;86;89;120)"
+        required: false
+        default: "80;86;89;120"
+        type: string
 
 permissions:
   contents: write
@@ -169,9 +174,131 @@ jobs:
           path: dist/*.deb
           if-no-files-found: error
 
+  build-deb-cuda:
+    name: Build bare-metal smooth-radiance-cuda .deb (Debian Trixie amd64)
+    runs-on: ubuntu-24.04
+    container:
+      image: debian:trixie
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: meta
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == "tag" && "$GITHUB_REF_NAME" == v* ]]; then
+            version="${GITHUB_REF_NAME#v}"
+          else
+            version="2.11.0.${GITHUB_RUN_NUMBER}"
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Debian build dependencies and NVIDIA CUDA Toolkit
+        shell: bash
+        run: |
+          set -euo pipefail
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential \
+            ca-certificates \
+            ccache \
+            cmake \
+            curl \
+            debhelper \
+            dpkg-dev \
+            fakeroot \
+            g++ \
+            gawk \
+            git \
+            gnupg \
+            libavcodec-dev \
+            libavformat-dev \
+            libavutil-dev \
+            libopenblas-dev \
+            libswresample-dev \
+            libswscale-dev \
+            ninja-build \
+            pkg-config
+
+          curl -fsSL https://developer.download.nvidia.com/compute/cuda/repos/debian13/x86_64/cuda-keyring_1.1-1_all.deb \
+            -o /tmp/cuda-keyring.deb
+          dpkg -i /tmp/cuda-keyring.deb
+          rm -f /tmp/cuda-keyring.deb
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            cuda-nvcc-13-5 \
+            cuda-cudart-dev-13-5
+
+      - name: Stamp Debian changelog version
+        shell: bash
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          now="$(LC_ALL=C date -R)"
+          short_sha="$(printf '%.7s' "$GITHUB_SHA")"
+          {
+            printf 'smooth-radiance (%s) trixie; urgency=medium\n\n' "$VERSION"
+            printf '  * Automated bare-metal SmoothLLM CUDA release %s (%s).\n\n' "$VERSION" "$short_sha"
+            printf ' -- Rakuen Software <dev@rakuensoftware.com>  %s\n\n' "$now"
+            cat debian/changelog
+          } > debian/changelog.new
+          mv debian/changelog.new debian/changelog
+
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-trixie-cuda-${{ inputs.cuda_archs || '80;86;89;120' }}-${{ github.sha }}
+          restore-keys: |
+            ccache-trixie-cuda-${{ inputs.cuda_archs || '80;86;89;120' }}-
+
+      - name: Build smooth-radiance-cuda .deb
+        shell: bash
+        env:
+          CUDA_ARCHS: ${{ inputs.cuda_archs || '80;86;89;120' }}
+          CCACHE_DIR: ${{ github.workspace }}/.ccache
+          CCACHE_MAXSIZE: 4G
+          CCACHE_COMPRESS: "true"
+          CCACHE_SLOPPINESS: pch_defines,time_macros,include_file_mtime,include_file_ctime
+          RAD_USE_CCACHE: "ON"
+        run: |
+          ccache -z || true
+          ./scripts/build-deb.sh \
+            --cuda \
+            --cuda-archs "${CUDA_ARCHS}" \
+            --cuda-path /usr/local/cuda \
+            -o dist
+          ccache -s || true
+
+      - name: Verify built CUDA .deb contents
+        shell: bash
+        run: |
+          set -euo pipefail
+          deb="$(ls dist/smooth-radiance-cuda_*_amd64.deb | head -n1)"
+          dpkg-deb --info "$deb"
+          contents="$(dpkg-deb --contents "$deb")"
+          for required in \
+            "/opt/radiance/bin/radiance" \
+            "/opt/radiance/bin/rad-convert" \
+            "/usr/bin/radiance" \
+            "/opt/radiance/share/radiance/kernels/libcuda.so" \
+            "/opt/radiance/share/radiance/kernels/libgeneric.so" \
+            "/opt/radiance/share/radiance/kernels/libavx.so"; do
+            if ! grep -Fq "$required" <<< "$contents"; then
+              echo "error: missing expected payload entry: $required" >&2
+              exit 1
+            fi
+          done
+          echo "Verified smooth-radiance-cuda .deb payload successfully: $deb"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: smooth-radiance-cuda-debs
+          path: dist/*.deb
+          if-no-files-found: error
+
   publish:
     name: Attest & publish release for smoothapt ingestion
-    needs: [build-deb]
+    needs: [build-deb, build-deb-cuda]
     if: (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))) || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     steps:
@@ -179,6 +306,12 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: smooth-radiance-debs
+          path: release-assets
+
+      - name: Download smooth-radiance-cuda .deb artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: smooth-radiance-cuda-debs
           path: release-assets
 
       - name: Generate SHA256SUMS

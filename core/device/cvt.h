@@ -28,8 +28,20 @@ RAD_CVT_FN bool pair_ok(int dst_dtype, int src_dtype) {
     return (src_dtype == RAD_F32 && narrow) || (dst_dtype == RAD_F32 && from_narrow);
 }
 
-RAD_CVT_FN uint32_t bits(float f) { return __builtin_bit_cast(uint32_t, f); }
-RAD_CVT_FN float    real(uint32_t u) { return __builtin_bit_cast(float, u); }
+RAD_CVT_FN uint32_t bits(float f) {
+#if defined(__CUDA_ARCH__)
+    return __float_as_uint(f);
+#else
+    return __builtin_bit_cast(uint32_t, f);
+#endif
+}
+RAD_CVT_FN float    real(uint32_t u) {
+#if defined(__CUDA_ARCH__)
+    return __uint_as_float(u);
+#else
+    return __builtin_bit_cast(float, u);
+#endif
+}
 
 RAD_CVT_FN float bf16_to_f32(uint16_t h) { return real((uint32_t)h << 16); }
 

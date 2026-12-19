@@ -3148,7 +3148,7 @@ int Engine::size_checkpoint_store(int64_t slot, const char* what, const std::str
      * mirror, a bigger pool or a larger slot never needs a second rule here. */
     auto room_with = [&](int64_t marg, std::string* why) {
         int64_t r = lockable_bytes(still, marg, why);
-        if (!device_is_host()) {
+        if (!device_is_host() && std::strcmp(device_backend_name(), "aql") == 0) {
             bool lifted = false;
             if (const int64_t cap = amdgpu_pin_cap(&lifted); cap > 0) {
                 int64_t pinned = 0, mapped = 0;

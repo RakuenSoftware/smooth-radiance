@@ -3,22 +3,29 @@ export DH_VERBOSE = 1
 export DEB_BUILD_MAINT_OPTIONS = hardening=-format
 
 # SmoothLLM bare-metal build defaults (overridable via environment).
+CUDA_PROFILE             := $(filter cuda,$(DEB_BUILD_PROFILES))
 ROCM_PATH                ?= $(if $(wildcard /opt/smoothllm/therock/bin/hipcc),/opt/smoothllm/therock,$(if $(wildcard /opt/rocm/core-10.2/bin/hipcc),/opt/rocm/core-10.2,/opt/rocm))
-RAD_WITH_HIP             ?= ON
+CUDA_PATH                ?= /usr/local/cuda
+RAD_WITH_HIP             ?= $(if $(CUDA_PROFILE),OFF,ON)
+RAD_WITH_CUDA            ?= $(if $(CUDA_PROFILE),ON,OFF)
 RAD_GPU_TARGETS          ?= gfx1100;gfx906
+RAD_CUDA_ARCHITECTURES   ?= 80;86;89;120
 RAD_WITH_FFMPEG          ?= ON
 RAD_BUILD_TESTS          ?= OFF
 RAD_HIP_VOPD_REPEATABLE  ?= OFF
 RAD_PDFIUM_DIR           ?=
 RAD_USE_CCACHE           ?= $(if $(shell command -v ccache 2>/dev/null),ON,OFF)
+RAD_PKG_NAME             := $(if $(CUDA_PROFILE),smooth-radiance-cuda,smooth-radiance)
 
 export ROCM_PATH
 export HIP_PATH := $(ROCM_PATH)
+export CUDA_PATH
 
 CMAKE_EXTRA_FLAGS := \
 	-DCMAKE_BUILD_TYPE=Release \
 	-DCMAKE_INSTALL_PREFIX=/opt/radiance \
 	-DRAD_WITH_HIP=$(RAD_WITH_HIP) \
+	-DRAD_WITH_CUDA=$(RAD_WITH_CUDA) \
 	-DRAD_WITH_FFMPEG=$(RAD_WITH_FFMPEG) \
 	-DRAD_BUILD_TESTS=$(RAD_BUILD_TESTS) \
 	-DRAD_HIP_VOPD_REPEATABLE=$(RAD_HIP_VOPD_REPEATABLE) \
@@ -35,6 +42,17 @@ ifeq ($(RAD_WITH_HIP),ON)
 ifneq ($(RAD_GPU_TARGETS),auto)
 ifneq ($(RAD_GPU_TARGETS),)
 CMAKE_EXTRA_FLAGS += -DRAD_GPU_TARGETS="$(RAD_GPU_TARGETS)"
+endif
+endif
+endif
+
+ifeq ($(RAD_WITH_CUDA),ON)
+ifneq ($(wildcard $(CUDA_PATH)/bin/nvcc),)
+CMAKE_EXTRA_FLAGS += -DCMAKE_CUDA_COMPILER=$(CUDA_PATH)/bin/nvcc
+endif
+ifneq ($(RAD_CUDA_ARCHITECTURES),auto)
+ifneq ($(RAD_CUDA_ARCHITECTURES),)
+CMAKE_EXTRA_FLAGS += -DRAD_CUDA_ARCHITECTURES="$(RAD_CUDA_ARCHITECTURES)"
 endif
 endif
 endif
@@ -57,21 +75,21 @@ endif
 endif
 
 override_dh_auto_install:
-	dh_auto_install --destdir=debian/smooth-radiance
-	mkdir -p debian/smooth-radiance/usr/bin
-	for bin in debian/smooth-radiance/opt/radiance/bin/*; do \
+	dh_auto_install --destdir=debian/$(RAD_PKG_NAME)
+	mkdir -p debian/$(RAD_PKG_NAME)/usr/bin
+	for bin in debian/$(RAD_PKG_NAME)/opt/radiance/bin/*; do \
 		[ -e "$$bin" ] || continue; \
 		name=$$(basename "$$bin"); \
-		ln -sf "/opt/radiance/bin/$$name" "debian/smooth-radiance/usr/bin/$$name"; \
+		ln -sf "/opt/radiance/bin/$$name" "debian/$(RAD_PKG_NAME)/usr/bin/$$name"; \
 	done
 
-# dwz does not support AMD HIP fat binary sections (.hip_fatbin).
+# dwz does not support AMD HIP (.hip_fatbin) or NVIDIA CUDA (.nv_fatbin) fat binary sections.
 override_dh_dwz:
 
 override_dh_strip:
 	dh_strip --no-automatic-dbgsym
 
 # Plugin .so files resolve host-ABI symbols back to the radiance binary at dlopen,
-# and /opt/rocm/lib may come from AMD's ROCm packages or a local ROCm install.
+# and ROCm/CUDA libraries may come from vendor packages or local toolkit installs.
 override_dh_shlibdeps:
-	dh_shlibdeps -l$(ROCM_PATH)/lib:/opt/radiance/lib --dpkg-shlibdeps-params=--ignore-missing-info
+	dh_shlibdeps -l$(ROCM_PATH)/lib:$(CUDA_PATH)/lib64:/opt/radiance/lib --dpkg-shlibdeps-params=--ignore-missing-info

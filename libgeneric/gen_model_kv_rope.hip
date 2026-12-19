@@ -296,16 +296,16 @@ __device__ __forceinline__ KvI8 kv_i8_quant(const uint16_t* __restrict__ k,
         km = fmaxf(km, s_m[0][w]);
         vm = fmaxf(vm, s_m[1][w]);
     }
-    const __fp16 k16 = (__fp16)fminf(km / 127.0f, 515.0f);
-    const __fp16 v16 = (__fp16)fminf(vm / 127.0f, 515.0f);
-    const float ksc = (float)k16, vsc = (float)v16;
+    const uint16_t k16 = gen_f2h_bits(fminf(km / 127.0f, 515.0f));
+    const uint16_t v16 = gen_f2h_bits(fminf(vm / 127.0f, 515.0f));
+    const float ksc = gen_h_bits_to_f(k16), vsc = gen_h_bits_to_f(v16);
     const float kr = ksc > 0.0f ? rintf(kf / ksc) : 0.0f;
     const float vr = vsc > 0.0f ? rintf(vf / vsc) : 0.0f;
     KvI8 q;
     q.k  = (uint8_t)(int8_t)(int)fminf(fmaxf(kr, -127.0f), 127.0f);
     q.v  = (uint8_t)(int8_t)(int)fminf(fmaxf(vr, -127.0f), 127.0f);
-    q.ks = __builtin_bit_cast(uint16_t, k16);
-    q.vs = __builtin_bit_cast(uint16_t, v16);
+    q.ks = k16;
+    q.vs = v16;
     return q;
 }
 // A lane's bytes into a token's row of a head.

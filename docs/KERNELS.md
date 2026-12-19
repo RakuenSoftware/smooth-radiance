@@ -12,7 +12,8 @@ Radiance loads kernel libraries from `$RADIANCE_HOME/kernels/*.so` in alphabetic
 | `libr2d` | AMD RDNA2 (`^gfx103`: `gfx1030`..`gfx1036`, `gfx10-3-generic`) | RDNA2 HIP kernels; wave32 VALU, since the family has no matrix cores |
 | `libv20` | AMD Vega 20 (`^gfx906`: Instinct MI50/MI60, Radeon VII) | Production HIP kernels for Vega 20 (opt-in via `-DRAD_GPU_TARGETS=gfx906`) |
 | `libcdna` | AMD CDNA1 (`^gfx908`: Instinct MI100) | Production MFMA HIP kernels for CDNA1 (opt-in via `-DRAD_GPU_TARGETS=gfx908`) |
-| `libgeneric` | All AMD GPU targets (`^gfx`) | Shared hardware-neutral HIP kernels loaded behind `libr4d`, `libhalo`, `libr3d`, `libr2d`, `libv20` and `libcdna` |
+| `libcuda` | NVIDIA CUDA (`sm_80`, `sm_86`, `sm_89`, `sm_120`: Ampere, Ada, Blackwell) | Production CUDA kernels (cuBLAS Tensor Cores, Basalt-adapted GEMV/MoE, `__dp4a`, attention, GDN, quantizers; built with `-DRAD_WITH_CUDA=ON`) |
+| `libgeneric` | All AMD HIP (`^gfx`) and NVIDIA CUDA (`^sm_`) targets | Shared hardware-neutral GPU kernels loaded behind vendor libraries (`libr4d`, `libhalo`, `libr3d`, `libr2d`, `libv20`, `libcdna`, `libcuda`) |
 | `libavx` | x86-64 CPU (AVX-512 / AVX2+FMA / AVX / scalar) | Production host kernels, runtime-dispatched by CPU feature |
 | `libref` | Host C++ | Reference oracle for `rad-kbench` and unit tests |
 | `plugin/glm` | AMD RDNA4 (`^gfx12`) + host ref | Fused GLM-5.3-Flash SwiGLU/quant and int8 MLA kernels |

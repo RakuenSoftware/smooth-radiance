@@ -66,7 +66,9 @@ endmacro()
 # scans for it; an installed plugin must use one of the three, or it would never be loaded. Test
 # plugins (never installed, see RAD_PLUGIN_INSTALL) use their own directories.
 function(rad_add_plugin name kind)
-  cmake_parse_arguments(P "" "" "SOURCES;HIP_SOURCES;LIBS;INCLUDES;GPU_TARGETS" ${ARGN})
+  cmake_parse_arguments(P "" ""
+    "SOURCES;HIP_SOURCES;CUDA_SOURCES;GPU_SOURCES;LIBS;INCLUDES;GPU_TARGETS;CUDA_ARCHITECTURES"
+    ${ARGN})
   if((NOT DEFINED RAD_PLUGIN_INSTALL OR RAD_PLUGIN_INSTALL) AND
      NOT kind MATCHES "^(kernels|architectures|quantizers)$")
     message(FATAL_ERROR
@@ -74,15 +76,28 @@ function(rad_add_plugin name kind)
       "from, and it is one of kernels, architectures or quantizers.")
   endif()
   set(srcs ${P_SOURCES})
-  if(P_HIP_SOURCES AND NOT RAD_HIP_FOUND)
+  set(_hip_srcs ${P_HIP_SOURCES})
+  set(_cuda_srcs ${P_CUDA_SOURCES})
+  if(P_GPU_SOURCES)
+    if(RAD_HIP_FOUND)
+      list(APPEND _hip_srcs ${P_GPU_SOURCES})
+    elseif(RAD_CUDA_FOUND)
+      list(APPEND _cuda_srcs ${P_GPU_SOURCES})
+    endif()
+  endif()
+  if(_hip_srcs AND NOT RAD_HIP_FOUND)
     # Warn: a kernel library without its device sources still installs, with rows that have no
     # kernels behind them.
     message(WARNING
-      "rad_add_plugin(${name}) was given HIP_SOURCES but this radiance has no device build "
-      "(RAD_HIP_FOUND is OFF), so they are left out. A radiance configured without ROCm, or on a "
-      "machine with no card and no -DRAD_GPU_TARGETS, has none.")
+      "rad_add_plugin(${name}) was given HIP_SOURCES but this radiance has no HIP device build "
+      "(RAD_HIP_FOUND is OFF), so they are left out.")
   endif()
-  if(RAD_HIP_FOUND AND P_HIP_SOURCES)
+  if(_cuda_srcs AND NOT RAD_CUDA_FOUND)
+    message(WARNING
+      "rad_add_plugin(${name}) was given CUDA_SOURCES but this radiance has no CUDA device build "
+      "(RAD_CUDA_FOUND is OFF), so they are left out.")
+  endif()
+  if(RAD_HIP_FOUND AND _hip_srcs)
     # The owning project must enable HIP itself; enable_language() is project scope and changes the
     # consumer's compiler set. Without it CMake fails with errors that do not name the cause, so
     # check here.
@@ -92,20 +107,30 @@ function(rad_add_plugin name kind)
         "rad_add_plugin(${name}) was given HIP_SOURCES but the HIP language is not enabled in this "
         "project. Add `enable_language(HIP)` after project(); the project must enable it itself.")
     endif()
-    set_source_files_properties(${P_HIP_SOURCES} PROPERTIES LANGUAGE HIP)
+    set_source_files_properties(${_hip_srcs} PROPERTIES LANGUAGE HIP)
     # Each device source gets a compilation unit ID from the plugin name and its relative path.
     # clang's default hashes absolute paths and the command line, and the resulting
     # __hip_cuid_<hash> symbol has variable length, which shifts read-only data and every
     # PC-relative address into it. A location-independent ID keeps code objects identical wherever
     # the plugin is built, while still unique per source.
-    foreach(src ${P_HIP_SOURCES})
+    foreach(src ${_hip_srcs})
       get_filename_component(_rad_abs "${src}" ABSOLUTE)
       file(RELATIVE_PATH _rad_rel "${CMAKE_CURRENT_SOURCE_DIR}" "${_rad_abs}")
       string(SHA256 _rad_cuid "${name}/${_rad_rel}")
       string(SUBSTRING "${_rad_cuid}" 0 16 _rad_cuid)
       set_property(SOURCE "${src}" APPEND PROPERTY COMPILE_OPTIONS "-cuid=${_rad_cuid}")
     endforeach()
-    list(APPEND srcs ${P_HIP_SOURCES})
+    list(APPEND srcs ${_hip_srcs})
+  endif()
+  if(RAD_CUDA_FOUND AND _cuda_srcs)
+    get_property(_rad_langs GLOBAL PROPERTY ENABLED_LANGUAGES)
+    if(NOT "CUDA" IN_LIST _rad_langs)
+      message(FATAL_ERROR
+        "rad_add_plugin(${name}) was given CUDA_SOURCES/GPU_SOURCES but the CUDA language is not "
+        "enabled in this project. Add `enable_language(CUDA)` after project().")
+    endif()
+    set_source_files_properties(${_cuda_srcs} PROPERTIES LANGUAGE CUDA)
+    list(APPEND srcs ${_cuda_srcs})
   endif()
   add_library(${name} MODULE ${srcs})
   target_link_libraries(${name} PRIVATE radiance::abi ${P_LIBS})
@@ -116,8 +141,11 @@ function(rad_add_plugin name kind)
   set_target_properties(${name} PROPERTIES
     PREFIX "" OUTPUT_NAME "${name}"
     LIBRARY_OUTPUT_DIRECTORY ${RAD_PLUGIN_OUT}/${kind})
-  if(RAD_HIP_FOUND AND P_HIP_SOURCES)
+  if(RAD_HIP_FOUND AND _hip_srcs)
     rad_hipify(${name} ${P_GPU_TARGETS})
+  endif()
+  if(RAD_CUDA_FOUND AND _cuda_srcs)
+    rad_cudafy(${name} ${P_CUDA_ARCHITECTURES})
   endif()
 
   # The install tree has the same shape, under RAD_DEFAULT_HOME (<prefix>/share/radiance).
@@ -193,6 +221,26 @@ function(rad_hipify tgt)
   rad_hip_uncompressed(${tgt})
   target_link_libraries(${tgt} PRIVATE ${RAD_HIP_RUNTIME})
   rad_hip_repeatable(${tgt})
+endfunction()
+
+# Set a target's CUDA architectures and device flags, mirroring rad_hipify().
+# Static CUDA runtime (CUDA::cudart_static) keeps plugins free of libcudart.so version coupling;
+# --fmad=false matches HIP's -ffp-contract=off for reference-exact accumulation.
+function(rad_cudafy tgt)
+  set(arches "${ARGN}")
+  if(NOT arches)
+    set(arches "${RAD_CUDA_ARCHITECTURES}")
+  endif()
+  set_target_properties(${tgt} PROPERTIES
+    CUDA_ARCHITECTURES "${arches}"
+    CUDA_RUNTIME_LIBRARY Static
+    CUDA_SEPARABLE_COMPILATION OFF)
+  target_compile_options(${tgt} PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>
+    $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false>
+    $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-fPIC>)
+  target_link_libraries(${tgt} PRIVATE CUDA::cudart_static)
+  target_include_directories(${tgt} SYSTEM PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
 endfunction()
 
 # Narrow RAD_GPU_TARGETS to the architectures one kernel library serves, given as regular

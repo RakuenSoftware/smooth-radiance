@@ -75,7 +75,7 @@ static_assert(offsetof(RadMtpCoupleState, q) % 8 == 0, "MTP coupling q alignment
  */
 #ifdef __cplusplus
 
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(__CUDACC__)
 #define RAD_SPECHUB_HD __host__ __device__
 #else
 #define RAD_SPECHUB_HD

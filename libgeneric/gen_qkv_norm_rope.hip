@@ -63,11 +63,11 @@ __device__ __forceinline__ void kv_put(void* __restrict__ kv, size_t off,
         am = 0.0f;
 #pragma unroll
         for (uint32_t w = 0; w < HD / kWave; ++w) am = fmaxf(am, red[w]);
-        const __fp16 s16 = (__fp16)fminf(am / 127.0f, 515.0f);
-        const float sc = (float)s16;
+        const uint16_t s16 = gen_f2h_bits(fminf(am / 127.0f, 515.0f));
+        const float sc = gen_h_bits_to_f(s16);
         const float r = sc > 0.0f ? rintf(f / sc) : 0.0f;
         ((uint8_t*)kv)[off + t] = (uint8_t)(int8_t)(int)fminf(fmaxf(r, -127.0f), 127.0f);
-        if (t == 0u) *(uint16_t*)((uint8_t*)kv + soff) = __builtin_bit_cast(uint16_t, s16);
+        if (t == 0u) *(uint16_t*)((uint8_t*)kv + soff) = s16;
     } else if (KV == 1) {
         if (t < HD / 4) {
             const uint32_t d = t * 4u;

@@ -44,8 +44,7 @@
  */
 #include "gen_moe_sort.h"
 
-namespace {
-
+namespace gen_moe_scatter_ns {
 using namespace gen_moe_sort;
 
 /* The one-workgroup arm's workgroup: eight waves is what a single CU runs in one go here; more
@@ -189,7 +188,8 @@ int scatter_dims(const RadArgs* a, long long* T, long long* n_expert) {
     return RAD_OK;
 }
 
-}  /* namespace */
+}  /* namespace gen_moe_scatter_ns */
+using namespace gen_moe_scatter_ns;
 
 /* The tiled arm's per-tile histogram plane, [n_tile, n_expert]; the one-workgroup arm needs none,
  * which is also how a caller sees which of the two a geometry gets. */

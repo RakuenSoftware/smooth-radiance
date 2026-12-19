@@ -13,14 +13,14 @@
       "displayName": "AddressSanitizer + UBSan, host backend, in build-asan/",
       "inherits": "default",
       "binaryDir": "${sourceDir}/build-asan",
-      "cacheVariables": { "RAD_ASAN": "ON", "RAD_TSAN": "OFF", "RAD_WITH_HIP": "OFF" }
+      "cacheVariables": { "RAD_ASAN": "ON", "RAD_TSAN": "OFF", "RAD_WITH_HIP": "OFF", "RAD_WITH_CUDA": "OFF" }
     },
     {
       "name": "tsan",
       "displayName": "ThreadSanitizer, host backend, in build-tsan/",
       "inherits": "default",
       "binaryDir": "${sourceDir}/build-tsan",
-      "cacheVariables": { "RAD_TSAN": "ON", "RAD_ASAN": "OFF", "RAD_WITH_HIP": "OFF" }
+      "cacheVariables": { "RAD_TSAN": "ON", "RAD_ASAN": "OFF", "RAD_WITH_HIP": "OFF", "RAD_WITH_CUDA": "OFF" }
     },
     {
       "name": "smoothllm-gfx1100",
@@ -43,6 +43,34 @@
         "RAD_WITH_FFMPEG": "ON",
         "CMAKE_INSTALL_PREFIX": "/opt/radiance"
       }
+    },
+    {
+      "name": "smoothllm-cuda",
+      "displayName": "SmoothLLM Release build for NVIDIA GPUs (Ampere/Ada/Blackwell: sm_80/86/89/120)",
+      "inherits": "default",
+      "binaryDir": "${sourceDir}/build-cuda",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "RAD_WITH_HIP": "OFF",
+        "RAD_WITH_CUDA": "ON",
+        "RAD_CUDA_ARCHITECTURES": "80;86;89;120",
+        "RAD_WITH_FFMPEG": "ON",
+        "CMAKE_INSTALL_PREFIX": "/opt/radiance"
+      }
+    },
+    {
+      "name": "smoothllm-cuda-blackwell",
+      "displayName": "SmoothLLM Release build for NVIDIA Blackwell GPUs (RTX 50xx: sm_120)",
+      "inherits": "default",
+      "binaryDir": "${sourceDir}/build-cuda-blackwell",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "RAD_WITH_HIP": "OFF",
+        "RAD_WITH_CUDA": "ON",
+        "RAD_CUDA_ARCHITECTURES": "120",
+        "RAD_WITH_FFMPEG": "ON",
+        "CMAKE_INSTALL_PREFIX": "/opt/radiance"
+      }
     }
   ],
   "buildPresets": [
@@ -50,7 +78,9 @@
     { "name": "asan", "configurePreset": "asan" },
     { "name": "tsan", "configurePreset": "tsan" },
     { "name": "smoothllm-gfx1100", "configurePreset": "smoothllm-gfx1100" },
-    { "name": "smoothllm-gfx1100-gfx906", "configurePreset": "smoothllm-gfx1100-gfx906" }
+    { "name": "smoothllm-gfx1100-gfx906", "configurePreset": "smoothllm-gfx1100-gfx906" },
+    { "name": "smoothllm-cuda", "configurePreset": "smoothllm-cuda" },
+    { "name": "smoothllm-cuda-blackwell", "configurePreset": "smoothllm-cuda-blackwell" }
   ],
   "testPresets": [
     {

@@ -8,7 +8,7 @@ namespace rad_wan_vae {
 constexpr int64_t max_spatial_axis = 8192;
 constexpr int64_t max_chunk_frames = 8;
 
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(__CUDACC__)
 __host__ __device__
 #endif
 inline bool frame_plane(const int32_t* geom, int64_t offsets, int64_t& plane) {
@@ -36,7 +36,7 @@ inline int check_history(const RadTensor* x, const RadTensor* history, const Rad
 }
 
 template<bool Temporal>
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(__CUDACC__)
 __host__ __device__
 #endif
 inline void history_cell(const uint16_t* x, uint16_t* history, uint16_t* out,
@@ -79,7 +79,7 @@ inline int check_expand(const RadTensor* x, const RadTensor* out, int64_t cin, i
     return rad_wan_dit::check_matrix(out, RAD_BF16, expanded, cout);
 }
 
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(__CUDACC__)
 __host__ __device__
 #endif
 inline bool check_expand_grid(const int32_t* geom, int64_t rows, int64_t expanded,
@@ -90,7 +90,7 @@ inline bool check_expand_grid(const int32_t* geom, int64_t rows, int64_t expande
     return rows == t * h * w && expanded == (t * st - drop) * h * w * s * s;
 }
 
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(__CUDACC__)
 __host__ __device__
 #endif
 inline int64_t expand_offset(int64_t row, int64_t c, int64_t h, int64_t w, int64_t cin,

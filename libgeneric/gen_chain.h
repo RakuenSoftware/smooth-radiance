@@ -14,6 +14,13 @@ struct GenChainRec {
     unsigned long long  check;
 };
 
+#if defined(__CUDACC__)
+__device__ __forceinline__ const GenChainRec* gen_chain_rec() { return nullptr; }
+__device__ __forceinline__ void gen_chain_acquire(bool = true) {}
+__device__ __forceinline__ void gen_chain_wait() {}
+__device__ __forceinline__ void gen_chain_wait_vec() {}
+__device__ __forceinline__ void gen_chain_done() {}
+#else
 __device__ __forceinline__ const GenChainRec* gen_chain_rec() {
     const GenChainRec* r = (const GenChainRec*)((const char*)__builtin_amdgcn_kernarg_segment_ptr() +
                                                 RAD_CHAIN_KARG_OFF);
@@ -95,6 +102,7 @@ __device__ __forceinline__ void gen_chain_done() {
     if (threadIdx.x == 0 && threadIdx.y == 0 && threadIdx.z == 0)
         __hip_atomic_fetch_add(r->ctr, 1ull, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
 }
+#endif
 
 constexpr long long kGenChainMaxRows = 32;
 inline bool gen_chain_rows_ok(long long rows) { return rows <= kGenChainMaxRows; }
