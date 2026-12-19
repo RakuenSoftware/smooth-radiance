@@ -48,13 +48,6 @@ git clone https://github.com/RakuenSoftware/smooth-radiance.git && cd smooth-rad
 ./scripts/build-deb.sh --no-hip                          # CPU host backend only
 ```
 
-On hosts with NVIDIA GPUs, `rad-setup-nvidia` (installed with `smooth-radiance-cuda` or run from `scripts/setup-nvidia.sh`) detects NVIDIA PCI hardware and installs the right driver branch automatically — the legacy R580 proprietary driver (`cuda-drivers-580`) + `libcublas-12-9` if a Pascal (`sm_60`/`sm_61`) GPU is detected, or `nvidia-open` + `libcublas` for Turing through Blackwell (or `libcublas` only inside containers) — and exits cleanly as a no-op on non-NVIDIA machines:
-
-```sh
-rad-setup-nvidia --check           # check GPU, driver, and cuBLAS status
-sudo rad-setup-nvidia --yes        # automated install if NVIDIA GPU is detected
-```
-
 Or invoke `dpkg-buildpackage` directly:
 
 ```sh

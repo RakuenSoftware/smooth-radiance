@@ -51,9 +51,6 @@ Depends:
  curl,
  jq,
  ca-certificates
-Suggests:
- nvidia-open | cuda-drivers-580 | nvidia-driver,
- libcublas-12-9 | libcublas-13-5 | libcublas-12-8 | libcublas12
 Provides: radiance, smooth-radiance
 Conflicts: radiance, smooth-radiance
 Description: Bare-metal NVIDIA CUDA GPU inference server (SmoothLLM distribution of Radiance)

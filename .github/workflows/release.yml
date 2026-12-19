@@ -282,9 +282,7 @@ jobs:
           for required in \
             "/opt/radiance/bin/radiance" \
             "/opt/radiance/bin/rad-convert" \
-            "/opt/radiance/bin/rad-setup-nvidia" \
             "/usr/bin/radiance" \
-            "/usr/bin/rad-setup-nvidia" \
             "/opt/radiance/share/radiance/kernels/libcuda.so" \
             "/opt/radiance/share/radiance/kernels/libgeneric.so" \
             "/opt/radiance/share/radiance/kernels/libavx.so"; do
