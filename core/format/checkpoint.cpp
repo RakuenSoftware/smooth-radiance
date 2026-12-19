@@ -3808,13 +3808,6 @@ void Checkpoint::detect_import() {
          * is the MX group: [1, 32]. */
         if (fp8_br_ == 1 && fp8_bc_ == 32) {
             import_ = Import::Fp8Mx;
-            /* No kernel decodes e4m3 against an e8m0 exponent plane, so the engine refuses the
-             * checkpoint at startup through import_refusal (engine_bringup's load_plugins). The
-             * checkpoint layer keeps the pairs as shipped for rad-convert, which re-quantises
-             * them into a served form. */
-            import_why_ = "it is MXFP8 (e4m3 codes, an e8m0 exponent per 32 of K), which no "
-                          "kernel serves; convert it with rad-convert, which re-quantises it "
-                          "into a served form";
         } else
             import_why_ = "mxfp8 without the MX form's [1, 32] weight_block_size is not one "
                           "this reads";

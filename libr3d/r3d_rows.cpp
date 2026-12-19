@@ -849,6 +849,11 @@ static const RadConstraint cMoeMxRelu2Fp8[] = {
     C_GE("n_expert", 2), C_LE("n_expert", 512), C_GE("top_k", 1), C_LE("top_k", 32),
     C_EQ("group", 128), C_IN("a_order", "token"), C_IN("dtype", "mxfp4a8"),
 };
+static const RadConstraint cMoeMx8Relu2Fp8[] = {
+    C_GE("M", 1), C_LE("M", 32767), C_DIV("N", 32), C_DIV("K", 128),
+    C_GE("n_expert", 2), C_LE("n_expert", 512), C_GE("top_k", 1), C_LE("top_k", 32),
+    C_EQ("group", 128), C_IN("a_order", "token"), C_IN("dtype", "mxfp8a8"),
+};
 /* `quant_act_i8` is the per-row int8 whose codes are in the int8 WMMA's step order, so its width
  * is a whole 16-byte step. `quant_act_i8g` is per group with row-major codes, as a dot2 GEMM reads
  * them; it is the activation of this library's i8a8 row. */
@@ -935,6 +940,8 @@ static const RadConstraint cMoeScatter[] = { C_GE("n_expert", 1), C_LE("n_expert
 static const RadConstraint cMoeGemmQ[] = { C_IN("dtype", "fp8a8f32"), C_GE("n_expert", 1),
                                            C_GE("top_k", 1) };
 static const RadConstraint cMoeGemmMxfp4[] = { C_IN("dtype", "mxfp4a8"), C_GE("n_expert", 1),
+                                               C_GE("top_k", 1) };
+static const RadConstraint cMoeGemmMxfp8[] = { C_IN("dtype", "mxfp8a8"), C_GE("n_expert", 1),
                                                C_GE("top_k", 1) };
 #ifdef R3D_EXPERT_IQR
 #define IQR_GATE_CONSTRAINTS(even, odd) { C_IN("dtype", "i8a8h"), C_IN("a_order", "token"), \
@@ -2533,6 +2540,12 @@ ROW_DEV_NOTUNE("moe_gemm_iqr", "moe_gemm_q", "moe",
     "E4M3 a with f32 a_scale per (row, 128 of K); E2M1 (packed, two a byte) weight tables with E8M0 w_scale per (row, 32 of K); K % 128; equal classes; token or sorted a; y bf16 in sorted order",
     R3D_PRIO_ONLY, cMoeGemmMxfp4, r3d_rad_moe_gemm_mxfp4a8, nullptr, nullptr, nullptr, nullptr, nullptr),
 
+ ROW_DEV_NOTUNE("moe_gemm_mxfp8a8", "moe_gemm_q", "moe",
+    "The grouped GEMM with canonical MXFP8 experts: y[i] = a[sorted_tok[i]/top_k] @ w_e^T, e the expert of sorted row i",
+    "parallel-expert GEMV (KL={4,8}, software-pipelined prefetch) for decode and 16x128 tiled f16 WMMA for prefill; E4M3 weights with E8M0 scales per 32 of K",
+    "E4M3 a with f32 a_scale per (row, 32 or 128 of K); E4M3 weight tables with E8M0 w_scale per (row, 32 of K); K % 128; equal classes; token or sorted a; y bf16 in sorted order",
+    R3D_PRIO_ONLY, cMoeGemmMxfp8, r3d_rad_moe_gemm_mxfp8a8, nullptr, nullptr, nullptr, nullptr, nullptr),
+
   /* ------------------------------------------------------------------ r3d_moe_gemm_w4a8.hip
    *
    * The grouped int4 GEMM: the two's-complement int4 weight (nibbles, -8..7) against an int8 or
@@ -3804,6 +3817,12 @@ ROW_DEV_NOTUNE("moe_mxfp4_relu2_fp8", "moe_gemm_q_relu2_fp8", "moe",
     "N multiple 32, K multiple 128, group 128, parts 1, out_group 32, n_expert 2..512, a_order token, dtype mxfp4a8, a_group 32 or 128",
     "E2M1 and E8M0 weights, E4M3 activations and f32 scales; E4M3 codes [T, N] and f32 scales [T, N/32] out",
     R3D_PRIO_ONLY, cMoeMxRelu2Fp8, r3d_rad_moe_mxfp4_relu2_fp8),
+
+ROW_DEV_NOTUNE("moe_mxfp8_relu2_fp8", "moe_gemm_q_relu2_fp8", "moe",
+    "fused canonical MXFP8 grouped GEMM + clamped relu^2 + per-32 E4M3 quantiser (parallel-expert GEMV for decode, tiled WMMA for prefill)",
+    "N multiple 32, K multiple 128, group 128, parts 1, out_group 32, n_expert 2..512, a_order token, dtype mxfp8a8, a_group 32 or 128",
+    "E4M3 and E8M0 weights, E4M3 activations and f32 scales; E4M3 codes [T, N] and f32 scales [T, N/32] out",
+    R3D_PRIO_ONLY, cMoeMx8Relu2Fp8, r3d_rad_moe_mxfp8_relu2_fp8),
 };
 #undef ROW_DEV_NOTUNE
 #undef ROW_DEV
@@ -4053,8 +4072,9 @@ extern "C" int rad_kernel_chain(int i) {
         /* unquantised bf16 experts, int8 experts, and MoE gathers at decode heights */
         "moe_gemm_bf16", "moe_gemm_i8a8", "moe_gemm_i8a8_gated",
         "moe_gather", "moe_gather_inv_bf16",
-        /* MXFP4 experts (plain and fused relu2_fp8) and Mistral 5 Nano (mistrallarge5) ops */
-        "moe_gemm_mxfp4a8", "moe_mxfp4_relu2_fp8", "quant_act_fp8_bf16", "quant_act_fp8_g32",
+        /* MXFP4/MXFP8 experts (plain and fused relu2_fp8) and Mistral 5 Nano (mistrallarge5) ops */
+        "moe_gemm_mxfp4a8", "moe_gemm_mxfp8a8", "moe_mxfp4_relu2_fp8", "moe_mxfp8_relu2_fp8",
+        "quant_act_fp8_bf16", "quant_act_fp8_g32",
         "relu2_clamped_bf16", "relu2_clamped_quant_fp8_g32", "relu2_clamped_had_quant_i8g",
         "wres_read_bf16", "wres_read_had_quant_i8g", "wres_read_had_quant_i8g_dual",
         "gdp_gate_norm_had_quant_i8g", "wres_write_bf16",

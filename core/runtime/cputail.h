@@ -53,14 +53,22 @@ constexpr int kCtMaxSlots = 256;     /* rows * top_k */
 constexpr int kCtMaxNe    = 512;     /* experts a rank's layer */
 constexpr int kCtMaxJobs  = 128;
 constexpr int kCtMaxEmbd  = 4096;
-constexpr int kCtMaxFf    = 1024;    /* widest class slice of an expert on a rank */
-constexpr int kCtMaxPools = 4;
+constexpr int kCtMaxFf    = 4096;    /* widest class slice of an expert on a rank */
+constexpr int kCtMaxPools = 64;
 constexpr int kCtMaxLayers = 128;
 /* The largest layer the merge's on-card fallback serves (its LDS tile); ct_post engages only
  * layers within it, so a timeout always has the fallback. */
 constexpr int kCtFbEmbd = 2560;
 constexpr int kCtFbFf   = 512;
 
+constexpr int kCtKindI8         = 0;
+constexpr int kCtKindMxFp4Relu2 = 1;
+constexpr int kCtKindMxFp8Relu2 = 2;
+
+struct CtPools {
+    uint64_t lo[kCtMaxPools], hi[kCtMaxPools];
+    int32_t  n;
+};
 struct CtJob {
     uint64_t gu, gus, dn, dns;      /* host addresses: codes [N, K] int8, scales [N, K/128] bf16 */
     int32_t  cls, row0, n, pad;     /* parity class; first `edn` row; rows */
@@ -70,10 +78,13 @@ struct CtBox {
     CtJob    jobs[kCtMaxJobs];
     int32_t  slot[kCtMaxSlots];     /* by edn row: the flat (token * top_k + j) slot */
     int32_t  n_jobs, rows, top_k, layer;
-    int32_t  n_embd, a_group, check, pad;
-    int32_t  wq0, wq1, wmax, pad3;
+    int32_t  n_embd, a_group, check, kind;
+    int32_t  wq0, wq1, wmax, relu2_round;
+    float    relu2_limit;
+    int32_t  ue8m0, pad4, pad5;
+    CtPools  pools;                 /* populated once in ct_open; read by ct_post_k */
     alignas(64) int8_t aq[kCtMaxRows * kCtMaxEmbd];
-    alignas(64) float  as[kCtMaxRows * kCtMaxEmbd / 128];
+    alignas(64) float  as[kCtMaxRows * kCtMaxEmbd / 32];
     alignas(64) uint32_t seq;
     uint32_t pad2[15];
 };
@@ -99,10 +110,6 @@ struct CtCtl {
     uint32_t verdict_seq, verdict_ok;   /* the merge's block 0 tells the others */
     uint32_t in_flight;             /* 1 while mailbox `ctr` may still be in use by CPU workers */
     uint32_t pad_ctl;
-};
-struct CtPools {
-    uint64_t lo[kCtMaxPools], hi[kCtMaxPools];
-    int32_t  n;
 };
 
 #if defined(__HIPCC__)
@@ -204,11 +211,12 @@ RAD_CT_HD inline bool ct_ctl_try_claim_box(CtCtl* ctl, const uint32_t* done) {
 }  /* namespace rad */
 
 extern "C" int rad_ct_wall_clock_khz(int device);
-extern "C" int rad_ct_post_launch(int32_t* eoff, int32_t* sorted, int T,
-                                  int ne, void* const* map, rad::CtPools pools, const int8_t* aq,
+extern "C" int rad_ct_post_launch(int32_t* eoff, int32_t* sorted, int32_t* inv, int T,
+                                  int ne, void* const* map, const int8_t* aq,
                                   const float* as, int rows, int n_embd, int n_as, int top_k,
                                   int cap, int check, rad::CtBox* box, const uint32_t* done,
                                   rad::CtCtl* ctl, int layer, int wq0, int wq1, int wmax,
+                                  int kind, float relu2_limit, int relu2_round, int ue8m0,
                                   void* stream);
 extern "C" int rad_ct_merge_launch(rad::CtCtl* ctl, const uint32_t* done, const uint16_t* plane,
                                    uint16_t* edn, int n_embd, int check, rad::CtStats* host_st,

@@ -117,6 +117,7 @@ struct CtLayer {
     std::vector<int32_t> slots;       /* the weight tables its four parts live in */
     int64_t wq[2] = { 0, 0 };
     int64_t wmax = 0;
+    int     kind = 0;
     bool    bound = false;
     bool    seen = false;
 };
@@ -185,6 +186,8 @@ struct CtState {
 
     /* The layer being worked (written by thread 0 before `go`). */
     int      n_jobs = 0, rows = 0, top_k = 0, layer = 0, n_embd = 0, a_group = 128;
+    int      kind = 0, relu2_round = 1, ue8m0 = 1;
+    float    relu2_limit = 16.0f;
     int64_t  wq[2] = { 0, 0 }, wmax = 0;
     CtJob    jobs[kCtMaxJobs];
     int32_t  job_ti[kCtMaxJobs + 1];      /* first tail index of each job */
@@ -202,6 +205,9 @@ struct CtState {
     std::vector<int8_t>   q_q;         /* [kCtMaxSlots][kCtMaxFf] */
     std::vector<int32_t>  q_bias;      /* [kCtMaxSlots][kCtMaxFf / 8] */
     std::vector<float>    q_sc;        /* [kCtMaxSlots][kCtMaxFf / 128] */
+    /* Pre-decoded & pre-scaled float activations for MXFP4 / MXFP8 AVX2 workers. */
+    std::vector<float>    a_f32;       /* [kCtMaxRows][kCtMaxEmbd] */
+    std::vector<float>    q_f32;       /* [kCtMaxSlots][kCtMaxFf] */
 
     /* Counters, thread 0's. */
     uint64_t n_layers = 0, n_jobs_tot = 0, n_rows_tot = 0, bytes_tot = 0;

@@ -698,7 +698,9 @@ int64_t r3dh_rad_mqa_attn_sparse_h256_scratch(const RadArgs* a);
 int     r3dh_rad_router_sigmoid_gemm_topk_scatter_init(const RadParam*, int, int, int, void**);
 void    r3dh_rad_router_sigmoid_gemm_topk_scatter_fini(void* inst);
 int     r3dh_rad_router_sigmoid_gemm_topk_scatter(const RadArgs* a, RadStream s);
+int     r3d_rad_moe_gemm_mxfp8a8(const RadArgs* a, RadStream s);
 int     r3d_rad_moe_mxfp4_relu2_fp8(const RadArgs* a, RadStream s);
+int     r3d_rad_moe_mxfp8_relu2_fp8(const RadArgs* a, RadStream s);
 }  /* extern "C" */
 
 #endif  /* RAD_R3D_PLUGIN_H */
