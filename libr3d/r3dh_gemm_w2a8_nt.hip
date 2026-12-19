@@ -228,10 +228,16 @@ void r3dh_gemm_w2a8_dec_kernel(
 #pragma unroll
     for (int m = 0; m < MR; ++m) acc[m] = 0.f;
 
+    typedef unsigned r3dh_u4v __attribute__((ext_vector_type(4)));
+    typedef __attribute__((address_space(1))) const unsigned* r3dh_gu1;
+    typedef __attribute__((address_space(1))) const r3dh_u4v* r3dh_gu4;
+    const r3dh_gu1 gWs = (r3dh_gu1)Ws;
+    const r3dh_gu1 gWq = (r3dh_gu1)Wq;
     auto fetch_w = [&](int g, unsigned& d_out, uint4& w_out) {
-      d_out = Ws[((size_t)(t * kpb + g)) * 16 + c];
+      d_out = gWs[((size_t)(t * kpb + g)) * 16 + c];
       const size_t wbase = ((size_t)(t * kpb + g) * WAVE32 + c) * 4 + (size_t)p * 64;
-      w_out = *(const uint4*)(Wq + wbase);
+      const r3dh_u4v v = *(r3dh_gu4)(gWq + wbase);
+      w_out = make_uint4(v[0], v[1], v[2], v[3]);
     };
 
     if (kpb > 0) {
