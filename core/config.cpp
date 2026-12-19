@@ -1368,8 +1368,9 @@ const std::vector<ConfigOpt>& config_opts() {
                 "--draft-depth-load: the fewest drafting sequences of a step the\nload-aware rule decides (default 5)",
                 &Config::draft_depth_load_from, 1, 64),
         opt_int("--draft-depth-load-min", "N",
-                "--draft-depth-load: rounds a load-aware step always runs (default 2)",
-                &Config::draft_depth_load_min, 1, 16),
+                "--draft-depth-load: rounds a load-aware step always runs (default 2; 0 disables "
+                "speculation under load in fixed-depth mode while keeping history synced)",
+                &Config::draft_depth_load_min, 0, 16),
         opt_bool("--draft-depth-load-late", "MODE",
                 "on (default) | off -- --draft-depth-load: choose each row's verified\n"
                 "drafts again when the next verify is issued, from the laws read by then",
@@ -2197,14 +2198,14 @@ int config_parse(int argc, char** argv, Config* c) {
         c->draft_coupling = true;
     }
     if (c->draft_depth_load) {
-        if (!c->draft_depth_adaptive) {
-            RAD_ERR("--draft-depth-load on needs --draft-depth adaptive: it decides the adaptive "
-                    "chain's rounds for a step of several sequences");
-            return RAD_E_INVAL;
-        }
-        if (c->draft_depth_stat != 0) {
+        if (c->draft_depth_adaptive && c->draft_depth_stat != 0) {
             RAD_ERR("--draft-depth-load on needs --draft-depth-stat top: its tables and the late "
                     "choice of the verify's rows read each round's largest probability");
+            return RAD_E_INVAL;
+        }
+        if (c->draft_depth_adaptive && c->draft_depth_load_min < 1) {
+            RAD_ERR("--draft-depth-load-min 0 is only supported with --draft-depth fixed; "
+                    "adaptive mode requires >= 1");
             return RAD_E_INVAL;
         }
     }

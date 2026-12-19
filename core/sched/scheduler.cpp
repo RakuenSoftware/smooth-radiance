@@ -4644,6 +4644,26 @@ int Scheduler::serial_begin(int* rounds, SerialRow* out, int max) {
     if (depth > 0 && *rounds > depth) *rounds = depth;
     if (*rounds > RAD_SCHED_MAX_SPEC) *rounds = RAD_SCHED_MAX_SPEC;
 
+    /* Fixed-depth load throttling (--draft-depth-load on with --draft-depth fixed): when at least
+     * draft_depth_load_from sequences can draft on this step, cap the speculative rounds to
+     * draft_depth_load_min (0 disables drafting on the step while still running the 1-layer
+     * history pass so the MTP head's KV stays synced for instant resume when concurrency drops). */
+    if (may_draft && cfg_.draft_depth_load && !cfg_.draft_depth_adaptive) {
+        int n_elig = 0;
+        for (const StepEntry& e : plan_.e) {
+            if (!e.produces_token) continue;
+            SchedReq* sp = draft_slot_locked(e.slot);
+            if (sp && draft_spec_eligible(*sp->req)) ++n_elig;
+        }
+        if (n_elig >= std::max(1, cfg_.draft_depth_load_from)) {
+            if (cfg_.draft_depth_load_min <= 0) {
+                may_draft = false;
+            } else if (*rounds > cfg_.draft_depth_load_min) {
+                *rounds = cfg_.draft_depth_load_min;
+            }
+        }
+    }
+
     /* Under the adaptive window, no more rounds than the deepest sequence wants. A round is one
      * head pass over every drafting row, and a sequence that wants fewer verifies the first of
      * them (expect_draft, set_draft); a round past the deepest window drafts for nobody. Only a
