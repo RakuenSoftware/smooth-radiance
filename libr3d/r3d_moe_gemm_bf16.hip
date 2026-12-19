@@ -289,6 +289,72 @@ R3D_MBE_BODY
 #undef MBE_KNAME MBE_MR MBE_VGPR MBE_ACC
 #undef R3D_MBE_BODY
 
+/* Decode / small-batch path (T <= 512, acc == 0): one 4-wave workgroup per (64-col tile, sorted row)
+ * instead of MR=64 blocks that serialise up to 64 distinct experts inside a few workgroups (e.g. at
+ * Concurrency 4 M=28 -> T=224, MR=64 launched only 4 blocks in Y). Zero LDS, zero barriers, exact
+ * same 64-K-tile (4 x 16-wide) wmma_bf16 accumulation order -> bit-for-bit identical. */
+template <class CH>
+__global__ __launch_bounds__(4 * kWave) R3D_WAVES(4) void moe_bf16_dec_kernel(
+    const uint16_t* __restrict__ a,
+    const int32_t* __restrict__ sorted, const int32_t* __restrict__ off, R3dTab tw,
+    uint16_t* __restrict__ y, int T, int N, int K, int a_ld, int y_ld,
+    int n_expert, int top_k, int a_sorted)
+{
+    if (CH::on) r3dh_chain_wait();
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t lane = tid & (kWave - 1);
+    const uint32_t wv   = tid / kWave;
+    const uint32_t r    = lane & 15;
+
+    const int m = (int)blockIdx.y;
+    const uint32_t nc = ((uint32_t)blockIdx.x * 4u + wv) * 16u + r;
+
+    if (m >= off[0]) {
+        const int s = sorted[m];
+        const int tok = (s < 0) ? -1 : (a_sorted ? m : s / top_k);
+        int e = -1;
+        int lo = 0, hi = n_expert;
+        while (lo < hi) {
+            const int mid = (lo + hi) >> 1;
+            if (off[mid + 1] <= m) lo = mid + 1;
+            else hi = mid;
+        }
+        if (lo < n_expert && off[lo] <= m && m < off[lo + 1]) e = lo;
+
+        float acc = 0.0f;
+        if (e >= 0) {
+            const int n_real = (int)(nc < (uint32_t)N ? nc : (uint32_t)N - 1);
+            const uint16_t* wrow = (const uint16_t*)r3d_tab_at(tw, e) + (size_t)n_real * tw.ld;
+            const int rr = (tok < 0) ? 0 : tok;
+            const uint16_t* arow = a + (size_t)rr * a_ld;
+
+            for (int kt = 0; kt < K; kt += kKT) {
+                v8float blk = v8float{ 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
+#pragma unroll
+                for (int k = 0; k < kKT; k += 16) {
+                    const r3d_u32x4 aq0 = *(const r3d_u32x4*)(arow + kt + k);
+                    const r3d_u32x4 aq1 = *(const r3d_u32x4*)(arow + kt + k + 8);
+                    const r3d_u32x4 wq0 = *(const r3d_u32x4*)(wrow + kt + k);
+                    const r3d_u32x4 wq1 = *(const r3d_u32x4*)(wrow + kt + k + 8);
+                    const uint32_t adw[8] = { aq0.x, aq0.y, aq0.z, aq0.w, aq1.x, aq1.y, aq1.z, aq1.w };
+                    const uint32_t wdw[8] = { wq0.x, wq0.y, wq0.z, wq0.w, wq1.x, wq1.y, wq1.z, wq1.w };
+                    v16short fa, fb;
+#pragma unroll
+                    for (int g = 0; g < 8; ++g) {
+                        fa[2 * g] = (short)(adw[g] & 0xffffu); fa[2 * g + 1] = (short)(adw[g] >> 16);
+                        fb[2 * g] = (short)(wdw[g] & 0xffffu); fb[2 * g + 1] = (short)(wdw[g] >> 16);
+                    }
+                    blk = wmma_bf16(fa, fb, blk);
+                }
+                acc += blk[0];
+            }
+        }
+        if (lane < 16 && nc < (uint32_t)N)
+            y[(size_t)m * y_ld + nc] = f32_to_bf16(acc);
+    }
+    if (CH::on) r3dh_chain_done();
+}
+
 }  // namespace
 
 extern "C" {
@@ -311,6 +377,18 @@ int r3d_rad_moe_gemm_bf16(const RadArgs* a, RadStream s)
 
     R3dMoeCfg c; r3d_cfg_moe(a, &c);   // the tune's row count (16, 32 or 64), 64 untuned
     const bool ch = r3d_geti_or(a, "chain", 0) != 0 && T <= 512;
+    if (!c.acc && T <= 512 && (a_ld & 7) == 0 && (tw.ld & 7) == 0) {
+        dim3 grid((unsigned)((N + 63) / 64), (unsigned)T), blk(4 * kWave);
+        if (ch)
+            moe_bf16_dec_kernel<r4dchain><<<grid, blk, 0, (hipStream_t)s>>>(
+                (const uint16_t*)r3d_p(at), (const int32_t*)r3d_p(st), (const int32_t*)r3d_p(ot), tw,
+                (uint16_t*)r3d_wp(yt), (int)T, (int)N, (int)K, a_ld, y_ld, n_expert, top_k, a_sorted);
+        else
+            moe_bf16_dec_kernel<HaloUnchained><<<grid, blk, 0, (hipStream_t)s>>>(
+                (const uint16_t*)r3d_p(at), (const int32_t*)r3d_p(st), (const int32_t*)r3d_p(ot), tw,
+                (uint16_t*)r3d_wp(yt), (int)T, (int)N, (int)K, a_ld, y_ld, n_expert, top_k, a_sorted);
+        return hipGetLastError() == hipSuccess ? RAD_OK : R3D_NO(RAD_E_DEVICE);
+    }
 #define R3D_LM(MR, KERN)                                                                            \
     do {                                                                                            \
         dim3 grid((unsigned)((N + kNBlock - 1) / kNBlock), (unsigned)((T + MR - 1) / MR)),          \

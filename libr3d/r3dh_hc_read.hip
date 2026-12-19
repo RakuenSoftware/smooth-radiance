@@ -357,8 +357,10 @@ __device__ __forceinline__ uint32_t hcf_pk(float a, float b) {
 }
 
 /* ---- the norm scales: one block a (row, stream), sc[m][c] = rsqrt(ss/n + eps) ------------ */
+template <class CH = HaloUnchained>
 __global__ __launch_bounds__(256) void hcf_stats_kernel(const uint16_t* __restrict__ h, long hrow,
                                                         float* __restrict__ sc, int n, float eps) {
+    if (CH::on) r3dh_chain_wait();
     __shared__ float red[8];
     const int m = blockIdx.x, c = blockIdx.y, tid = threadIdx.x;
     const uint4* hr = (const uint4*)(h + (long)m * hrow + (long)c * n);
@@ -384,6 +386,7 @@ __global__ __launch_bounds__(256) void hcf_stats_kernel(const uint16_t* __restri
         for (int i = 0; i < 8; ++i) t += red[i];
         sc[m * kHcfMaxHc + c] = 1.0f / sqrtf(t / (float)n + eps);
     }
+    if (CH::on) r3dh_chain_done();
 }
 
 /* ---- the down product, decode form: a block a (16-column tile, K slice) -------------------
@@ -398,12 +401,13 @@ __global__ __launch_bounds__(256) void hcf_stats_kernel(const uint16_t* __restri
 constexpr int kHcfSub = 128;       /* k a staged group: one scale group, a k step a wave */
 constexpr int kHcfSubMax = 8;      /* groups a slice at most */
 
-template <int RT, bool BF = false>
+template <int RT, bool BF = false, class CH = HaloUnchained>
 __global__ __launch_bounds__(256) void hcf_down_dec_kernel(
     const uint16_t* __restrict__ h, long hrow, const float* __restrict__ gain, float wadd,
     const float* __restrict__ sc, const uint8_t* __restrict__ down, long dld,
     const uint16_t* __restrict__ injw, float* __restrict__ P, long pslice, int pw,
     int rows, int n, int hc, int HN, int lr) {
+    if (CH::on) r3dh_chain_wait();
     constexpr int NP = kHcfSub + 8, NB = RT * 16 * NP;
     constexpr int LB = (2 * NB * 2 > 8 * RT * 8 * 32 * 4) ? 2 * NB * 2 : 8 * RT * 8 * 32 * 4;
     __shared__ __attribute__((aligned(16))) unsigned char lds[LB];
@@ -536,6 +540,7 @@ __global__ __launch_bounds__(256) void hcf_down_dec_kernel(
         const int m = p * 16 + accRow(ln, e);
         if (m < rows) Ps[(long)m * pw + ct * 16 + (ln & 15)] = v;
     }
+    if (CH::on) r3dh_chain_done();
 }
 
 /* ---- decode at up to sixteen rows: N once, then a down product with no staging ------------
@@ -1471,31 +1476,34 @@ __global__ __launch_bounds__(256) void hcf_plane_kernel(const uint8_t* __restric
 /* ---- the partials' sum: d = bf16(silu(sum_s P[s][m][j] / hc)) as f16, and the inject gains -
  * One thread an output, the ns partials loaded together (unrolled to kHcfDecS) and summed in
  * slice order, once for every block of the up kernel. */
-template <bool BF = false>
+template <bool BF = false, class CH = HaloUnchained>
 __global__ __launch_bounds__(256) void hcf_dsum_kernel(const float* __restrict__ P, long pslice,
                                                        int pw, int ns, uint16_t* __restrict__ D,
                                                        uint16_t* __restrict__ inj, long irow,
                                                        int rows, int hc, int lr) {
+    if (CH::on) r3dh_chain_wait();
     const int width = lr + (inj ? hc : 0);
     const long o = (long)blockIdx.x * 256 + threadIdx.x;
-    if (o >= (long)rows * width) return;
-    const int m = (int)(o / width), j = (int)(o - (long)m * width);
-    const float* pp = P + (long)m * pw + j;
-    float t[kHcfDecS];
+    if (o < (long)rows * width) {
+        const int m = (int)(o / width), j = (int)(o - (long)m * width);
+        const float* pp = P + (long)m * pw + j;
+        float t[kHcfDecS];
 #pragma unroll
-    for (int s = 0; s < kHcfDecS; ++s) t[s] = s < ns ? pp[(long)s * pslice] : 0.0f;
-    float v = 0.0f;
+        for (int s = 0; s < kHcfDecS; ++s) t[s] = s < ns ? pp[(long)s * pslice] : 0.0f;
+        float v = 0.0f;
 #pragma unroll
-    for (int s = 0; s < kHcfDecS; ++s)
-        if (s < ns) v += t[s];
-    const float inv_hc = 1.0f / (float)hc;
-    if (j < lr) {
-        v *= inv_hc;
-        v = v * hcf_sigmoid(v);
-        D[(long)m * lr + j] = (uint16_t)hcf_pk<BF>(bf16_to_f32(f32_to_bf16(v)), 0.0f);
-    } else {
-        inj[(long)m * irow + (j - lr)] = f32_to_bf16(2.0f * hcf_sigmoid(v * inv_hc));
+        for (int s = 0; s < kHcfDecS; ++s)
+            if (s < ns) v += t[s];
+        const float inv_hc = 1.0f / (float)hc;
+        if (j < lr) {
+            v *= inv_hc;
+            v = v * hcf_sigmoid(v);
+            D[(long)m * lr + j] = (uint16_t)hcf_pk<BF>(bf16_to_f32(f32_to_bf16(v)), 0.0f);
+        } else {
+            inj[(long)m * irow + (j - lr)] = f32_to_bf16(2.0f * hcf_sigmoid(v * inv_hc));
+        }
     }
+    if (CH::on) r3dh_chain_done();
 }
 
 /* One quarter of a group's W_up rows into registers: thread t takes sixteen-code chunks t,
@@ -2103,10 +2111,11 @@ static int hcf_launch_lr(const RadArgs* a, RadStream s, const HcPlan& p, float e
 #undef HCF_DEC1
         }
     } else {
-    hcf_stats_kernel<<<dim3((unsigned)rows, (unsigned)hc), 256, 0, st>>>(hp, hrow, scs, (int)n, eps);
-    {
+    auto launch_dec_multi = [&](auto tag) {
+        using CH = decltype(tag);
+        hcf_stats_kernel<CH><<<dim3((unsigned)rows, (unsigned)hc), 256, 0, st>>>(hp, hrow, scs, (int)n, eps);
         const dim3 grid((unsigned)(lr / 16), (unsigned)S);
-#define HCF_DEC(RT) hcf_down_dec_kernel<RT, BF><<<grid, 256, 0, st>>>(hp, hrow, wp, wadd, scs, dp, dld, \
+#define HCF_DEC(RT) hcf_down_dec_kernel<RT, BF, CH><<<grid, 256, 0, st>>>(hp, hrow, wp, wadd, scs, dp, dld, \
             ip, P, pslice, pw, (int)rows, (int)n, (int)hc, (int)HN, (int)lr)
         switch ((rows + 15) / 16) {
             case 1: HCF_DEC(1); break;
@@ -2115,7 +2124,8 @@ static int hcf_launch_lr(const RadArgs* a, RadStream s, const HcPlan& p, float e
             default: HCF_DEC(4); break;
         }
 #undef HCF_DEC
-    }
+    };
+    if (chain) launch_dec_multi(r4dchain{}); else launch_dec_multi(HaloUnchained{});
     }
     if (hipGetLastError() != hipSuccess) return R3DH_NO(RAD_E_DEVICE);
 
@@ -2170,14 +2180,18 @@ static int hcf_launch_lr(const RadArgs* a, RadStream s, const HcPlan& p, float e
         return hipGetLastError() == hipSuccess ? RAD_OK : R3DH_NO(RAD_E_DEVICE);
     }
     const long nout = rows * (lr + (injp ? hc : 0));
-    hcf_dsum_kernel<BF><<<dim3((unsigned)((nout + 255) / 256)), 256, 0, st>>>(P, pslice, pw, S, Dd, injp,
-                                                                         irow, (int)rows, (int)hc,
-                                                                         (int)lr);
-#define HCF_UP(RT) hcf_upmix_kernel<RT, 4, LR, BF, 8, false, HaloUnchained, BF><<<ugrid, 256, smem, st>>>( \
-        Dd, nullptr, 0, 0, 0, upp, uld, Upl, hp, hrow, wp, wadd, scs, xp, xrow, qp, qsp, qrow, srow, rqp, \
-        rsp, rqrow, rsrow, (int)rows, (int)n, i8)
-    if (RTu == 1) HCF_UP(1); else HCF_UP(2);
+    auto launch_up_multi = [&](auto tag) {
+        using CH = decltype(tag);
+        hcf_dsum_kernel<BF, CH><<<dim3((unsigned)((nout + 255) / 256)), 256, 0, st>>>(P, pslice, pw, S, Dd, injp,
+                                                                              irow, (int)rows, (int)hc,
+                                                                              (int)lr);
+#define HCF_UP(RT) hcf_upmix_kernel<RT, 4, LR, BF, 8, false, CH, BF><<<ugrid, 256, smem, st>>>( \
+            Dd, nullptr, 0, 0, 0, upp, uld, Upl, hp, hrow, wp, wadd, scs, xp, xrow, qp, qsp, qrow, srow, rqp, \
+            rsp, rqrow, rsrow, (int)rows, (int)n, i8)
+        if (RTu == 1) HCF_UP(1); else HCF_UP(2);
 #undef HCF_UP
+    };
+    if (chain) launch_up_multi(r4dchain{}); else launch_up_multi(HaloUnchained{});
     return hipGetLastError() == hipSuccess ? RAD_OK : R3DH_NO(RAD_E_DEVICE);
 }
 
