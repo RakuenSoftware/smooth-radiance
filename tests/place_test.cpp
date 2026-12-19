@@ -5996,4 +5996,69 @@ TEST(mapped_tier_misfits_fail_plan_and_survive_expert_fill) {
     }
 }
 
+TEST(directio_read_batch_and_keepalive) {
+    char tmpl[] = "/tmp/rad_dio_batch_XXXXXX";
+    const int tfd = ::mkstemp(tmpl);
+    REQUIRE(tfd >= 0);
+    ::close(tfd);
+
+    const int64_t kBytes = 4 * MiB;
+    void* src_raw = nullptr;
+    void* dst_raw = nullptr;
+    REQUIRE_EQ(::posix_memalign(&src_raw, 4096, (size_t)kBytes), 0);
+    REQUIRE_EQ(::posix_memalign(&dst_raw, 4096, (size_t)kBytes), 0);
+    auto* src = static_cast<uint8_t*>(src_raw);
+    auto* dst = static_cast<uint8_t*>(dst_raw);
+    for (int64_t i = 0; i < kBytes; ++i) src[i] = (uint8_t)((i * 131 + (i >> 12) * 17) & 0xff);
+
+    {
+        DirectFile fw;
+        REQUIRE_EQ(fw.open(tmpl, RAD_DIO_WRITE | RAD_DIO_TRUNC | RAD_DIO_ALLOW_BUFFERED), RAD_OK);
+        REQUIRE_EQ(fw.write_at(src, 0, kBytes), RAD_OK);
+        fw.close();
+    }
+
+    DirectFile fr;
+    REQUIRE_EQ(fr.open(tmpl, RAD_DIO_READ | RAD_DIO_ALLOW_BUFFERED), RAD_OK);
+
+    /* Large aligned read_at (>= 2 MiB exercises async io_uring 1 MiB piece fan-out when O_DIRECT). */
+    std::memset(dst, 0, (size_t)kBytes);
+    REQUIRE_EQ(fr.read_at(dst, 0, kBytes), RAD_OK);
+    CHECK_EQ(std::memcmp(dst, src, (size_t)kBytes), 0);
+
+    /* Scattered aligned read_batch via io_uring. */
+    std::memset(dst, 0, (size_t)kBytes);
+    const DirectRead ops[4] = {
+        { dst + 0 * 65536, 3 * MiB,        65536 },
+        { dst + 1 * 65536, 1 * MiB + 4096, 65536 },
+        { dst + 2 * 65536, 0,              65536 },
+        { dst + 3 * 65536, 2 * MiB + 8192, 65536 },
+    };
+    REQUIRE_EQ(fr.read_batch(ops, 4), RAD_OK);
+    CHECK_EQ(std::memcmp(dst + 0 * 65536, src + 3 * MiB,        65536), 0);
+    CHECK_EQ(std::memcmp(dst + 1 * 65536, src + 1 * MiB + 4096, 65536), 0);
+    CHECK_EQ(std::memcmp(dst + 2 * 65536, src + 0,              65536), 0);
+    CHECK_EQ(std::memcmp(dst + 3 * 65536, src + 2 * MiB + 8192, 65536), 0);
+
+    /* Misaligned read_batch fallback. */
+    uint8_t small[500] = {};
+    const DirectRead mis[2] = {
+        { small,       13,   200 },
+        { small + 200, 4100, 300 },
+    };
+    REQUIRE_EQ(fr.read_batch(mis, 2), RAD_OK);
+    CHECK_EQ(std::memcmp(small,       src + 13,   200), 0);
+    CHECK_EQ(std::memcmp(small + 200, src + 4100, 300), 0);
+
+    /* keepalive_read + drop_page_cache. */
+    CHECK_EQ(fr.keepalive_read(kBytes), RAD_OK);
+    CHECK_EQ(fr.keepalive_read(kBytes), RAD_OK);
+    fr.drop_page_cache(0, kBytes);
+
+    fr.close();
+    std::free(src_raw);
+    std::free(dst_raw);
+    ::unlink(tmpl);
+}
+
 RAD_TEST_MAIN()

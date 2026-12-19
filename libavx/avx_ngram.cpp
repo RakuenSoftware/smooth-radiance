@@ -1151,7 +1151,22 @@ int stream_publish(const OpenFile& tf, RowCache& rc, ReadRing& rr, Gather& g,
     if (depth > 0xffff) depth = 0xffff;
     static thread_local std::vector<uint32_t> freebuf;
     static thread_local std::vector<uint8_t>  landed;
+    static thread_local std::vector<size_t>   order;
     landed.assign(total, 0);
+    order.resize(total);
+    for (size_t i = 0; i < total; ++i) order[i] = i;
+    /* Fisher-Yates shuffle of submission order when total >= 4: breaks up adjacent-page /
+     * single-channel NVMe stalls while publishing each row to its exact claimed slot. */
+    if (total >= 4) {
+        static thread_local uint64_t rng = 0x9e3779b97f4a7c15ULL;
+        for (size_t i = total - 1; i > 0; --i) {
+            rng ^= rng >> 12;
+            rng ^= rng << 25;
+            rng ^= rng >> 27;
+            const size_t j = (size_t)((rng * 0x2545F4914F6CDD1DULL) % (i + 1));
+            std::swap(order[i], order[j]);
+        }
+    }
     uint8_t* bounce = g.bounce_for(depth * (size_t)stride, (size_t)A);
     int status = bounce ? RAD_OK : RAD_E_NOMEM;
     freebuf.clear();
@@ -1203,7 +1218,8 @@ int stream_publish(const OpenFile& tf, RowCache& rc, ReadRing& rr, Gather& g,
         while (may_start && next < total && !freebuf.empty()) {
             const uint32_t buf = freebuf.back();
             freebuf.pop_back();
-            const SpanRead& r = reads[next];
+            const size_t idx_r = order[next];
+            const SpanRead& r = reads[idx_r];
             const long long a = (long long)r.key & ~(A - 1);
             const long long e = ((long long)r.key + n + A - 1) & ~(A - 1);
             const unsigned idx = tail & *rr.sq_mask;
@@ -1214,7 +1230,7 @@ int stream_publish(const OpenFile& tf, RowCache& rc, ReadRing& rr, Gather& g,
             s->off       = (uint64_t)a;
             s->addr      = (uint64_t)(uintptr_t)(bounce + (size_t)buf * (size_t)stride);
             s->len       = (unsigned)(e - a);
-            s->user_data = (uint64_t)next << 16 | buf;
+            s->user_data = (uint64_t)idx_r << 16 | buf;
             rr.sq_array[idx] = idx;
             ++tail; ++add; ++next; ++inflight;
         }

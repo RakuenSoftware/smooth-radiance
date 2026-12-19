@@ -11,12 +11,179 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <linux/io_uring.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#endif
 
 namespace rad {
 namespace {
 
 /* Bounce buffer size; allocated on first misaligned use only. */
 constexpr int64_t kBounceBytes = 1 << 20;
+/* Large aligned O_DIRECT reads are split into async 1 MiB io_uring pieces (depth up to 32)
+ * so NVMe multi-queue bandwidth is saturated without extra threads. */
+constexpr int64_t kAsyncPieceBytes = 1 << 20;
+constexpr int     kAsyncMaxBatch   = 32;
+
+inline void record_dio_bytes(int64_t bytes) {
+    if (bytes <= 0) return;
+    dio_progress.fetch_add((uint64_t)bytes, std::memory_order_relaxed);
+    const int o = rad::engine_owner();
+    if (o > 0)
+        dio_progress_owner[(unsigned)o % kDioOwnerSlots].fetch_add((uint64_t)bytes,
+                                                                   std::memory_order_relaxed);
+}
+
+#if defined(__linux__)
+/* Minimal thread-local raw Linux io_uring ring (zero liburing dependency). Falls back cleanly
+ * to synchronous pread when io_uring is blocked by seccomp or kernel policy. */
+struct DioRing {
+    int            fd        = -1;
+    bool           tried     = false;
+    unsigned       entries   = 0;
+    void*          sq_mmap   = nullptr;
+    size_t         sq_bytes  = 0;
+    void*          cq_mmap   = nullptr;
+    size_t         cq_bytes  = 0;
+    io_uring_sqe*  sqes      = nullptr;
+    size_t         sqe_bytes = 0;
+    unsigned*      sq_tail   = nullptr;
+    unsigned*      sq_mask   = nullptr;
+    unsigned*      sq_array  = nullptr;
+    unsigned*      cq_head   = nullptr;
+    unsigned*      cq_tail   = nullptr;
+    unsigned*      cq_mask   = nullptr;
+    io_uring_cqe*  cqes      = nullptr;
+
+    ~DioRing() { teardown(); }
+
+    void teardown() {
+        if (sqes && sqes != MAP_FAILED) ::munmap(sqes, sqe_bytes);
+        if (cq_mmap && cq_mmap != MAP_FAILED && cq_mmap != sq_mmap) ::munmap(cq_mmap, cq_bytes);
+        if (sq_mmap && sq_mmap != MAP_FAILED) ::munmap(sq_mmap, sq_bytes);
+        if (fd >= 0) ::close(fd);
+        fd = -1;
+        sq_mmap = cq_mmap = nullptr;
+        sqes = nullptr;
+    }
+
+    bool ready() {
+        if (fd >= 0) return true;
+        if (tried) return false;
+        tried = true;
+        io_uring_params p{};
+        const long rfd = ::syscall(__NR_io_uring_setup, 64u, &p);
+        if (rfd < 0) return false;
+        fd = (int)rfd;
+        entries = p.sq_entries;
+        sq_bytes = p.sq_off.array + p.sq_entries * sizeof(unsigned);
+        cq_bytes = p.cq_off.cqes  + p.cq_entries * sizeof(io_uring_cqe);
+        if (p.features & IORING_FEAT_SINGLE_MMAP) {
+            if (cq_bytes > sq_bytes) sq_bytes = cq_bytes;
+            cq_bytes = sq_bytes;
+        }
+        sq_mmap = ::mmap(nullptr, sq_bytes, PROT_READ | PROT_WRITE,
+                         MAP_SHARED | MAP_POPULATE, fd, IORING_OFF_SQ_RING);
+        if (sq_mmap == MAP_FAILED) { teardown(); return false; }
+        if (p.features & IORING_FEAT_SINGLE_MMAP) {
+            cq_mmap = sq_mmap;
+        } else {
+            cq_mmap = ::mmap(nullptr, cq_bytes, PROT_READ | PROT_WRITE,
+                             MAP_SHARED | MAP_POPULATE, fd, IORING_OFF_CQ_RING);
+            if (cq_mmap == MAP_FAILED) { teardown(); return false; }
+        }
+        sqe_bytes = p.sq_entries * sizeof(io_uring_sqe);
+        sqes = static_cast<io_uring_sqe*>(
+            ::mmap(nullptr, sqe_bytes, PROT_READ | PROT_WRITE,
+                   MAP_SHARED | MAP_POPULATE, fd, IORING_OFF_SQES));
+        if (sqes == MAP_FAILED) { teardown(); return false; }
+
+        auto* sb = static_cast<uint8_t*>(sq_mmap);
+        auto* cb = static_cast<uint8_t*>(cq_mmap);
+        sq_tail  = reinterpret_cast<unsigned*>(sb + p.sq_off.tail);
+        sq_mask  = reinterpret_cast<unsigned*>(sb + p.sq_off.ring_mask);
+        sq_array = reinterpret_cast<unsigned*>(sb + p.sq_off.array);
+        cq_head  = reinterpret_cast<unsigned*>(cb + p.cq_off.head);
+        cq_tail  = reinterpret_cast<unsigned*>(cb + p.cq_off.tail);
+        cq_mask  = reinterpret_cast<unsigned*>(cb + p.cq_off.ring_mask);
+        cqes     = reinterpret_cast<io_uring_cqe*>(cb + p.cq_off.cqes);
+        return true;
+    }
+
+    /* Submit `n` (<= kAsyncMaxBatch) exact reads and wait for all completions.
+     * Returns RAD_OK, RAD_E_IO, or RAD_E_UNSUPPORTED if the ring is unavailable. */
+    int read_exact_batch(int file_fd, const DirectRead* ops, int n) {
+        if (n <= 0) return RAD_OK;
+        if (!ready()) return RAD_E_UNSUPPORTED;
+
+        int64_t done[kAsyncMaxBatch];
+        for (int i = 0; i < n; ++i) done[i] = 0;
+
+        int remaining = n;
+        while (remaining > 0) {
+            unsigned tail = __atomic_load_n(sq_tail, __ATOMIC_RELAXED);
+            unsigned queued = 0;
+            for (int i = 0; i < n; ++i) {
+                if (done[i] >= ops[i].bytes) continue;
+                const unsigned idx = tail & *sq_mask;
+                io_uring_sqe* s = &sqes[idx];
+                std::memset(s, 0, sizeof *s);
+                s->opcode    = IORING_OP_READ;
+                s->fd        = file_fd;
+                s->off       = (uint64_t)(ops[i].off + done[i]);
+                s->addr      = (uint64_t)(uintptr_t)((uint8_t*)ops[i].dst + done[i]);
+                s->len       = (unsigned)std::min<int64_t>(ops[i].bytes - done[i], 0x7ffff000LL);
+                s->user_data = (uint64_t)i;
+                sq_array[idx] = idx;
+                ++tail;
+                ++queued;
+            }
+            if (queued == 0) break;
+            __atomic_store_n(sq_tail, tail, __ATOMIC_RELEASE);
+
+            unsigned to_submit = queued;
+            unsigned got = 0;
+            int err = RAD_OK;
+            while (got < queued) {
+                const long rc = ::syscall(__NR_io_uring_enter, fd, to_submit,
+                                          queued - got, IORING_ENTER_GETEVENTS,
+                                          nullptr, (size_t)0);
+                if (rc < 0) {
+                    if (errno == EINTR) continue;
+                    return RAD_E_IO;
+                }
+                if (rc > 0)
+                    to_submit -= (unsigned)rc < to_submit ? (unsigned)rc : to_submit;
+
+                unsigned h = __atomic_load_n(cq_head, __ATOMIC_RELAXED);
+                const unsigned tl = __atomic_load_n(cq_tail, __ATOMIC_ACQUIRE);
+                for (; h != tl; ++h) {
+                    const io_uring_cqe& c = cqes[h & *cq_mask];
+                    const int i = (int)c.user_data;
+                    ++got;
+                    if (c.res <= 0) {
+                        err = RAD_E_IO;
+                    } else {
+                        done[i] += c.res;
+                        record_dio_bytes(c.res);
+                        if (done[i] >= ops[i].bytes) --remaining;
+                    }
+                }
+                __atomic_store_n(cq_head, h, __ATOMIC_RELEASE);
+            }
+            if (err != RAD_OK) return err;
+        }
+        return RAD_OK;
+    }
+};
+
+inline DioRing& dio_ring() {
+    static thread_local DioRing r;
+    return r;
+}
+#endif
 
 int64_t align_down(int64_t v, int64_t a) { return v / a * a; }
 
@@ -41,11 +208,7 @@ int pread_exact(int fd, void* dst, int64_t bytes, int64_t off) {
     const int64_t got = pread_some(fd, dst, bytes, off);
     if (got < 0) return (int)got;
     if (got != bytes) return RAD_E_IO;
-    dio_progress.fetch_add((uint64_t)bytes, std::memory_order_relaxed);
-    const int o = rad::engine_owner();
-    if (o > 0)
-        dio_progress_owner[(unsigned)o % kDioOwnerSlots].fetch_add((uint64_t)bytes,
-                                                                   std::memory_order_relaxed);
+    record_dio_bytes(bytes);
     return RAD_OK;
 }
 
@@ -176,9 +339,31 @@ int DirectFile::read_at(void* dst, int64_t off, int64_t bytes) {
     const bool aligned = (off % A) == 0 && (bytes % A) == 0 &&
                          ((uintptr_t)dst % (uintptr_t)A) == 0;
 
-    /* Fast path: one pread straight into the caller's pinned buffer. Every .rad extent lands here
-     * (movement units and rad_dev_alloc pools are both RAD_ALIGN_UNIT-aligned). */
-    if (aligned) return pread_exact(fd_, dst, bytes, off);
+    /* Fast path: aligned direct reads >= 2 MiB fan out across async 1 MiB io_uring pieces to
+     * saturate NVMe multi-queue bandwidth; smaller aligned reads take a single pread. */
+    if (aligned) {
+#if defined(__linux__)
+        if (direct_ && bytes >= 2 * kAsyncPieceBytes) {
+            DirectRead batch[kAsyncMaxBatch];
+            int64_t pos = 0;
+            while (pos < bytes) {
+                int nb = 0;
+                while (nb < kAsyncMaxBatch && pos < bytes) {
+                    const int64_t chunk = std::min(kAsyncPieceBytes, bytes - pos);
+                    batch[nb++] = DirectRead{ (uint8_t*)dst + pos, off + pos, chunk };
+                    pos += chunk;
+                }
+                const int rc = dio_ring().read_exact_batch(fd_, batch, nb);
+                if (rc == RAD_E_UNSUPPORTED) {
+                    return pread_exact(fd_, dst, bytes, off);
+                }
+                if (rc != RAD_OK) return rc;
+            }
+            return RAD_OK;
+        }
+#endif
+        return pread_exact(fd_, dst, bytes, off);
+    }
 
     /* O_DIRECT rejects unaligned transfers with EINVAL, so read an aligned superset through the
      * bounce and copy out. This serves file tails and header/footer reads, never the mover; a
@@ -200,6 +385,73 @@ int DirectFile::read_at(void* dst, int64_t off, int64_t bytes) {
         std::memcpy((uint8_t*)dst + (s - off), bounce_ + (s - base), (size_t)(e - s));
     }
     return RAD_OK;
+}
+
+int DirectFile::read_batch(const DirectRead* ops, int count) {
+    if (fd_ < 0) return RAD_E_STATE;
+    if (count < 0) return RAD_E_INVAL;
+    if (count == 0) return RAD_OK;
+    if (!ops) return RAD_E_INVAL;
+
+    const int64_t A = alignment();
+    bool all_aligned = true;
+    for (int i = 0; i < count; ++i) {
+        if (!ops[i].dst || ops[i].off < 0 || ops[i].bytes < 0) return RAD_E_INVAL;
+        if (ops[i].off > INT64_MAX - A || ops[i].bytes > INT64_MAX - ops[i].off - A)
+            return RAD_E_INVAL;
+        if (ops[i].bytes > 0 &&
+            ((ops[i].off % A) != 0 || (ops[i].bytes % A) != 0 ||
+             ((uintptr_t)ops[i].dst % (uintptr_t)A) != 0)) {
+            all_aligned = false;
+        }
+    }
+
+#if defined(__linux__)
+    if (all_aligned) {
+        DirectRead filtered[kAsyncMaxBatch];
+        int i = 0;
+        while (i < count) {
+            int nb = 0;
+            while (i < count && nb < kAsyncMaxBatch) {
+                if (ops[i].bytes > 0) filtered[nb++] = ops[i];
+                ++i;
+            }
+            if (nb == 0) continue;
+            const int rc = dio_ring().read_exact_batch(fd_, filtered, nb);
+            if (rc == RAD_E_UNSUPPORTED) break;
+            if (rc != RAD_OK) return rc;
+        }
+        if (i == count) return RAD_OK;
+    }
+#endif
+
+    for (int i = 0; i < count; ++i) {
+        if (ops[i].bytes > 0) RAD_TRY(read_at(ops[i].dst, ops[i].off, ops[i].bytes));
+    }
+    return RAD_OK;
+}
+
+void DirectFile::drop_page_cache(int64_t off, int64_t bytes) const {
+    if (fd_ < 0 || direct_ || off < 0 || bytes <= 0) return;
+#if defined(__linux__)
+    (void)::posix_fadvise(fd_, (off_t)off, (off_t)bytes, POSIX_FADV_DONTNEED);
+#endif
+}
+
+int DirectFile::keepalive_read(int64_t file_size) {
+    if (fd_ < 0) return RAD_E_STATE;
+    const int64_t A = alignment();
+    if (file_size < A) return RAD_OK;
+    const int64_t nblocks = file_size / A;
+    /* SplitMix64 step for a pseudo-random block offset so the drive doesn't serve from internal
+     * read-ahead cache. */
+    uint64_t z = keepalive_seq_.fetch_add(1, std::memory_order_relaxed) * 0x9e3779b97f4a7c15ULL;
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    z ^= (z >> 31);
+    const int64_t off = (int64_t)(z % (uint64_t)nblocks) * A;
+    alignas(4096) uint8_t scratch[4096];
+    return pread_exact(fd_, scratch, A, off);
 }
 
 int DirectFile::read_covering(void* dst, int64_t off, int64_t bytes, int64_t need) {
