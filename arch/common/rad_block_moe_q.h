@@ -655,7 +655,7 @@ struct MoeQ {
         uint8_t     fam_fp8, fam_i8;
         const char* label() const { return served ? served : served8; }
     };
-    static constexpr MoeFmtSpec kMoeFmts[14] = {
+    static constexpr MoeFmtSpec kMoeFmts[15] = {
         { "fp8a8",     nullptr,       RAD_F8E4M3, "codes",                     RAD_BF16,   RAD_SCALE_GROUP, "scale",         0,0,0,0,0,0,0,0,0,0,0,0, 0,0 },
         { "w4a8",      nullptr,       RAD_I4,     "codes",                     RAD_BF16,   RAD_SCALE_GROUP, "scale",         1,0,0,0,0,0,0,0,0,0,0,0, 0,0 },
         { "w4a8h",     "w4a8i8h",     RAD_I4,     "codes",                     RAD_BF16,   RAD_SCALE_GROUP, "scale",         1,1,0,0,0,0,0,0,0,0,0,0, 0,1 },
@@ -670,9 +670,10 @@ struct MoeQ {
         { nullptr,     "i8a8h",       0,          "codes,trellis,trellis.mad", RAD_F32,    1,               "scale,scale.col",0,1,0,1,0,0,0,0,0,0,0,0, 0,1 },
         { "w6nl64a8h", nullptr,       RAD_U6,     "codes,table",               RAD_F8E4M3, 1,               "scale,scale.1", 1,1,0,0,1,2,0,1,0,0,0,0, 1,0 },
         { "ggml",      nullptr,       RAD_F8E4M3, "codes",                     RAD_BF16,   RAD_SCALE_GROUP, "scale",         0,0,0,0,0,0,0,0,0,1,0,0, 0,0 },
+        { "mxfp8a8",   nullptr,       RAD_F8E4M3, "codes",                     RAD_E8M0,   RAD_MX_GROUP,    "scale",         0,0,0,0,0,0,0,0,0,0,2,0, 0,0 },
     };
     static int fmt_from_config(const Config& cfg) {
-        for (int i = 13; i >= 0; --i) {
+        for (int i = 14; i >= 0; --i) {
             const MoeFmtSpec& s = kMoeFmts[i];
             if (cfg.expert_w4 == s.w4 && cfg.expert_rot == s.rot && cfg.expert_i8 == s.i8 &&
                 cfg.expert_iqr == s.iqr && cfg.expert_nl == s.nl && cfg.expert_g64 == s.g64 &&
@@ -758,6 +759,7 @@ struct MoeQ {
      * rotated at i8a8h for both projections, two parity classes, none protected; its class widths
      * and the four handles (gate_up codes and scales, down codes and scales) per place. */
     bool        ct_ok = false;
+    int         ct_kind = 0;
     int64_t     ct_wq[2] = { 0, 0 };
     std::vector<rad_weight> ct_parts;
     /* Both bf16 and GGUF-block experts read the bf16 activation, whole on their rank. */
@@ -809,6 +811,13 @@ struct MoeQ {
 
 inline int MoeQ::format_of(const RadEncoding& e) {
     if (linear_is_mxfp4(e)) return 8;
+    if (rad_enc_is(&e, "affine") && e.n_planes == 2 && !e.transform[0] &&
+        e.plane[0].dtype == RAD_F8E4M3) {
+        const RadEncPlane* sc = rad_enc_plane(&e, "scale");
+        if (sc && (sc->dtype == RAD_E8M0 || sc->dtype == RAD_U8) &&
+            sc->block[0] == 1 && sc->block[1] == RAD_MX_GROUP)
+            return 14;
+    }
     if (ggml_type_of(e)) return 13;
     if (rad_enc_is(&e, "plain") && e.n_planes == 1 && e.plane[0].dtype == RAD_BF16) return 3;
     /* The computed trellis under one f32 scale a row, rotated (IQR-V4's feed-forward form). */
@@ -1719,14 +1728,25 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         return (i == 0 ? a8 : (a8 && !down_codebook_fp8)) ? kMoeFmts[f].served8
                                                           : kMoeFmts[f].served;
     };
-    /* Only plain rotated int8 (fmt == 10) for BOTH gate_up and down is served by the CPU tail;
-     * IQR trellis (fmt == 11) also uses served8 = "i8a8h" and must never bind to CPU tail.
-     * The decision is per cohort, not per exemplar: a family (fam_i8) lets one cohort stand for
-     * another, so a layer mixing fmt 10 with a trellis or a W4 form would otherwise bind the
-     * tail to experts it cannot serve. */
-    ct_ok = a8;
-    for (const Cohort& co : cohorts)
-        if (co.s[0].f != 10 || co.s[1].f != 10) ct_ok = false;
+    /* CPU tail supports:
+     *   - kind 0: plain rotated int8 (fmt == 10) for BOTH gate_up and down (SwiGLU, a8).
+     *   - kind 1: canonical MXFP4 (fmt == 8) for BOTH up and down (ungated clamped relu^2).
+     *   - kind 2: canonical MXFP8 (fmt == 14) for BOTH up and down (ungated clamped relu^2). */
+    ct_ok = false;
+    ct_kind = 0;
+    if (a8 && !cohorts.empty()) {
+        ct_ok = true;
+        for (const Cohort& co : cohorts)
+            if (co.s[0].f != 10 || co.s[1].f != 10) ct_ok = false;
+    } else if (!a8 && c.ungated && c.relu2_limit > 0.0 && !cohorts.empty()) {
+        const int f0 = cohorts[0].s[0].f;
+        if (f0 == 8 || f0 == 14) {
+            ct_ok = true;
+            ct_kind = (f0 == 14) ? 2 : 1;
+            for (const Cohort& co : cohorts)
+                if (co.s[0].f != f0 || co.s[1].f != f0) ct_ok = false;
+        }
+    }
     /* This class's slice of each expert: gate and up rows [lo, hi), down columns [lo, hi), scale
      * planes the same in their own units. */
     auto span = [&](rad_weight h, int q, int64_t unit, int64_t s) -> int {
@@ -1938,7 +1958,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
      * which takes `a_group` 32 (libr4d's moe_gemm_mxfp4a8); the down projection's input likewise. */
     const int64_t dn_g = (a8 && !down_codebook_fp8) ? (int64_t)RAD_SCALE_GROUP : w.eff.group;
     for (const Cohort& co : cohorts) {
-        if ((!a8 && gin_g != RAD_SCALE_GROUP && co.s[0].f != 8) ||
+        if ((!a8 && gin_g != RAD_SCALE_GROUP && co.s[0].f != 8 && co.s[0].f != 14) ||
             (dn_g != RAD_SCALE_GROUP && co.s[1].f != 8) ||
             (c.calib && (gin_g != RAD_SCALE_GROUP || dn_g != RAD_SCALE_GROUP))) {
             fprintf(stderr, "radiance: layer %d's routed activations are quantised at one scale a "
@@ -2641,10 +2661,10 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                         RAD_NOWEIGHTS),
                     {w.x, w.h.x}, {w.x});
 
-    /* The CPU tail's view of the layer, by place. Its post permutes `sorted`, so a gather that
-     * reads the scatter's inverse is not served. */
+    /* The CPU tail's view of the layer, by place. Its post permutes `sorted` (and updates `inv`
+     * when `gather_inv` is set) so both gather forms read the exact permuted rows. */
     ct_ok = ct_ok && ncls == 2 && prot.empty() && !act_bf16() && !gu_trellis && n_reg > 0 &&
-            !gather_inv && !op_gu_bias && !op_dn_bias && c.swiglu_alpha == 0.0 &&
+            !op_gu_bias && !op_dn_bias && c.swiglu_alpha == 0.0 &&
             ct_wq[0] % RAD_SCALE_GROUP == 0 && ct_wq[1] % RAD_SCALE_GROUP == 0;
     if (ct_ok) {
         ct_parts.assign((size_t)(n_reg * 4), 0);
@@ -2842,11 +2862,16 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
     if (ct_ok && rows <= 16 && rows * k <= 256 && !op_pgu && rad_cpu_tail_on(c_)) {
         RadCpuTail d{};
         d.layer = layer;
+        d.kind = ct_kind;
         d.r0 = r0; d.rows = rows; d.top_k = k; d.n_reg = n_reg;
         d.n_embd = g.n_embd; d.a_group = gin_g;
         d.wq[0] = ct_wq[0]; d.wq[1] = ct_wq[1]; d.wmax = c.n_ff_exp;
         d.parts = ct_parts.data();
         d.sorted = w.sorted; d.eoff = w.eoff; d.aq = gin_q; d.as = gin_s;
+        d.inv = gather_inv ? w.inv : 0;
+        d.relu2_limit = (float)c.relu2_limit;
+        d.relu2_round = c.relu2_round ? 1 : 0;
+        d.ue8m0 = gq_exp.a.ue8m0 ? 1 : 0;
         ct_posted = rad_cpu_tail_post(c_, &d) > 0;
     }
     /* One grouped GEMM a projection a cohort, over that cohort's window of the routing counts:
@@ -2878,8 +2903,7 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
         }
     };
     const bool use_gu_gated = op_gu_gated && !ct_posted && !split_on && !op_gu_bias;
-    const bool use_gu_relu2_fp8 = !use_gu_gated && op_gu_relu2_fp8 && !ct_posted && !split_on &&
-                                  !op_gu_bias;
+    const bool use_gu_relu2_fp8 = !use_gu_gated && op_gu_relu2_fp8 && !split_on && !op_gu_bias;
     const bool use_gu_fused = use_gu_gated || use_gu_relu2_fp8;
     if (act_bf16())
         RAD_ISSUE_N(c_, op_gu, rows, brow_slice(w.h.x, r0, rows, g.n_embd),

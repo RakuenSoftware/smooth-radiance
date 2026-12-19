@@ -1123,11 +1123,15 @@ int rad_expert_prefetch_step(RadCtx* c, int layer);
  * `wmax` the widest. The arrays must outlive the call. Additive; RAD_ABI_VERSION does not move. */
 typedef struct RadCpuTail {
     int32_t           layer;
-    int32_t           pad;
+    int32_t           kind;          /* 0 = i8a8h SwiGLU, 1 = mxfp4 relu2, 2 = mxfp8 relu2 */
     int64_t           r0, rows, top_k, n_reg, n_embd, a_group;
     int64_t           wq[2], wmax;
     const rad_weight* parts;
-    rad_buf           sorted, eoff, aq, as;
+    rad_buf           sorted, eoff, aq, as, inv;
+    float             relu2_limit;
+    int32_t           relu2_round;
+    int32_t           ue8m0;
+    int32_t           pad2;
 } RadCpuTail;
 int rad_cpu_tail_on(RadCtx* c);
 int rad_cpu_tail_post(RadCtx* c, const RadCpuTail* d);

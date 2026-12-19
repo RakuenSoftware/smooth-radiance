@@ -41,10 +41,12 @@ __device__ bool ct_in_pool(uint64_t p, const rad::CtPools& pl) {
 }
 
 __global__ __launch_bounds__(kPostThreads) void ct_post_k(
-    int32_t* __restrict__ eoff, int32_t* __restrict__ sorted, int T, int ne, void* const* map,
-    rad::CtPools pools, const int8_t* __restrict__ aq, const float* __restrict__ as, int rows,
+    int32_t* __restrict__ eoff, int32_t* __restrict__ sorted, int32_t* __restrict__ inv,
+    int T, int ne, void* const* map,
+    const int8_t* __restrict__ aq, const float* __restrict__ as, int rows,
     int n_embd, int n_as, int top_k, int cap, int check, rad::CtBox* box, const uint32_t* done,
-    rad::CtCtl* ctl, int layer, int wq0, int wq1, int wmax) {
+    rad::CtCtl* ctl, int layer, int wq0, int wq1, int wmax,
+    int kind, float relu2_limit, int relu2_round, int ue8m0) {
     __shared__ int s_sorted[rad::kCtMaxSlots];
     __shared__ int s_w[33];
     __shared__ int s_hist[rad::kCtMaxRows + 1];
@@ -61,7 +63,7 @@ __global__ __launch_bounds__(kPostThreads) void ct_post_k(
     __syncthreads();
     if (s_skip) return;
     for (int i = tid; i < T; i += blockDim.x) s_sorted[i] = sorted[i];
-    if (tid == 0) s_ok = map != nullptr && eoff[ne] == T;
+    if (tid == 0) s_ok = map != nullptr && eoff[ne] >= 0 && eoff[ne] <= T;
     int c0 = 0, cnt = 0, host = 0;
     uint64_t p[4] = { 0, 0, 0, 0 };
     if (tid < ne) {
@@ -74,7 +76,7 @@ __global__ __launch_bounds__(kPostThreads) void ct_post_k(
                     (uint64_t*)&map[(size_t)tid * 4 + k], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
                 if (!ent) { host = 0; break; }
                 p[k] = (uint64_t)(uintptr_t)*ent;
-                if (!ct_in_pool(p[k], pools)) { host = 0; break; }
+                if (!ct_in_pool(p[k], box->pools)) { host = 0; break; }
             }
         }
     }
@@ -142,21 +144,29 @@ __global__ __launch_bounds__(kPostThreads) void ct_post_k(
             if (tid < ne) eoff[tid] = vpre;
             if (tid == 0) eoff[ne] = vt;
             if (cnt > 0 && !eff)
-                for (int i = 0; i < cnt; ++i) sorted[vpre + i] = s_sorted[c0 + i];
+                for (int i = 0; i < cnt; ++i) {
+                    const int sl = s_sorted[c0 + i];
+                    sorted[vpre + i] = sl;
+                    if (inv && sl >= 0 && sl < T) inv[sl] = vpre + i;
+                }
             row0 = vt + lpos;
         }
     }
     if (eff) {
         box->jobs[j] = { p[0], p[1], p[2], p[3], tid & 1, row0, cnt, 0 };
         for (int i = 0; i < cnt; ++i) {
-            if (!check) sorted[row0 + i] = s_sorted[c0 + i];
-            box->slot[row0 + i] = s_sorted[c0 + i];
+            const int sl = s_sorted[c0 + i];
+            if (!check) {
+                sorted[row0 + i] = sl;
+                if (inv && sl >= 0 && sl < T) inv[sl] = row0 + i;
+            }
+            box->slot[row0 + i] = sl;
             ctl->list[lpos + i] = row0 + i;
         }
     }
     if (tid == 0) ctl->n_list = nj > 0 ? nl : 0;
     if (nj > 0) {
-        /* The pass's activation rows: n_embd int8 codes and n_as f32 scales each. */
+        /* The pass's activation rows: n_embd codes (int8 or E4M3) and n_as f32 scales each. */
         const int nq = rows * n_embd / 16;
         for (int i = tid; i < nq; i += blockDim.x)
             ((uint4*)box->aq)[i] = ((const uint4*)aq)[i];
@@ -164,7 +174,9 @@ __global__ __launch_bounds__(kPostThreads) void ct_post_k(
         if (tid == 0) {
             box->n_jobs = nj; box->rows = rows; box->top_k = top_k; box->layer = layer;
             box->n_embd = n_embd; box->a_group = n_embd / n_as; box->check = check;
+            box->kind = kind;
             box->wq0 = wq0; box->wq1 = wq1; box->wmax = wmax;
+            box->relu2_limit = relu2_limit; box->relu2_round = relu2_round; box->ue8m0 = ue8m0;
         }
     }
     __threadfence_system();
@@ -292,6 +304,133 @@ __device__ void ct_fallback_job(const rad::CtBox* box, const rad::CtJob& jb, flo
     __syncthreads();
 }
 
+__device__ __forceinline__ float ct_e8m0(uint32_t e) {
+    return __uint_as_float(e == 255u ? 0x7fc00000u : e ? (e << 23) : 0x00200000u);
+}
+__device__ __forceinline__ float ct_e4m3(uint8_t b) {
+    const uint32_t s = (b & 0x80u) ? 0x80000000u : 0u;
+    const uint32_t e = (b >> 3) & 0x0fu;
+    const uint32_t m = b & 0x07u;
+    if (e == 0u) return __uint_as_float(s) + (float)m * (1.0f / 512.0f) * (s ? -1.0f : 1.0f);
+    if (e == 15u && m == 7u) return __uint_as_float(0x7fc00000u);
+    return __uint_as_float(s | ((e + 120u) << 23) | (m << 20));
+}
+__device__ __forceinline__ float ct_e2m1(uint32_t n) {
+    static constexpr float lut[16] = {
+        0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f,
+        -0.f, -0.5f, -1.f, -1.5f, -2.f, -3.f, -4.f, -6.f
+    };
+    return lut[n & 15u];
+}
+__device__ __forceinline__ float ct_ue8m0_ceil(float raw) {
+    if (raw < 1.17549435e-38f) raw = 1.17549435e-38f;
+    const uint32_t bits = __float_as_uint(raw);
+    uint32_t e = (bits + 0x7fffffu) & 0x7f800000u;
+    if (e > 0x7f000000u) e = 0x7f000000u;
+    return __uint_as_float(e);
+}
+__device__ __forceinline__ float ct_quant_dequant_e4m3(float x, float sc) {
+    float c = x / sc;
+    if (c > 448.f) c = 448.f;
+    if (c < -448.f) c = -448.f;
+    const float ac = fabsf(c);
+    const float sgn = c < 0.f ? -1.f : 1.f;
+    if (ac < 1.0f / 1024.0f) return 0.f;
+    if (ac < 1.0f / 64.0f) {
+        const float q = rintf(ac * 512.0f) * (1.0f / 512.0f);
+        return sgn * q * sc;
+    }
+    const uint32_t bits = __float_as_uint(ac);
+    const uint32_t rounded = (bits + 0x7ffffu + ((bits >> 20) & 1u)) & 0xfff00000u;
+    return sgn * __uint_as_float(rounded) * sc;
+}
+
+/* On-card timeout fallback for MXFP4 / MXFP8 ungated clamped-relu^2 experts. */
+__device__ void ct_fallback_mx_job(const rad::CtBox* box, const rad::CtJob& jb, float* fb,
+                                   uint16_t* edn, int n_embd) {
+    const int tid = threadIdx.x, nt = blockDim.x;
+    const int fc = jb.cls & 1 ? box->wq1 : box->wq0;
+    const int nr = jb.n, top_k = box->top_k, ag = box->a_group, n_as = n_embd / ag;
+    const bool is_mx8 = (box->kind == rad::kCtKindMxFp8Relu2);
+    const float limit = box->relu2_limit;
+    const int r2_round = box->relu2_round, ue8m0 = box->ue8m0;
+    const uint8_t* W1 = (const uint8_t*)(uintptr_t)jb.gu;
+    const uint8_t* S1 = (const uint8_t*)(uintptr_t)jb.gus;
+    const int ng_in = n_embd / 32;
+    const int row_bytes_1 = is_mx8 ? n_embd : (n_embd / 2);
+    for (int o = tid; o < fc; o += nt) {
+        const uint8_t* wrow = W1 + (size_t)o * row_bytes_1;
+        const uint8_t* srow = S1 + (size_t)o * ng_in;
+        for (int r = 0; r < nr; ++r) {
+            const int t = box->slot[jb.row0 + r] / top_k;
+            const uint8_t* arow = (const uint8_t*)(box->aq + (size_t)t * n_embd);
+            const float* asrow = box->as + (size_t)t * n_as;
+            float acc = 0.f;
+            for (int g = 0; g < ng_in; ++g) {
+                const float sw = ct_e8m0(srow[g]);
+                const float sa = asrow[ag == 32 ? g : (g >> 2)];
+                float blk = 0.f;
+                if (is_mx8) {
+                    for (int i = 0; i < 32; ++i)
+                        blk += ct_e4m3(arow[g * 32 + i]) * ct_e4m3(wrow[g * 32 + i]);
+                } else {
+                    for (int i = 0; i < 16; ++i) {
+                        const uint8_t pk = wrow[g * 16 + i];
+                        blk += ct_e4m3(arow[g * 32 + 2 * i]) * ct_e2m1(pk & 0xfu);
+                        blk += ct_e4m3(arow[g * 32 + 2 * i + 1]) * ct_e2m1(pk >> 4);
+                    }
+                }
+                acc += blk * (sw * sa);
+            }
+            const float v = ct_bf(ct_f2bf(acc));
+            const float vp = v > 0.f ? v : 0.f;
+            float t_val = limit * tanhf(vp / limit);
+            if (r2_round) t_val = ct_bf(ct_f2bf(t_val));
+            fb[(size_t)(jb.row0 + r) * rad::kCtMaxFf + o] = t_val * t_val;
+        }
+    }
+    __syncthreads();
+    /* Per-32 E4M3 quantize + dequantize in place on fb so down-proj matches GPU numerics. */
+    const int ng_ff = fc / 32;
+    for (int p = tid; p < nr * ng_ff; p += nt) {
+        const int r = p / ng_ff, g = p % ng_ff;
+        float* v = fb + (size_t)(jb.row0 + r) * rad::kCtMaxFf + g * 32;
+        float am = 0.f;
+        for (int i = 0; i < 32; ++i) am = fmaxf(am, fabsf(v[i]));
+        const float raw_sc = am > 0.f ? am * (1.0f / 448.0f) : 1.0f;
+        const float sc = (ue8m0 && am > 0.f) ? ct_ue8m0_ceil(raw_sc) : raw_sc;
+        for (int i = 0; i < 32; ++i) v[i] = ct_quant_dequant_e4m3(v[i], sc);
+    }
+    __syncthreads();
+    const uint8_t* W2 = (const uint8_t*)(uintptr_t)jb.dn;
+    const uint8_t* S2 = (const uint8_t*)(uintptr_t)jb.dns;
+    const int row_bytes_2 = is_mx8 ? fc : (fc / 2);
+    for (int o = tid; o < n_embd; o += nt) {
+        const uint8_t* wrow = W2 + (size_t)o * row_bytes_2;
+        const uint8_t* srow = S2 + (size_t)o * ng_ff;
+        for (int r = 0; r < nr; ++r) {
+            const float* vrow = fb + (size_t)(jb.row0 + r) * rad::kCtMaxFf;
+            float acc = 0.f;
+            for (int g = 0; g < ng_ff; ++g) {
+                const float sw = ct_e8m0(srow[g]);
+                float blk = 0.f;
+                if (is_mx8) {
+                    for (int i = 0; i < 32; ++i) blk += vrow[g * 32 + i] * ct_e4m3(wrow[g * 32 + i]);
+                } else {
+                    for (int i = 0; i < 16; ++i) {
+                        const uint8_t pk = wrow[g * 16 + i];
+                        blk += vrow[g * 32 + 2 * i] * ct_e2m1(pk & 0xfu);
+                        blk += vrow[g * 32 + 2 * i + 1] * ct_e2m1(pk >> 4);
+                    }
+                }
+                acc += blk * sw;
+            }
+            edn[(size_t)(jb.row0 + r) * n_embd + o] = ct_f2bf(acc);
+        }
+    }
+    __syncthreads();
+}
+
 constexpr int kFbLds = rad::kCtMaxRows * rad::kCtFbEmbd + rad::kCtMaxRows * rad::kCtFbFf +
                        4 * rad::kCtMaxRows * (rad::kCtFbEmbd / 128 + rad::kCtFbFf / 128);
 
@@ -354,7 +493,10 @@ __global__ __launch_bounds__(kMergeThreads) void ct_merge_k(rad::CtCtl* ctl, con
         const int nj = box->n_jobs;
         for (int j = blockIdx.x; j < nj; j += gridDim.x) {
             const rad::CtJob jb = box->jobs[j];
-            ct_fallback_job(box, jb, fb, edn, n_embd, s_lds);
+            if (box->kind == rad::kCtKindI8)
+                ct_fallback_job(box, jb, fb, edn, n_embd, s_lds);
+            else
+                ct_fallback_mx_job(box, jb, fb, edn, n_embd);
         }
         return;
     }
@@ -419,17 +561,19 @@ extern "C" int rad_ct_wall_clock_khz(int device) {
     return 100000;
 }
 
-extern "C" int rad_ct_post_launch(int32_t* eoff, int32_t* sorted, int T, int ne, void* const* map,
-                                  rad::CtPools pools, const int8_t* aq, const float* as, int rows,
-                                  int n_embd, int n_as, int top_k, int cap, int check,
-                                  rad::CtBox* box, const uint32_t* done, rad::CtCtl* ctl, int layer,
-                                  int wq0, int wq1, int wmax, void* stream) {
+extern "C" int rad_ct_post_launch(int32_t* eoff, int32_t* sorted, int32_t* inv, int T, int ne,
+                                  void* const* map, const int8_t* aq,
+                                  const float* as, int rows, int n_embd, int n_as, int top_k,
+                                  int cap, int check, rad::CtBox* box, const uint32_t* done,
+                                  rad::CtCtl* ctl, int layer, int wq0, int wq1, int wmax,
+                                  int kind, float relu2_limit, int relu2_round, int ue8m0,
+                                  void* stream) {
     if (ne > kPostThreads || T > rad::kCtMaxSlots || rows > rad::kCtMaxRows ||
         n_embd > rad::kCtMaxEmbd || n_embd % 16)
         return -1;
-    hipLaunchKernelGGL(ct_post_k, dim3(1), dim3(kPostThreads), 0, (hipStream_t)stream, eoff, sorted, T,
-                       ne, map, pools, aq, as, rows, n_embd, n_as, top_k, cap, check, box, done, ctl,
-                       layer, wq0, wq1, wmax);
+    hipLaunchKernelGGL(ct_post_k, dim3(1), dim3(kPostThreads), 0, (hipStream_t)stream, eoff, sorted,
+                       inv, T, ne, map, aq, as, rows, n_embd, n_as, top_k, cap, check, box,
+                       done, ctl, layer, wq0, wq1, wmax, kind, relu2_limit, relu2_round, ue8m0);
     return hipGetLastError() == hipSuccess ? 0 : -1;
 }
 
@@ -437,7 +581,7 @@ extern "C" int rad_ct_merge_launch(rad::CtCtl* ctl, const uint32_t* done, const 
                                    uint16_t* edn, int n_embd, int check, rad::CtStats* host_st,
                                    const rad::CtBox* box, float* fb, unsigned long long limit,
                                    int max_timeouts, void* stream) {
-    if (n_embd % 4 || n_embd > rad::kCtFbEmbd) return -1;
+    if (n_embd % 4 || n_embd > rad::kCtMaxEmbd) return -1;
     hipLaunchKernelGGL(ct_merge_k, dim3(check ? 1 : kMergeBlocks), dim3(kMergeThreads), 0,
                        (hipStream_t)stream, ctl, done, plane, edn, n_embd, check, host_st, box, fb,
                        limit, max_timeouts);

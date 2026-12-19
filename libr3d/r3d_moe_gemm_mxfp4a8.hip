@@ -125,7 +125,7 @@ __device__ __forceinline__ int find_expert_for_row(const int32_t* __restrict__ o
 }
 
 /* ================================================================ Fast Path 1: Parallel-Expert GEMV */
-template <bool FUSED_RELU2, int KL, class CH>
+template <bool FUSED_RELU2, bool MX8, int KL, class CH>
 __global__ __launch_bounds__(kThreads) R3D_WAVES(8) void moe_mx_gemv_kernel(
     const uint8_t* __restrict__ a, const float* __restrict__ a_scale,
     const int32_t* __restrict__ sorted, const int32_t* __restrict__ off, R3dMoeTabs tw,
@@ -190,7 +190,7 @@ __global__ __launch_bounds__(kThreads) R3D_WAVES(8) void moe_mx_gemv_kernel(
             const int kl  = (int)(lane & (KL - 1));
             const int cls = e & 1, e2 = e >> 1;
             const uint8_t* wbase = r3d_tab_at(tw.w[cls], e2);
-            const int w_ld_b     = tw.w[cls].ld / 2;
+            const int w_ld_b     = MX8 ? tw.w[cls].ld : (tw.w[cls].ld / 2);
             const uint8_t* wsb   = r3d_tab_at(tw.s[cls], e2);
             const int ws_ld      = tw.s[cls].ld;
 
@@ -200,45 +200,79 @@ __global__ __launch_bounds__(kThreads) R3D_WAVES(8) void moe_mx_gemv_kernel(
                 const uint8_t* wsrow = wsb   + (size_t)col * ws_ld;
                 const int k0 = kl * 32;
                 if (k0 < K) {
-                    /* Software-pipelined weight + scale prefetch to hide HBM/PCIe latency. */
-                    uint4    wq_cur = *(const uint4*)(wrow + (k0 >> 1));
-                    uint32_t ws_cur = (uint32_t)wsrow[k0 >> 5];
-                    for (int k = k0; k < K; k += kStep) {
-                        const int kn = k + kStep;
-                        uint4    wq_nxt;
-                        uint32_t ws_nxt = 0u;
-                        if (kn < K) {
-                            wq_nxt = *(const uint4*)(wrow + (kn >> 1));
-                            ws_nxt = (uint32_t)wsrow[kn >> 5];
+                    if constexpr (!MX8) {
+                        /* Software-pipelined MXFP4 weight + scale prefetch. */
+                        uint4    wq_cur = *(const uint4*)(wrow + (k0 >> 1));
+                        uint32_t ws_cur = (uint32_t)wsrow[k0 >> 5];
+                        for (int k = k0; k < K; k += kStep) {
+                            const int kn = k + kStep;
+                            uint4    wq_nxt;
+                            uint32_t ws_nxt = 0u;
+                            if (kn < K) {
+                                wq_nxt = *(const uint4*)(wrow + (kn >> 1));
+                                ws_nxt = (uint32_t)wsrow[kn >> 5];
+                            }
+                            const float sw = e8m0_to_f32(ws_cur);
+                            const float sa = s_as[a_group32 ? (k >> 5) : (k >> 7)];
+                            const uint32_t* ap = s_a_f16 + (k >> 1);
+                            uint32_t wf[4];
+                            float blk = 0.0f;
+                            mx_unpack8_f16(wq_cur.x, wf);
+                            blk = dot2_f16x2(ap[0], wf[0], blk);
+                            blk = dot2_f16x2(ap[1], wf[1], blk);
+                            blk = dot2_f16x2(ap[2], wf[2], blk);
+                            blk = dot2_f16x2(ap[3], wf[3], blk);
+                            mx_unpack8_f16(wq_cur.y, wf);
+                            blk = dot2_f16x2(ap[4], wf[0], blk);
+                            blk = dot2_f16x2(ap[5], wf[1], blk);
+                            blk = dot2_f16x2(ap[6], wf[2], blk);
+                            blk = dot2_f16x2(ap[7], wf[3], blk);
+                            mx_unpack8_f16(wq_cur.z, wf);
+                            blk = dot2_f16x2(ap[8],  wf[0], blk);
+                            blk = dot2_f16x2(ap[9],  wf[1], blk);
+                            blk = dot2_f16x2(ap[10], wf[2], blk);
+                            blk = dot2_f16x2(ap[11], wf[3], blk);
+                            mx_unpack8_f16(wq_cur.w, wf);
+                            blk = dot2_f16x2(ap[12], wf[0], blk);
+                            blk = dot2_f16x2(ap[13], wf[1], blk);
+                            blk = dot2_f16x2(ap[14], wf[2], blk);
+                            blk = dot2_f16x2(ap[15], wf[3], blk);
+                            acc += blk * (sw * sa);
+                            wq_cur = wq_nxt;
+                            ws_cur = ws_nxt;
                         }
-                        const float sw = e8m0_to_f32(ws_cur);
-                        const float sa = s_as[a_group32 ? (k >> 5) : (k >> 7)];
-                        const uint32_t* ap = s_a_f16 + (k >> 1);
-                        uint32_t wf[4];
-                        float blk = 0.0f;
-                        mx_unpack8_f16(wq_cur.x, wf);
-                        blk = dot2_f16x2(ap[0], wf[0], blk);
-                        blk = dot2_f16x2(ap[1], wf[1], blk);
-                        blk = dot2_f16x2(ap[2], wf[2], blk);
-                        blk = dot2_f16x2(ap[3], wf[3], blk);
-                        mx_unpack8_f16(wq_cur.y, wf);
-                        blk = dot2_f16x2(ap[4], wf[0], blk);
-                        blk = dot2_f16x2(ap[5], wf[1], blk);
-                        blk = dot2_f16x2(ap[6], wf[2], blk);
-                        blk = dot2_f16x2(ap[7], wf[3], blk);
-                        mx_unpack8_f16(wq_cur.z, wf);
-                        blk = dot2_f16x2(ap[8],  wf[0], blk);
-                        blk = dot2_f16x2(ap[9],  wf[1], blk);
-                        blk = dot2_f16x2(ap[10], wf[2], blk);
-                        blk = dot2_f16x2(ap[11], wf[3], blk);
-                        mx_unpack8_f16(wq_cur.w, wf);
-                        blk = dot2_f16x2(ap[12], wf[0], blk);
-                        blk = dot2_f16x2(ap[13], wf[1], blk);
-                        blk = dot2_f16x2(ap[14], wf[2], blk);
-                        blk = dot2_f16x2(ap[15], wf[3], blk);
-                        acc += blk * (sw * sa);
-                        wq_cur = wq_nxt;
-                        ws_cur = ws_nxt;
+                    } else {
+                        /* Software-pipelined MXFP8 (32 E4M3 bytes = 2x uint4 + E8M0 scale). */
+                        uint4    wq0_cur = *(const uint4*)(wrow + k0);
+                        uint4    wq1_cur = *(const uint4*)(wrow + k0 + 16);
+                        uint32_t ws_cur  = (uint32_t)wsrow[k0 >> 5];
+                        for (int k = k0; k < K; k += kStep) {
+                            const int kn = k + kStep;
+                            uint4    wq0_nxt, wq1_nxt;
+                            uint32_t ws_nxt = 0u;
+                            if (kn < K) {
+                                wq0_nxt = *(const uint4*)(wrow + kn);
+                                wq1_nxt = *(const uint4*)(wrow + kn + 16);
+                                ws_nxt  = (uint32_t)wsrow[kn >> 5];
+                            }
+                            const float sw = e8m0_to_f32(ws_cur);
+                            const float sa = s_as[a_group32 ? (k >> 5) : (k >> 7)];
+                            const uint32_t* ap = s_a_f16 + (k >> 1);
+                            float blk = 0.0f;
+                            const uint32_t ws8[8] = {
+                                wq0_cur.x, wq0_cur.y, wq0_cur.z, wq0_cur.w,
+                                wq1_cur.x, wq1_cur.y, wq1_cur.z, wq1_cur.w
+                            };
+#pragma unroll
+                            for (int i = 0; i < 8; ++i) {
+                                blk = dot2_f16x2(ap[2 * i + 0], r3d_e4m3x2_to_f16x2_alu(ws8[i] & 0xffffu), blk);
+                                blk = dot2_f16x2(ap[2 * i + 1], r3d_e4m3x2_to_f16x2_alu(ws8[i] >> 16), blk);
+                            }
+                            acc += blk * (sw * sa);
+                            wq0_cur = wq0_nxt;
+                            wq1_cur = wq1_nxt;
+                            ws_cur  = ws_nxt;
+                        }
                     }
                 }
             }
@@ -281,7 +315,7 @@ __global__ __launch_bounds__(kThreads) R3D_WAVES(8) void moe_mx_gemv_kernel(
 }
 
 /* ================================================================ Fast Path 2: Tiled WMMA (T > 64) */
-template <bool FUSED_RELU2, class CH>
+template <bool FUSED_RELU2, bool MX8, class CH>
 __global__ __launch_bounds__(kThreads) R3D_WAVES(kWaves) void moe_mx_tiled_kernel(
     const uint8_t* __restrict__ a, const float* __restrict__ a_scale,
     const int32_t* __restrict__ sorted, const int32_t* __restrict__ off, R3dMoeTabs tw,
@@ -292,8 +326,9 @@ __global__ __launch_bounds__(kThreads) R3D_WAVES(kWaves) void moe_mx_tiled_kerne
 {
     if constexpr (CH::on) r3dh_chain_wait();
 
+    constexpr int kWStagePitch = MX8 ? 33 : kWPitch;
     __shared__ __align__(16) uint32_t s_a[16 * kAPitch];
-    __shared__ __align__(16) uint32_t s_w[kTileNBlock * kWPitch];
+    __shared__ __align__(16) uint32_t s_w[kTileNBlock * kWStagePitch];
     __shared__ int32_t s_tok[16];
     __shared__ int32_t s_nruns;
     __shared__ int32_t s_rs[16], s_re[16], s_e[16];
@@ -322,7 +357,7 @@ __global__ __launch_bounds__(kThreads) R3D_WAVES(kWaves) void moe_mx_tiled_kerne
         if (e >= 0) {
             const int cls = e & 1, e2 = e >> 1;
             const uint8_t* wbase = r3d_tab_at(tw.w[cls], e2);
-            const int w_ld_b     = tw.w[cls].ld / 2;
+            const int w_ld_b     = MX8 ? tw.w[cls].ld : (tw.w[cls].ld / 2);
             const uint8_t* wsb   = r3d_tab_at(tw.s[cls], e2);
             const int ws_ld      = tw.s[cls].ld;
 
@@ -337,16 +372,18 @@ __global__ __launch_bounds__(kThreads) R3D_WAVES(kWaves) void moe_mx_tiled_kerne
                     s_a[(size_t)row * kAPitch + d] =
                         *(const uint32_t*)(a + (size_t)rr * a_ld + kt + 4 * d);
                 }
-                for (int i = (int)tid; i < kTileNBlock * (kGroup / 8); i += kThreads) {
-                    const int col = i / (kGroup / 8), d = i % (kGroup / 8);
+                constexpr int kWDwords = MX8 ? (kGroup / 4) : (kGroup / 8);
+                for (int i = (int)tid; i < kTileNBlock * kWDwords; i += kThreads) {
+                    const int col = i / kWDwords, d = i % kWDwords;
                     const int nn = (int)(n0 + col < (uint32_t)N ? n0 + col : (uint32_t)N - 1);
-                    s_w[(size_t)col * kWPitch + d] =
-                        *(const uint32_t*)(wbase + (size_t)nn * w_ld_b + kt / 2 + 4 * d);
+                    const int kbyte = MX8 ? kt : (kt / 2);
+                    s_w[(size_t)col * kWStagePitch + d] =
+                        *(const uint32_t*)(wbase + (size_t)nn * w_ld_b + kbyte + 4 * d);
                 }
                 mx_lds_barrier();
 
                 const uint32_t* ap = s_a + (size_t)r * kAPitch;
-                const uint32_t* wp = s_w + (size_t)(wv * 16 + r) * kWPitch;
+                const uint32_t* wp = s_w + (size_t)(wv * 16 + r) * kWStagePitch;
                 const int wn = n_real;
 #pragma unroll
                 for (int g32 = 0; g32 < 4; ++g32) {
@@ -356,8 +393,13 @@ __global__ __launch_bounds__(kThreads) R3D_WAVES(kWaves) void moe_mx_tiled_kerne
                         uint32_t af[8], bf[8];
                         r3d_e4m3x8_decode<1>(nullptr, uint2{ ap[k / 4],     ap[k / 4 + 1] }, af);
                         r3d_e4m3x8_decode<1>(nullptr, uint2{ ap[k / 4 + 2], ap[k / 4 + 3] }, af + 4);
-                        mx_unpack8_f16(wp[k / 8],     bf);
-                        mx_unpack8_f16(wp[k / 8 + 1], bf + 4);
+                        if constexpr (!MX8) {
+                            mx_unpack8_f16(wp[k / 8],     bf);
+                            mx_unpack8_f16(wp[k / 8 + 1], bf + 4);
+                        } else {
+                            r3d_e4m3x8_decode<1>(nullptr, uint2{ wp[k / 4],     wp[k / 4 + 1] }, bf);
+                            r3d_e4m3x8_decode<1>(nullptr, uint2{ wp[k / 4 + 2], wp[k / 4 + 3] }, bf + 4);
+                        }
                         v16half fa, fb;
 #pragma unroll
                         for (int q = 0; q < 8; ++q) {
@@ -421,11 +463,8 @@ __global__ __launch_bounds__(kThreads) R3D_WAVES(kWaves) void moe_mx_tiled_kerne
     if constexpr (CH::on) r3dh_chain_done();
 }
 
-}  // namespace
-
-extern "C" {
-
-int r3d_rad_moe_gemm_mxfp4a8(const RadArgs* a, RadStream s)
+template <bool MX8>
+static int moe_mx_launch_plain(const RadArgs* a, RadStream s)
 {
     R3dMoeCall c;
     int rc = r3d_moe_call(a, true, &c);
@@ -439,9 +478,9 @@ int r3d_rad_moe_gemm_mxfp4a8(const RadArgs* a, RadStream s)
     const int a_group32 = (a_group == 32) ? 1 : 0;
 
     R3dMoeTabs tw;
-    rc = r3d_moe_q_tabs(c, RAD_FP4E2M1, 4, RAD_E8M0, 8, c.N, c.K / 32, &tw);
+    rc = r3d_moe_q_tabs(c, MX8 ? RAD_F8E4M3 : RAD_FP4E2M1, MX8 ? 8 : 4, RAD_E8M0, 8, c.N, c.K / 32, &tw);
     if (rc != RAD_OK) return rc;
-    if ((tw.w[0].ld | tw.w[1].ld) & 1) return R3D_NO(RAD_E_STRIDE);
+    if (!MX8 && ((tw.w[0].ld | tw.w[1].ld) & 1)) return R3D_NO(RAD_E_STRIDE);
 
     const int a_ld  = (int)c.a->stride[0];
     const int as_ld = (int)c.a_scale->stride[0];
@@ -455,7 +494,7 @@ int r3d_rad_moe_gemm_mxfp4a8(const RadArgs* a, RadStream s)
         dim3 grid((unsigned)((c.N + nblk - 1) / nblk), (unsigned)c.T);
         dim3 blk(kThreads);
 #define LAUNCH_MX_GEMV(KL_, CH_) \
-        moe_mx_gemv_kernel<false, KL_, CH_><<<grid, blk, lds, (hipStream_t)s>>>( \
+        moe_mx_gemv_kernel<false, MX8, KL_, CH_><<<grid, blk, lds, (hipStream_t)s>>>( \
             (const uint8_t*)r3d_p(c.a), (const float*)r3d_p(c.a_scale), \
             (const int32_t*)r3d_p(c.sorted), (const int32_t*)r3d_p(c.off), tw, \
             (uint16_t*)r3d_wp(c.y), nullptr, nullptr, \
@@ -473,7 +512,7 @@ int r3d_rad_moe_gemm_mxfp4a8(const RadArgs* a, RadStream s)
     } else {
         dim3 grid((unsigned)((c.N + kTileNBlock - 1) / kTileNBlock), (unsigned)((c.T + 15) / 16));
         dim3 blk(kThreads);
-        moe_mx_tiled_kernel<false, HaloUnchained><<<grid, blk, 0, (hipStream_t)s>>>(
+        moe_mx_tiled_kernel<false, MX8, HaloUnchained><<<grid, blk, 0, (hipStream_t)s>>>(
             (const uint8_t*)r3d_p(c.a), (const float*)r3d_p(c.a_scale),
             (const int32_t*)r3d_p(c.sorted), (const int32_t*)r3d_p(c.off), tw,
             (uint16_t*)r3d_wp(c.y), nullptr, nullptr,
@@ -484,7 +523,8 @@ int r3d_rad_moe_gemm_mxfp4a8(const RadArgs* a, RadStream s)
     return hipGetLastError() == hipSuccess ? RAD_OK : R3D_NO(RAD_E_DEVICE);
 }
 
-int r3d_rad_moe_mxfp4_relu2_fp8(const RadArgs* a, RadStream s)
+template <bool MX8>
+static int moe_mx_launch_relu2_fp8(const RadArgs* a, RadStream s)
 {
     if (!a || a->n_t < 10) return R3D_NO(RAD_E_INVAL);
     R3dMoeCall c;
@@ -513,9 +553,9 @@ int r3d_rad_moe_mxfp4_relu2_fp8(const RadArgs* a, RadStream s)
     const int ue8m0       = r3d_geti_or(a, "ue8m0", 1) != 0 ? 1 : 0;
 
     R3dMoeTabs tw;
-    rc = r3d_moe_q_tabs(c, RAD_FP4E2M1, 4, RAD_E8M0, 8, c.N, c.K / 32, &tw);
+    rc = r3d_moe_q_tabs(c, MX8 ? RAD_F8E4M3 : RAD_FP4E2M1, MX8 ? 8 : 4, RAD_E8M0, 8, c.N, c.K / 32, &tw);
     if (rc != RAD_OK) return rc;
-    if ((tw.w[0].ld | tw.w[1].ld) & 1) return R3D_NO(RAD_E_STRIDE);
+    if (!MX8 && ((tw.w[0].ld | tw.w[1].ld) & 1)) return R3D_NO(RAD_E_STRIDE);
 
     const int a_ld  = (int)c.a->stride[0];
     const int as_ld = (int)c.a_scale->stride[0];
@@ -530,7 +570,7 @@ int r3d_rad_moe_mxfp4_relu2_fp8(const RadArgs* a, RadStream s)
         dim3 grid((unsigned)((c.N + nblk - 1) / nblk), (unsigned)c.T);
         dim3 blk(kThreads);
 #define LAUNCH_MX_GEMV_R2(KL_, CH_) \
-        moe_mx_gemv_kernel<true, KL_, CH_><<<grid, blk, lds, (hipStream_t)s>>>( \
+        moe_mx_gemv_kernel<true, MX8, KL_, CH_><<<grid, blk, lds, (hipStream_t)s>>>( \
             (const uint8_t*)r3d_p(c.a), (const float*)r3d_p(c.a_scale), \
             (const int32_t*)r3d_p(c.sorted), (const int32_t*)r3d_p(c.off), tw, \
             nullptr, (uint8_t*)r3d_wp(c.y), (float*)r3d_wp(y_qs), \
@@ -548,7 +588,7 @@ int r3d_rad_moe_mxfp4_relu2_fp8(const RadArgs* a, RadStream s)
     } else {
         dim3 grid((unsigned)((c.N + kTileNBlock - 1) / kTileNBlock), (unsigned)((c.T + 15) / 16));
         dim3 blk(kThreads);
-        moe_mx_tiled_kernel<true, HaloUnchained><<<grid, blk, 0, (hipStream_t)s>>>(
+        moe_mx_tiled_kernel<true, MX8, HaloUnchained><<<grid, blk, 0, (hipStream_t)s>>>(
             (const uint8_t*)r3d_p(c.a), (const float*)r3d_p(c.a_scale),
             (const int32_t*)r3d_p(c.sorted), (const int32_t*)r3d_p(c.off), tw,
             nullptr, (uint8_t*)r3d_wp(c.y), (float*)r3d_wp(y_qs),
@@ -557,6 +597,30 @@ int r3d_rad_moe_mxfp4_relu2_fp8(const RadArgs* a, RadStream s)
             limit, inv_limit, relu2_round, ue8m0);
     }
     return hipGetLastError() == hipSuccess ? RAD_OK : R3D_NO(RAD_E_DEVICE);
+}
+
+}  // namespace
+
+extern "C" {
+
+int r3d_rad_moe_gemm_mxfp4a8(const RadArgs* a, RadStream s)
+{
+    return moe_mx_launch_plain<false>(a, s);
+}
+
+int r3d_rad_moe_gemm_mxfp8a8(const RadArgs* a, RadStream s)
+{
+    return moe_mx_launch_plain<true>(a, s);
+}
+
+int r3d_rad_moe_mxfp4_relu2_fp8(const RadArgs* a, RadStream s)
+{
+    return moe_mx_launch_relu2_fp8<false>(a, s);
+}
+
+int r3d_rad_moe_mxfp8_relu2_fp8(const RadArgs* a, RadStream s)
+{
+    return moe_mx_launch_relu2_fp8<true>(a, s);
 }
 
 }  // extern "C"

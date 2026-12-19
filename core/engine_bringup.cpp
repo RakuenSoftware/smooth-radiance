@@ -36,6 +36,7 @@
 #include "mm/media.h"
 #include "runtime/arena.h"
 #include "runtime/kvbind.h"
+#include "runtime/cputail.h"
 #include "runtime/xprefetch.h"
 #include "sample/gbnf.h"
 #include "sched/scheduler.h"
@@ -3646,8 +3647,8 @@ int Engine::start() {
         else
             for (auto& r : ranks_) {
                 RAD_TRY(rad_dev_set(r->device));
-                uint64_t lo[kXpMaxPools], hi[kXpMaxPools];
-                const int n = r->mover.pool_extents(lo, hi, kXpMaxPools);
+                uint64_t lo[kCtMaxPools], hi[kCtMaxPools];
+                const int n = r->mover.pool_extents(lo, hi, kCtMaxPools);
                 if (n > 0) r->ctx.ct_open(lo, hi, n);
             }
     }
