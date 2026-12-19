@@ -44,14 +44,10 @@ int gdn_conv_had_impl(const RadArgs* a, RadStream s)
 
     RadTensor t[kLastOpd + 1];
     for (int i = 0; i <= kLastOpd; ++i) t[i] = a->t[i];
-    if constexpr (Tree) {
-        t[OPD_HAD_OQ] = RadTensor{};
-        t[OPD_HAD_OS] = RadTensor{};
-    }
 
     RadArgs u = *a;
     u.t = t;
-    u.n_t = Tree ? (OPD_HAD_PAR + 1) : (OPD_HAD_O + 1);
+    u.n_t = kLastOpd + 1;
     if (!r3d_p(o) || o->dtype != RAD_BF16) {
         const long long T = r3d_geti_or(a, "q_len", 0);
         const long long H = r3d_geti_or(a, "n_head_v", 0);
@@ -68,20 +64,7 @@ int gdn_conv_had_impl(const RadArgs* a, RadStream s)
         t[OPD_HAD_O] = sc;
     }
 
-    const int rc = Tree ? r3d_rad_gdn_conv_recurrent_update_tree(&u, s)
-                        : r3dh_rad_gdn_conv_recurrent_update(&u, s);
-    if (rc != RAD_OK) return rc;
-
-    RadTensor ot = t[OPD_HAD_O];
-    if (grp == 256) {
-        if (ot.rank == 3) {
-            if (!r3d_contig(&ot)) return R3D_NO(RAD_E_STRIDE);
-            ot.shape[1] = ot.shape[1] * ot.shape[2]; ot.shape[2] = 0;
-            ot.stride[1] = 1; ot.stride[2] = 0; ot.stride[0] = ot.shape[1];
-            ot.rank = 2;
-        }
-        if (ot.rank != 2 || ot.shape[1] % 256) return R3D_NO(RAD_E_SHAPE);
-    }
+    const RadTensor& ot = t[OPD_HAD_O];
     if (!r3d_contig(&ot) || !r3d_contig(oq) || !r3d_contig(os)) return R3D_NO(RAD_E_STRIDE);
     const long long qT = ot.shape[0];
     long long qK = 1;
@@ -93,17 +76,11 @@ int gdn_conv_had_impl(const RadArgs* a, RadStream s)
         v.stride[0] = cols; v.stride[1] = 1; v.stride[2] = 0;
         return v;
     };
-    const RadTensor qt[3] = { flat2(ot, qT, qK), flat2(*oq, qT, qK), flat2(*os, qT, qK / grp) };
-    RadArgs q{};
-    q.t = qt;
-    q.n_t = 3;
-    q.p = a->p;
-    q.n_p = a->n_p;
-    q.rank = a->rank;
-    q.world_size = a->world_size;
-    q.kv_used_max_h = -1;
-    q.wgp_count = a->wgp_count;
-    return halo_rad_had_quant_act_i8g(&q, s);
+    t[OPD_HAD_OQ] = flat2(*oq, qT, qK);
+    t[OPD_HAD_OS] = flat2(*os, qT, qK / grp);
+
+    return Tree ? r3d_rad_gdn_conv_recurrent_update_had_tree_fused(&u, s)
+                : r3dh_rad_gdn_conv_recurrent_update_had(&u, s);
 }
 
 }  // namespace

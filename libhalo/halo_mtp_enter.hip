@@ -169,49 +169,133 @@ __global__ __launch_bounds__(256) void mtp_add_kernel(const uint16_t* __restrict
     if (CH::on) halo_chain_done();
 }
 
-/* ---- fused bf16 decode WMMA GEMV + add for small rows (rows * hc <= 16) ------------------- */
-/* 1 wave (32 threads) per 16-column output tile: runs the exact same 16x16x16 bf16 WMMA in the
- * exact same k = 0, 16, ..., n-16 order as mtp_gemm_kernel (bit-for-bit identical), while
- * eliminating LDS A/W staging, K-loop barriers, intermediate fe/tmp buffers, and mtp_add_kernel. */
+/* ---- fused single-pass norm when ngroup == hc (flat == 0): one block a (row, stream) ---- */
 template <class CH = HaloUnchained>
-__global__ __launch_bounds__(32) void mtp_bf16_dec_kernel(
+__global__ __launch_bounds__(256)
+void mtp_ss_norm_kernel(const uint16_t* __restrict__ h,
+                        const uint16_t* __restrict__ e,
+                        const float* __restrict__ wh,
+                        const float* __restrict__ we,
+                        uint16_t* __restrict__ nh,
+                        uint16_t* __restrict__ ne,
+                        long n, int hc, long hrow, long erow, float eps, float wadd) {
+    if (CH::on) halo_chain_wait();
+    __shared__ float red[8];
+    const int nc = hc + 1;
+    const long r = (long)blockIdx.x / nc;
+    const int c = (int)((long)blockIdx.x - r * nc);
+    const uint16_t* src = c < hc ? h + r * hrow + (long)c * n : e + r * erow;
+    const int tid = threadIdx.x;
+    float acc = 0.0f;
+    for (long i = tid; i < n; i += 256) {
+        const float v = bf16_to_f32(src[i]);
+        acc += v * v;
+    }
+    const int lane = tid & 31, wave = tid >> 5;
+#pragma unroll
+    for (int mask = 16; mask; mask >>= 1) acc += __shfl_xor(acc, mask);
+    if (lane == 0) red[wave] = acc;
+    __syncthreads();
+    if (tid == 0) {
+        float t = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) t += red[i];
+        red[0] = 1.0f / sqrtf(t / (float)n + eps);
+    }
+    __syncthreads();
+    const float sc = red[0];
+    if (c == hc) {
+        uint16_t* dst = ne + r * n;
+        for (long i = tid; i < n; i += 256)
+            dst[i] = f32_to_bf16(bf16_to_f32(src[i]) * sc * (we[i] + wadd));
+    } else {
+        uint16_t* dst = nh + (r * hc + c) * n;
+        for (long i = tid; i < n; i += 256)
+            dst[i] = f32_to_bf16(bf16_to_f32(src[i]) * sc * (wh[c * n + i] + wadd));
+    }
+    if (CH::on) halo_chain_done();
+}
+
+/* ---- fused bf16 decode WMMA GEMV + add for small rows (rows <= 16, rows * hc <= 32) ------- */
+/* NW = 2 (nh_rows <= 16) or NW = 3 (17..32): wave 0 computes fe = We @ ne while wave 1 (and wave
+ * 2 for rows 16..31) computes fh = Wh @ nh in parallel, each running the exact same 16x16x16 bf16
+ * WMMA in k = 0, 16, ..., n-16 order as mtp_gemm_kernel (bit-for-bit identical). */
+template <int NW, class CH = HaloUnchained>
+__global__ __launch_bounds__(NW * 32) void mtp_bf16_dec_kernel(
     const uint16_t* __restrict__ ne, const uint16_t* __restrict__ nh,
     const uint16_t* __restrict__ We, const uint16_t* __restrict__ Wh,
     uint16_t* __restrict__ x, int rows, long n, int hc, long xrow) {
     if (CH::on) halo_chain_wait();
     __shared__ uint16_t s_fe[16 * 16];
-    const int lane = threadIdx.x;
+    const int wave = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
     const int r    = lane & 15;
     const long col = (long)blockIdx.x * 16 + r;
     const int nh_rows = rows * hc;
 
+    v8f acc = (v8f)(0.f);
     if (col < n) {
-        const uint16_t* we_row = We + col * n;
-        const uint16_t* wh_row = Wh + col * n;
-        const uint16_t* ne_row = ne + (long)(r < rows ? r : rows - 1) * n;
-        const uint16_t* nh_row = nh + (long)(r < nh_rows ? r : nh_rows - 1) * n;
-
-        v8f acc_e = (v8f)(0.f);
-        v8f acc_h = (v8f)(0.f);
-        for (long k = 0; k < n; k += 16) {
-            acc_e = mma(fragP(ne_row + k), fragP(we_row + k), acc_e);
-            acc_h = mma(fragP(nh_row + k), fragP(wh_row + k), acc_h);
-        }
-#pragma unroll
-        for (int e = 0; e < 8; ++e) {
-            const int m = accRow(lane, e);
-            if (m < rows) {
-                const __hip_bfloat16 bfe = (__hip_bfloat16)acc_e[e];
-                s_fe[m * 16 + r] = __builtin_bit_cast(uint16_t, bfe);
+        if (wave == 0) {
+            const uint16_t* we_row = We + col * n;
+            const uint16_t* ne_row = ne + (long)(r < rows ? r : rows - 1) * n;
+            long k = 0;
+            for (; k + 64 <= n; k += 64) {
+                const v16bf a0 = fragP(ne_row + k);
+                const v16bf b0 = fragP(we_row + k);
+                const v16bf a1 = fragP(ne_row + k + 16);
+                const v16bf b1 = fragP(we_row + k + 16);
+                const v16bf a2 = fragP(ne_row + k + 32);
+                const v16bf b2 = fragP(we_row + k + 32);
+                const v16bf a3 = fragP(ne_row + k + 48);
+                const v16bf b3 = fragP(we_row + k + 48);
+                acc = mma(a0, b0, acc);
+                acc = mma(a1, b1, acc);
+                acc = mma(a2, b2, acc);
+                acc = mma(a3, b3, acc);
             }
+            for (; k < n; k += 16)
+                acc = mma(fragP(ne_row + k), fragP(we_row + k), acc);
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const int m = accRow(lane, e);
+                if (m < rows) {
+                    const __hip_bfloat16 bfe = (__hip_bfloat16)acc[e];
+                    s_fe[m * 16 + r] = __builtin_bit_cast(uint16_t, bfe);
+                }
+            }
+        } else {
+            const int m0 = (wave - 1) * 16;
+            const int mr = m0 + r;
+            const uint16_t* wh_row = Wh + col * n;
+            const uint16_t* nh_row = nh + (long)(mr < nh_rows ? mr : nh_rows - 1) * n;
+            long k = 0;
+            for (; k + 64 <= n; k += 64) {
+                const v16bf a0 = fragP(nh_row + k);
+                const v16bf b0 = fragP(wh_row + k);
+                const v16bf a1 = fragP(nh_row + k + 16);
+                const v16bf b1 = fragP(wh_row + k + 16);
+                const v16bf a2 = fragP(nh_row + k + 32);
+                const v16bf b2 = fragP(wh_row + k + 32);
+                const v16bf a3 = fragP(nh_row + k + 48);
+                const v16bf b3 = fragP(wh_row + k + 48);
+                acc = mma(a0, b0, acc);
+                acc = mma(a1, b1, acc);
+                acc = mma(a2, b2, acc);
+                acc = mma(a3, b3, acc);
+            }
+            for (; k < n; k += 16)
+                acc = mma(fragP(nh_row + k), fragP(wh_row + k), acc);
         }
-        __syncthreads();
+    }
+    __syncthreads();
+    if (col < n && wave > 0) {
+        const int m0 = (wave - 1) * 16;
 #pragma unroll
         for (int e = 0; e < 8; ++e) {
-            const int m = accRow(lane, e);
+            const int m = m0 + accRow(lane, e);
             if (m < nh_rows) {
                 const int row = m / hc, h = m - row * hc;
-                const __hip_bfloat16 bth = (__hip_bfloat16)acc_h[e];
+                const __hip_bfloat16 bth = (__hip_bfloat16)acc[e];
                 const uint16_t th = __builtin_bit_cast(uint16_t, bth);
                 x[(long)row * xrow + (long)h * n + col] =
                     f32_to_bf16(bf16_to_f32(th) + bf16_to_f32(s_fe[row * 16 + r]));
@@ -630,21 +714,32 @@ extern "C" int halo_rad_mtp_enter(const RadArgs* a, RadStream s) {
         We = Web;
     }
 
-    const bool bf16_dec = !f8 && rows * hc <= 16 && (n % 16) == 0 &&
+    const bool bf16_dec = !f8 && rows <= 16 && rows * hc <= 32 && (n % 16) == 0 &&
                           ((uintptr_t)Wh & 15u) == 0 && ((uintptr_t)We & 15u) == 0;
     const bool chain_on = halo_geti_or(a, "chain", 0) != 0;
     if (bf16_dec) {
         auto launch_bf16_dec = [&](auto ch) {
             using CH = decltype(ch);
-            mtp_ss_kernel<CH><<<dim3((unsigned)mtp_wg), 256, 0, st>>>(
-                (const uint16_t*)halo_p(h), (const uint16_t*)halo_p(e), ssbuf, n, (int)hc, hrow, erow);
-            mtp_norm_kernel<CH><<<dim3((unsigned)mtp_wg), 256, 0, st>>>(
-                (const uint16_t*)halo_p(h), (const uint16_t*)halo_p(e),
-                (const float*)halo_p(wh), (const float*)halo_p(we), ssbuf, nh, ne,
-                n, (int)hc, ngroup == 1 ? 1 : 0, hrow, erow, eps, wadd);
+            if (ngroup != 1) {
+                mtp_ss_norm_kernel<CH><<<dim3((unsigned)mtp_wg), 256, 0, st>>>(
+                    (const uint16_t*)halo_p(h), (const uint16_t*)halo_p(e),
+                    (const float*)halo_p(wh), (const float*)halo_p(we), nh, ne,
+                    n, (int)hc, hrow, erow, eps, wadd);
+            } else {
+                mtp_ss_kernel<CH><<<dim3((unsigned)mtp_wg), 256, 0, st>>>(
+                    (const uint16_t*)halo_p(h), (const uint16_t*)halo_p(e), ssbuf, n, (int)hc, hrow, erow);
+                mtp_norm_kernel<CH><<<dim3((unsigned)mtp_wg), 256, 0, st>>>(
+                    (const uint16_t*)halo_p(h), (const uint16_t*)halo_p(e),
+                    (const float*)halo_p(wh), (const float*)halo_p(we), ssbuf, nh, ne,
+                    n, (int)hc, 1, hrow, erow, eps, wadd);
+            }
             dim3 g((unsigned)((n + 15) / 16));
-            mtp_bf16_dec_kernel<CH><<<g, 32, 0, st>>>(
-                ne, nh, We, Wh, (uint16_t*)halo_p(x), (int)rows, n, (int)hc, xrow);
+            if (rows * hc <= 16)
+                mtp_bf16_dec_kernel<2, CH><<<g, 64, 0, st>>>(
+                    ne, nh, We, Wh, (uint16_t*)halo_p(x), (int)rows, n, (int)hc, xrow);
+            else
+                mtp_bf16_dec_kernel<3, CH><<<g, 96, 0, st>>>(
+                    ne, nh, We, Wh, (uint16_t*)halo_p(x), (int)rows, n, (int)hc, xrow);
         };
         if (chain_on) launch_bf16_dec(r4dchain{}); else launch_bf16_dec(HaloUnchained{});
         return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;

@@ -110,7 +110,7 @@ __global__ void halo_ar_gather_2rank_kernel(
     unsigned long long z = 0;
     // A handshake that cannot complete is a lockstep violation; trap rather than pass on stale
     // bytes as the peer's.
-    while (halo_ar_seq_behind(__hip_atomic_load(&my_flags[b], __ATOMIC_RELAXED,
+    while (halo_ar_seq_behind(__hip_atomic_load(&my_flags[b], __ATOMIC_ACQUIRE,
                                                 __HIP_MEMORY_SCOPE_SYSTEM), s)) {
       if (++z > HALO_AR_GATHER_SPIN_MAX) __builtin_trap();
     }
