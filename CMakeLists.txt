@@ -22,9 +22,9 @@ set_property(CACHE RAD_WITH_FFMPEG PROPERTY STRINGS ON OFF AUTO)
 option(RAD_BUILD_TESTS "Build the test suite"                            ON)
 option(RAD_ASAN        "Build host code with AddressSanitizer and UBSan"  OFF)
 option(RAD_TSAN        "Build host code with ThreadSanitizer"             OFF)
-# LLVM 24's VOPD pairing is not repeatable unless patched (docker/llvm-vopd-pairing.patch); when
-# OFF, pairing is disabled on LLVM 24. See rad_hip_repeatable in cmake/RadAddPlugin.cmake.
-option(RAD_HIP_VOPD_REPEATABLE "The HIP compiler's VOPD pairing is repeatable (the image's LLVM 24 is)" OFF)
+# LLVM 24's VOPD pairing is not repeatable unless patched; when OFF, pairing is disabled on LLVM 24.
+# See rad_hip_repeatable in cmake/RadAddPlugin.cmake.
+option(RAD_HIP_VOPD_REPEATABLE "The HIP compiler's VOPD pairing is repeatable" OFF)
 # Default is to embed the path of the build-time ROCm directory as an RPATH in all executables,
 # so it can be found at runtime even if it's in a non-standard location (e.g., /opt/rocm). This
 # is unnecessary when using a system ROCm installation, and some packaging systems (Fedora)
@@ -215,6 +215,11 @@ endforeach()
 if(RAD_MODEL_FIXTURES)
   install(FILES ${RAD_MODEL_FIXTURES} DESTINATION ${CMAKE_INSTALL_DATADIR}/radiance/fixtures)
 endif()
+# Conversion recipes used by rad-convert and rad-export.
+file(GLOB RAD_RECIPES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/data/recipes/*.recipe)
+if(RAD_RECIPES)
+  install(FILES ${RAD_RECIPES} DESTINATION ${CMAKE_INSTALL_DATADIR}/radiance/recipes)
+endif()
 # Published control vectors are hosted at StillDeadcode/radiance-vectors on Hugging Face and
 # fetched on demand into the persistent download cache via scripts/hfget.sh (core/hf_model.cpp).
 # Keep an empty vectors/ directory in the build home so operators can also drop local overrides.
@@ -227,10 +232,8 @@ configure_file(${CMAKE_CURRENT_SOURCE_DIR}/scripts/hfget.sh
 install(PROGRAMS ${CMAKE_CURRENT_SOURCE_DIR}/scripts/hfget.sh
         DESTINATION ${CMAKE_INSTALL_LIBEXECDIR}/radiance)
 
-# rad-export (a finetune to a .rad with the stock model's recipe) runs on the host, beside the
-# trainer. It is installed with the tools so the image hands it out
-# (`docker run --entrypoint busybox <image> cat /opt/radiance/bin/rad-export`), though the image
-# has no Python to run it.
+# rad-export (a finetune to a .rad with the stock model's recipe) runs on the host alongside the
+# trainer and is installed with the other CLI tools.
 install(PROGRAMS ${CMAKE_CURRENT_SOURCE_DIR}/tools/rad-export
         DESTINATION ${CMAKE_INSTALL_BINDIR})
 

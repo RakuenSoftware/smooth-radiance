@@ -60,8 +60,8 @@ cmake/            rad_add_plugin, and the package config an out-of-tree plugin f
 scripts/          general-purpose harnesses and utilities (`scripts/experiments/` holds model/rig harnesses)
 dashboard/        the page the engine serves at `/` (React, built by Vite into
                   core/server/dashboard_page.h)
-docker/           the image build (`docker/build.sh`) and its licence collection
-deploy/           compose files, chat templates, Grafana dashboards
+debian/           Debian/Ubuntu APT packaging for bare-metal SmoothLLM deployments (`scripts/build-deb.sh`)
+deploy/           chat templates, Grafana dashboards
 integrations/     clients of the HTTP API (ComfyUI nodes)
 data/             kernels.rkb and kernels_moe.rkb: recorded references rad-kbench replays with
                   no model. Two, because no one container declares the whole vocabulary.

@@ -1,0 +1,42 @@
+Source: smooth-radiance
+Section: science
+Priority: optional
+Maintainer: Rakuen Software <dev@rakuensoftware.com>
+Build-Depends:
+ debhelper-compat (= 13),
+ cmake (>= 3.21),
+ ninja-build,
+ pkg-config,
+ g++ (>= 4:13),
+ gawk,
+ libavformat-dev,
+ libavcodec-dev,
+ libavutil-dev,
+ libswscale-dev,
+ libswresample-dev,
+ libopenblas-dev
+Standards-Version: 4.6.2
+Homepage: https://github.com/RakuenSoftware/smooth-radiance
+Vcs-Git: https://github.com/RakuenSoftware/smooth-radiance.git
+Vcs-Browser: https://github.com/RakuenSoftware/smooth-radiance
+Rules-Requires-Root: no
+
+Package: smooth-radiance
+Architecture: amd64
+Depends:
+ ${shlibs:Depends},
+ ${misc:Depends},
+ curl,
+ jq,
+ ca-certificates
+Provides: radiance
+Conflicts: radiance
+Description: Bare-metal AMD GPU inference server (SmoothLLM distribution of Radiance)
+ Smooth Radiance is a bare-metal C++20/HIP inference server for AMD GPUs
+ packaged for SmoothLLM. It serves language, vision-language, embedding,
+ reranker, audio, image, video, and 3D models over OpenAI, Anthropic, vLLM,
+ and llama-server compatible HTTP/WebSocket APIs.
+ .
+ Installs the engine, CLI tools, architecture/kernel/quantiser plugins,
+ conversion recipes, and plugin ABI headers under /opt/radiance with
+ convenience symlinks in /usr/bin.

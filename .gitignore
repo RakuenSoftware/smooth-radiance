@@ -7,3 +7,10 @@ __pycache__/
 .cache/
 .agentcore/
 .claude/
+/dist/
+/debian/.debhelper/
+/debian/debhelper-build-stamp
+/debian/files
+/debian/smooth-radiance/
+/debian/*.substvars
+/debian/*.log

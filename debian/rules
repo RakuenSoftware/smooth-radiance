@@ -1,0 +1,68 @@
+#!/usr/bin/make -f
+export DH_VERBOSE = 1
+
+# SmoothLLM bare-metal build defaults (overridable via environment).
+ROCM_PATH                ?= /opt/rocm
+RAD_WITH_HIP             ?= ON
+RAD_GPU_TARGETS          ?= gfx1100
+RAD_WITH_FFMPEG          ?= ON
+RAD_BUILD_TESTS          ?= OFF
+RAD_HIP_VOPD_REPEATABLE  ?= OFF
+RAD_PDFIUM_DIR           ?=
+
+export ROCM_PATH
+export HIP_PATH := $(ROCM_PATH)
+
+CMAKE_EXTRA_FLAGS := \
+	-DCMAKE_BUILD_TYPE=Release \
+	-DCMAKE_INSTALL_PREFIX=/opt/radiance \
+	-DRAD_WITH_HIP=$(RAD_WITH_HIP) \
+	-DRAD_WITH_FFMPEG=$(RAD_WITH_FFMPEG) \
+	-DRAD_BUILD_TESTS=$(RAD_BUILD_TESTS) \
+	-DRAD_HIP_VOPD_REPEATABLE=$(RAD_HIP_VOPD_REPEATABLE) \
+	-DRAD_HIP_RPATH=ON
+
+ifeq ($(RAD_WITH_HIP),ON)
+ifneq ($(RAD_GPU_TARGETS),auto)
+ifneq ($(RAD_GPU_TARGETS),)
+CMAKE_EXTRA_FLAGS += -DRAD_GPU_TARGETS=$(RAD_GPU_TARGETS)
+endif
+endif
+endif
+
+ifneq ($(RAD_PDFIUM_DIR),)
+CMAKE_EXTRA_FLAGS += -DRAD_PDFIUM_DIR=$(RAD_PDFIUM_DIR)
+endif
+
+%:
+	dh $@ --buildsystem=cmake+ninja --builddirectory=build-deb
+
+override_dh_auto_configure:
+	dh_auto_configure -- $(CMAKE_EXTRA_FLAGS)
+
+override_dh_auto_test:
+ifeq ($(RAD_BUILD_TESTS),ON)
+ifeq (,$(filter nocheck,$(DEB_BUILD_OPTIONS)))
+	ctest --test-dir build-deb -L '^fast$$' --output-on-failure
+endif
+endif
+
+override_dh_auto_install:
+	dh_auto_install --destdir=debian/smooth-radiance
+	mkdir -p debian/smooth-radiance/usr/bin
+	for bin in debian/smooth-radiance/opt/radiance/bin/*; do \
+		[ -e "$$bin" ] || continue; \
+		name=$$(basename "$$bin"); \
+		ln -sf "/opt/radiance/bin/$$name" "debian/smooth-radiance/usr/bin/$$name"; \
+	done
+
+# dwz does not support AMD HIP fat binary sections (.hip_fatbin).
+override_dh_dwz:
+
+override_dh_strip:
+	dh_strip --no-automatic-dbgsym
+
+# Plugin .so files resolve host-ABI symbols back to the radiance binary at dlopen,
+# and /opt/rocm/lib may come from AMD's ROCm packages or a local ROCm install.
+override_dh_shlibdeps:
+	dh_shlibdeps -l$(ROCM_PATH)/lib:/opt/radiance/lib --dpkg-shlibdeps-params=--ignore-missing-info

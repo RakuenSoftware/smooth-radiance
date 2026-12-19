@@ -1,7 +1,7 @@
 # Preparing your rig
 
-From bare hardware to a serving Qwen3.8-Flash-Next on two Radeon AI PRO R9700s: firmware, Arch Linux,
-Docker, peer-to-peer between the cards, power tuning, compose. Each step ends with a check.
+From bare hardware to serving models on multi-GPU AMD rigs: firmware, Linux, ROCm, peer-to-peer
+between the cards, power tuning, and bare-metal serving. Each step ends with a check.
 
 The reference rig: MSI MPG X670E CARBON WIFI, Ryzen 9 7950X3D, 64 GB RAM, one 2 TB NVMe, two R9700s
 in the two CPU-attached x16 slots. Another board needs the same settings under its own menu names.
@@ -54,15 +54,14 @@ ssh-copy-id you@RIG_ADDRESS
 ssh you@RIG_ADDRESS
 ```
 
-## 3. Docker and the AUR helper
+## 3. ROCm and device group access
+
+Ensure your user is in the `render` and `video` groups and install ROCm plus `rocm-bandwidth-test`
+using your distribution's packages (on Debian/Ubuntu, install the AMD ROCm APT repository; on Arch,
+install via pacman/AUR):
 
 ```sh
-sudo pacman -Syu --needed docker docker-compose docker-buildx
-sudo systemctl enable --now docker
-sudo usermod -aG docker,render,video "$USER"     # log out and back in
-
-git clone https://aur.archlinux.org/yay.git && (cd yay && makepkg -si) && rm -rf yay
-yay -S rocm-bandwidth-test
+sudo usermod -aG render,video "$USER"            # log out and back in
 ```
 
 ## 4. Kernel parameters
@@ -167,49 +166,32 @@ sudo systemctl enable --now gpu-tune.service
 journalctl -u gpu-tune -b --no-pager | tail -2       # -70mV, cap 210 W on both cards
 ```
 
-## 7. Serve Qwen3.8-Flash-Next
+## 7. Serve bare-metal
+
+Install the `smooth-radiance` `.deb` package (or build from source with `./build.sh`), then run
+`radiance` directly on the host (or let SmoothLLM manage the process):
 
 ```sh
-git clone https://codeberg.org/StillDeadcode/radiance.git
-cp -r radiance/deploy/compose ~/radiance-compose && cd ~/radiance-compose
-
 mkdir -p ~/models/rad
 curl -L -C - -o ~/models/rad/qwen3.8-next-flash-iqr-v4.rad \
   https://huggingface.co/StillDeadcode/qwen3.8-next-flash-iqr-v4/resolve/main/qwen3.8-next-flash-iqr-v4.rad
                                                # 113 GiB; -C - resumes after an interruption
 
-cp .env.example .env && chmod 600 .env
-```
-
-Set these in `.env`:
-
-| Variable | Value |
-|---|---|
-| `RADIANCE_MODELS` | `/home/you/models/rad` |
-| `RADIANCE_API_KEY` | a long random string (`openssl rand -hex 32`) |
-| `RADIANCE_UID`, `RADIANCE_GID` | `id -u`, `id -g` |
-| `RENDER_GID`, `VIDEO_GID` | `getent group render \| cut -d: -f3`, the same for `video` |
-
-`tp2.yaml` serves ten models from one container, each under its entry's name in the `models:`
-block of `tp2.radiance.yaml` beside it. With only Flash-Next's container downloaded, delete every entry there but
-`flashnext` (the request below names no model, which a file of one model answers with that one).
-
-```sh
-docker compose -f tp2.yaml up -d
-docker compose -f tp2.yaml logs -f       # Ctrl-C once it serves; the container keeps running
+export RADIANCE_API_KEY="$(openssl rand -hex 32)"
+export GPU_MAX_ALLOC_PERCENT=100
+export GPU_MAX_HEAP_SIZE=100
+radiance --config radiance.yaml --check
+radiance --config radiance.yaml
 ```
 
 The startup log must say `device: the 2 cards reach each other's memory directly (peer to peer)`. A
 `no peer-to-peer access` warning means step 5's checks did not all pass. Then:
 
 ```sh
-KEY=$(grep ^RADIANCE_API_KEY= .env | cut -d= -f2)
 curl -s localhost:8000/health
-curl -s localhost:8000/v1/chat/completions -H "Authorization: Bearer $KEY" \
+curl -s localhost:8000/v1/chat/completions -H "Authorization: Bearer $RADIANCE_API_KEY" \
   -H 'Content-Type: application/json' \
   -d '{"messages":[{"role":"user","content":"What is 65 * 3?"}]}'
 ```
 
-The container restarts with the machine. `docker compose -f tp2.yaml down` stops it.
-[`DOCKER.md`](DOCKER.md) covers the compose files and adding other models to them, and
-[`GUIDE.md`](GUIDE.md) covers serving flags and the API.
+[`GUIDE.md`](GUIDE.md) covers serving configuration and the HTTP/WebSocket API.
