@@ -21,12 +21,20 @@ set -e
 REPO_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$REPO_ROOT"
 
-TARGETS="gfx1100"
+TARGETS="gfx1100;gfx906"
 WITH_HIP="ON"
 WITH_FFMPEG="ON"
 BUILD_TESTS="OFF"
 VOPD_REPEATABLE="OFF"
-ROCM_DIR="${ROCM_PATH:-/opt/rocm}"
+if [ -n "${ROCM_PATH:-}" ]; then
+    ROCM_DIR="$ROCM_PATH"
+elif [ -d /opt/smoothllm/therock ]; then
+    ROCM_DIR="/opt/smoothllm/therock"
+elif [ -d /opt/rocm/core-10.2 ]; then
+    ROCM_DIR="/opt/rocm/core-10.2"
+else
+    ROCM_DIR="/opt/rocm"
+fi
 PDFIUM_DIR=""
 JOBS=""
 OUT_DIR="$REPO_ROOT/dist"

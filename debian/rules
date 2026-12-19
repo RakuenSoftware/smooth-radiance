@@ -2,9 +2,9 @@
 export DH_VERBOSE = 1
 
 # SmoothLLM bare-metal build defaults (overridable via environment).
-ROCM_PATH                ?= /opt/rocm
+ROCM_PATH                ?= $(if $(wildcard /opt/smoothllm/therock/bin/hipcc),/opt/smoothllm/therock,$(if $(wildcard /opt/rocm/core-10.2/bin/hipcc),/opt/rocm/core-10.2,/opt/rocm))
 RAD_WITH_HIP             ?= ON
-RAD_GPU_TARGETS          ?= gfx1100
+RAD_GPU_TARGETS          ?= gfx1100;gfx906
 RAD_WITH_FFMPEG          ?= ON
 RAD_BUILD_TESTS          ?= OFF
 RAD_HIP_VOPD_REPEATABLE  ?= OFF
