@@ -14,7 +14,7 @@
 #include <cuda_runtime_api.h>
 
 #ifndef CU_BUILD_TARGETS
-#  define CU_BUILD_TARGETS "sm_80 sm_86 sm_89 sm_120"
+#  define CU_BUILD_TARGETS "sm_75 sm_80 sm_86 sm_89 sm_120"
 #endif
 
 static constexpr int CU_PRIO = 100;
@@ -382,7 +382,7 @@ static const RadPluginInfo kInfo = {
     RAD_PLUGIN_KERNEL,
     "libcuda",
     "0.1.0",
-    "NVIDIA CUDA kernel library (sm_80+ Ampere/Ada and sm_120+ Blackwell, adapted from Basalt)",
+    "NVIDIA CUDA kernel library (sm_75 Turing through sm_120+ Blackwell, adapted from Basalt)",
     CU_BUILD_TARGETS,
 };
 

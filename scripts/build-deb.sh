@@ -8,7 +8,7 @@
 #   scripts/build-deb.sh                                   # Release .deb for gfx1100;gfx906 (AMD HIP)
 #   scripts/build-deb.sh --targets 'gfx1100;gfx906'        # RX 7900 XTX + MI50
 #   scripts/build-deb.sh --targets auto                    # detect attached AMD GPUs
-#   scripts/build-deb.sh --cuda                            # NVIDIA CUDA .deb (sm_80;86;89;120)
+#   scripts/build-deb.sh --cuda                            # NVIDIA CUDA .deb (sm_75;80;86;89;120)
 #   scripts/build-deb.sh --cuda --cuda-archs '120'         # NVIDIA Blackwell-only CUDA .deb
 #   scripts/build-deb.sh --preset smoothllm-cuda           # match CMakePresets.json CUDA target set
 #   scripts/build-deb.sh --preset smoothllm-gfx1100-gfx906 # match CMakePresets.json ROCm target set
@@ -28,7 +28,7 @@ cd "$REPO_ROOT"
 TARGETS="gfx1100;gfx906"
 WITH_HIP="ON"
 WITH_CUDA="OFF"
-CUDA_ARCHS="80;86;89;120"
+CUDA_ARCHS="75;80;86;89;120"
 WITH_FFMPEG="ON"
 BUILD_TESTS="OFF"
 VOPD_REPEATABLE="OFF"
@@ -61,7 +61,7 @@ while [ $# -gt 0 ]; do
             case "$1" in
                 smoothllm-gfx1100)        TARGETS="gfx1100"; WITH_HIP="ON"; WITH_CUDA="OFF" ;;
                 smoothllm-gfx1100-gfx906) TARGETS="gfx1100;gfx906"; WITH_HIP="ON"; WITH_CUDA="OFF" ;;
-                smoothllm-cuda)           CUDA_ARCHS="80;86;89;120"; WITH_CUDA="ON"; WITH_HIP="OFF" ;;
+                smoothllm-cuda)           CUDA_ARCHS="75;80;86;89;120"; WITH_CUDA="ON"; WITH_HIP="OFF" ;;
                 smoothllm-cuda-blackwell) CUDA_ARCHS="120"; WITH_CUDA="ON"; WITH_HIP="OFF" ;;
                 *) echo "build-deb.sh: unknown preset '$1'" >&2; exit 2 ;;
             esac ;;

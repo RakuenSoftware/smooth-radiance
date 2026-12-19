@@ -9,7 +9,7 @@ CUDA_PATH                ?= /usr/local/cuda
 RAD_WITH_HIP             ?= $(if $(CUDA_PROFILE),OFF,ON)
 RAD_WITH_CUDA            ?= $(if $(CUDA_PROFILE),ON,OFF)
 RAD_GPU_TARGETS          ?= gfx1100;gfx906
-RAD_CUDA_ARCHITECTURES   ?= 80;86;89;120
+RAD_CUDA_ARCHITECTURES   ?= 75;80;86;89;120
 RAD_WITH_FFMPEG          ?= ON
 RAD_BUILD_TESTS          ?= OFF
 RAD_HIP_VOPD_REPEATABLE  ?= OFF
@@ -76,6 +76,9 @@ endif
 
 override_dh_auto_install:
 	dh_auto_install --destdir=debian/$(RAD_PKG_NAME)
+ifeq ($(RAD_WITH_CUDA),ON)
+	install -D -m 0755 scripts/setup-nvidia.sh debian/$(RAD_PKG_NAME)/opt/radiance/bin/rad-setup-nvidia
+endif
 	mkdir -p debian/$(RAD_PKG_NAME)/usr/bin
 	for bin in debian/$(RAD_PKG_NAME)/opt/radiance/bin/*; do \
 		[ -e "$$bin" ] || continue; \

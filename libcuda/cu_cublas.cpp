@@ -56,15 +56,28 @@ const CublasTable& cublas_tbl() {
     static const CublasTable t = [] {
         CublasTable s;
         const std::string major = std::to_string(CUBLAS_VER_MAJOR);
-        const std::string files[2] = {
-            "libcublas.so." + major,
-            "libcublasLt.so." + major,
+        /* Try the compile-time major first, then fall back across ABI-compatible cuBLAS 13/12/unversioned
+         * SONAMEs so a single package runs on hosts with CUDA 12.x or 13.x runtime libraries. */
+        const std::string candidates[][2] = {
+            { "libcublas.so." + major, "libcublasLt.so." + major },
+            { "libcublas.so.13",       "libcublasLt.so.13"       },
+            { "libcublas.so.12",       "libcublasLt.so.12"       },
+            { "libcublas.so",          "libcublasLt.so"          },
         };
-        /* Load cuBLASLt first, then cuBLAS (Basalt's order). */
-        for (int i : { 1, 0 }) {
-            s.libs[i] = open_cuda_lib(files[i]);
-            if (!s.libs[i]) return s;
+        for (const auto& pair : candidates) {
+            /* Load cuBLASLt first, then cuBLAS (Basalt's order). */
+            void* h_lt = open_cuda_lib(pair[1]);
+            if (!h_lt) continue;
+            void* h_bl = open_cuda_lib(pair[0]);
+            if (!h_bl) {
+                dlclose(h_lt);
+                continue;
+            }
+            s.libs[0] = h_bl;
+            s.libs[1] = h_lt;
+            break;
         }
+        if (!s.libs[0] || !s.libs[1]) return s;
 #define RESOLVE(lib, name, params)                                                                 \
         s.name = reinterpret_cast<decltype(s.name)>(dlsym(s.libs[lib], #name));                    \
         if (!s.name) return s;
@@ -78,7 +91,8 @@ const CublasTable& cublas_tbl() {
 
 struct DevHandle {
     std::mutex     mu;
-    cublasHandle_t h = nullptr;
+    cublasHandle_t h  = nullptr;
+    int            cc = 0;  /* major * 10 + minor (e.g. 75 Turing, 80 Ampere, 120 Blackwell) */
 };
 
 std::mutex                              g_handles_mu;
@@ -100,8 +114,14 @@ DevHandle* get_dev_handle() {
     /* Keep exact IEEE FP32 accumulation (no TF32 rounding surprises on F32 inputs). */
     (void)t.cublasSetMathMode(h, CUBLAS_PEDANTIC_MATH);
     (void)t.cublasSetPointerMode_v2(h, CUBLAS_POINTER_MODE_HOST);
+    int maj = 0, min = 0;
+    if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
+        (void)cudaGetLastError();
+    }
     auto* dh = new DevHandle();
     dh->h = h;
+    dh->cc = maj * 10 + min;
     g_handles[dev] = dh;
     return dh;
 }
@@ -114,6 +134,12 @@ int run_gemm_ex(const void* A, cudaDataType a_dt, int lda,
     if (!t.loaded) return RAD_E_UNSUPPORTED;
     DevHandle* dh = get_dev_handle();
     if (!dh) return RAD_E_DEVICE;
+
+    /* Turing (sm_75) and earlier lack hardware BF16 Tensor Cores; cuBLAS rejects CUDA_R_16BF
+     * with CUBLAS_STATUS_ARCH_MISMATCH. Decline cleanly so callers fall back to our CUDA BF16
+     * FP32-accumulating tiled/GEMV kernels, while still using FP16 Tensor Cores on sm_75. */
+    if ((a_dt == CUDA_R_16BF || b_dt == CUDA_R_16BF || y_dt == CUDA_R_16BF) && dh->cc < 80)
+        return RAD_E_UNSUPPORTED;
 
     std::lock_guard<std::mutex> lk(dh->mu);
     if (t.cublasSetStream_v2(dh->h, stream) != CUBLAS_STATUS_SUCCESS) return RAD_E_DEVICE;
@@ -134,6 +160,8 @@ int run_gemm_ex(const void* A, cudaDataType a_dt, int lda,
         &beta,
         Y, y_dt, ldy,
         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+    if (st == CUBLAS_STATUS_ARCH_MISMATCH || st == CUBLAS_STATUS_NOT_SUPPORTED)
+        return RAD_E_UNSUPPORTED;
     return st == CUBLAS_STATUS_SUCCESS ? RAD_OK : RAD_E_DEVICE;
 }
 

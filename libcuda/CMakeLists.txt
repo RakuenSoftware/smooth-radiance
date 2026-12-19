@@ -16,7 +16,7 @@ foreach(_sm ${RAD_CUDA_ARCHITECTURES})
   string(APPEND _cu_targets_str "sm_${_sm}")
 endforeach()
 if(NOT _cu_targets_str)
-  set(_cu_targets_str "sm_80 sm_86 sm_89 sm_120")
+  set(_cu_targets_str "sm_75 sm_80 sm_86 sm_89 sm_120")
 endif()
 
 rad_add_plugin(libcuda kernels

@@ -51,11 +51,14 @@ Depends:
  curl,
  jq,
  ca-certificates
+Suggests:
+ nvidia-open | nvidia-driver,
+ libcublas-13-5 | libcublas-12-9 | libcublas-12-8 | libcublas12
 Provides: radiance, smooth-radiance
 Conflicts: radiance, smooth-radiance
 Description: Bare-metal NVIDIA CUDA GPU inference server (SmoothLLM distribution of Radiance)
  Smooth Radiance (CUDA) is a bare-metal C++20/CUDA inference server for NVIDIA
- GPUs (Ampere, Ada Lovelace, and Blackwell) packaged for SmoothLLM. It shares
+ GPUs (Turing, Ampere, Ada Lovelace, and Blackwell) packaged for SmoothLLM. It shares
  the vendor-neutral Radiance engine and generic GPU kernel library while
  providing native CUDA kernels (libcuda) and CUDA Driver VMM elastic memory.
  .
