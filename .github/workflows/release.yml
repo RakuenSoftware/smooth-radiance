@@ -1,0 +1,189 @@
+# Build bare-metal smooth-radiance Debian Trixie packages (.deb) with HIP
+# device kernels (gfx1100 + gfx906), generate Sigstore build-provenance
+# attestations, and publish GitHub Releases for smoothapt ingestion into
+# public/smoothllm.
+name: release
+
+on:
+  push:
+    branches: [main]
+    tags:
+      - "v*"
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      gpu_targets:
+        description: "Semicolon-separated AMDGPU targets (default: gfx1100;gfx906)"
+        required: false
+        default: "gfx1100;gfx906"
+        type: string
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-deb:
+    name: Build bare-metal smooth-radiance .deb (Debian Trixie amd64)
+    runs-on: ubuntu-24.04
+    container:
+      image: debian:trixie
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: meta
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == "tag" && "$GITHUB_REF_NAME" == v* ]]; then
+            version="${GITHUB_REF_NAME#v}"
+            tag="${GITHUB_REF_NAME}"
+          else
+            version="2.10.1.${GITHUB_RUN_NUMBER}"
+            tag="v${version}-${GITHUB_SHA::7}"
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Debian build dependencies and ROCm HIP SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential \
+            ca-certificates \
+            cmake \
+            curl \
+            debhelper \
+            dpkg-dev \
+            fakeroot \
+            g++ \
+            gawk \
+            git \
+            gnupg \
+            libavcodec-dev \
+            libavformat-dev \
+            libavutil-dev \
+            libopenblas-dev \
+            libswresample-dev \
+            libswscale-dev \
+            ninja-build \
+            pkg-config
+
+          # Add AMD's signed Debian 13 ROCm repository with pinned key fingerprint
+          install -d -m 0755 /usr/share/keyrings
+          curl -fsSL https://stable.repo.amd.com/rocm/gpg/packages.gpg \
+            | gpg --dearmor -o /usr/share/keyrings/amd-rocm-archive-keyring.gpg
+          got_fpr="$(gpg --show-keys --with-colons /usr/share/keyrings/amd-rocm-archive-keyring.gpg \
+            | awk -F: '$1=="pub"{p=1; next} p&&$1=="fpr"{print $10; p=0}')"
+          want_fpr="D0F004A0025A1145C7807FCD0701EAC4D5E02107"
+          if [[ "${got_fpr}" != "${want_fpr}" ]]; then
+            echo "error: AMD ROCm key fingerprint mismatch: expected ${want_fpr}, got ${got_fpr:-none}" >&2
+            exit 1
+          fi
+          cat > /etc/apt/sources.list.d/amd-rocm.sources <<'EOF'
+          Types: deb
+          URIs: https://stable.repo.amd.com/rocm/core/packages/debian13
+          Suites: stable
+          Components: main
+          Architectures: amd64
+          Signed-By: /usr/share/keyrings/amd-rocm-archive-keyring.gpg
+          EOF
+          apt-get update
+          apt-get install -y --no-install-recommends amdrocm-core-sdk10.2-gfx1100
+
+      - name: Stamp Debian changelog version
+        shell: bash
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          now="$(LC_ALL=C date -R)"
+          short_sha="$(printf '%.7s' "$GITHUB_SHA")"
+          {
+            printf 'smooth-radiance (%s) trixie; urgency=medium\n\n' "$VERSION"
+            printf '  * Automated bare-metal SmoothLLM release %s (%s).\n\n' "$VERSION" "$short_sha"
+            printf ' -- Rakuen Software <dev@rakuensoftware.com>  %s\n\n' "$now"
+            cat debian/changelog
+          } > debian/changelog.new
+          mv debian/changelog.new debian/changelog
+
+      - name: Build smooth-radiance .deb
+        shell: bash
+        env:
+          GPU_TARGETS: ${{ inputs.gpu_targets || 'gfx1100;gfx906' }}
+        run: |
+          ./scripts/build-deb.sh \
+            --targets "${GPU_TARGETS}" \
+            --rocm-path /opt/rocm/core-10.2 \
+            -o dist
+
+      - name: Verify built .deb contents
+        shell: bash
+        run: |
+          set -euo pipefail
+          deb="$(ls dist/smooth-radiance_*_amd64.deb | head -n1)"
+          dpkg-deb --info "$deb"
+          contents="$(dpkg-deb --contents "$deb")"
+          for required in \
+            "/opt/radiance/bin/radiance" \
+            "/opt/radiance/bin/rad-convert" \
+            "/usr/bin/radiance" \
+            "/opt/radiance/share/radiance/kernels/libr3d.so" \
+            "/opt/radiance/share/radiance/kernels/libv20.so" \
+            "/opt/radiance/share/radiance/kernels/libavx.so"; do
+            if ! grep -Fq "$required" <<< "$contents"; then
+              echo "error: missing expected payload entry: $required" >&2
+              exit 1
+            fi
+          done
+          echo "Verified smooth-radiance .deb payload successfully: $deb"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: smooth-radiance-debs
+          path: dist/*.deb
+          if-no-files-found: error
+
+  publish:
+    name: Attest & publish release for smoothapt ingestion
+    needs: [build-deb]
+    if: (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))) || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download smooth-radiance .deb artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: smooth-radiance-debs
+          path: release-assets
+
+      - name: Generate SHA256SUMS
+        run: |
+          (cd release-assets && sha256sum *.deb > SHA256SUMS)
+          cat release-assets/SHA256SUMS
+
+      - name: Generate artifact provenance attestations
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: release-assets/*.deb
+
+      - name: Publish GitHub Release
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.build-deb.outputs.tag }}
+          name: Smooth Radiance ${{ needs.build-deb.outputs.version }}
+          target_commitish: ${{ github.sha }}
+          generate_release_notes: true
+          files: |
+            release-assets/*.deb
+            release-assets/SHA256SUMS
+          fail_on_unmatched_files: true
