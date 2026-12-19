@@ -4050,8 +4050,9 @@ extern "C" int rad_kernel_chain(int i) {
         "ar_oneshot_2rank_exact", "ar_gather_2rank", "ar_gather_2rank_host",
         "ar_hc_write", "ar_wres_write", "ar_gather_hc_write",
         "ar_hc_write_host", "ar_gather_hc_write_host", "prefetch",
-        /* unquantised bf16 experts and int8 experts (plain and fused gated) at decode heights */
+        /* unquantised bf16 experts, int8 experts, and MoE gathers at decode heights */
         "moe_gemm_bf16", "moe_gemm_i8a8", "moe_gemm_i8a8_gated",
+        "moe_gather", "moe_gather_inv_bf16",
         /* MXFP4 experts (plain and fused relu2_fp8) and Mistral 5 Nano (mistrallarge5) ops */
         "moe_gemm_mxfp4a8", "moe_mxfp4_relu2_fp8", "quant_act_fp8_bf16", "quant_act_fp8_g32",
         "relu2_clamped_bf16", "relu2_clamped_quant_fp8_g32", "relu2_clamped_had_quant_i8g",

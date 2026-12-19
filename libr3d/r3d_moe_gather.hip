@@ -27,6 +27,7 @@
 #include "r3d_args.h"
 #include "r3d_codecs.h"
 #include "r3d_launch.h"
+#include "r3dh_chain.h"
 
 namespace {
 
@@ -42,7 +43,7 @@ __device__ __forceinline__ float gather_weight(const void* ew, size_t i) {
 /* One enum arg (not two bools) so the launch macro sees a single, comma-free template argument. */
 enum class Gk { bf16_sorted, bf16_inv, f32_sorted, f32_inv };
 
-template <Gk MODE>
+template <Gk MODE, class CH>
 __global__ __launch_bounds__(kGatherThr) void gather_kernel(
     const uint16_t* __restrict__ ye, const void* __restrict__ ew,
     const int32_t* __restrict__ inv, uint16_t* __restrict__ y,
@@ -50,54 +51,57 @@ __global__ __launch_bounds__(kGatherThr) void gather_kernel(
     const int32_t* __restrict__ sorted, uint32_t T,
     const uint16_t* __restrict__ sh, const uint16_t* __restrict__ sg,
     uint32_t sh_ld, uint32_t sg_ld, int sig) {
+    if constexpr (CH::on) r3dh_chain_wait();
     constexpr bool F32W = (MODE == Gk::f32_sorted || MODE == Gk::f32_inv);
     constexpr bool GIVEN = (MODE == Gk::bf16_inv || MODE == Gk::f32_inv);
     __shared__ int32_t s_i[kGatherSlots];
     __shared__ float s_w[kGatherSlots];
     const uint32_t t = blockIdx.x;
-    if (t >= M) return;
-    const bool cached = top_k <= kGatherSlots;
+    if (t < M) {
+        const bool cached = top_k <= kGatherSlots;
 
-    float gate = 0.0f;
-    if (sh) {
-        const float v0 = bf16_to_f32(sg[(size_t)t * sg_ld]);
-        gate = sig ? (1.0f / (1.0f + __expf(-v0))) : v0;
-    }
+        float gate = 0.0f;
+        if (sh) {
+            const float v0 = bf16_to_f32(sg[(size_t)t * sg_ld]);
+            gate = sig ? (1.0f / (1.0f + __expf(-v0))) : v0;
+        }
 
-    if (!GIVEN) {
-        /* The self-scan form: scan `sorted` for this token's slots. An unclaimed slot reads -1, so
-         * the fill and the scan are separated by a barrier. */
-        for (uint32_t j = threadIdx.x; j < top_k; j += kGatherThr) s_i[j] = -1;
-        __syncthreads();
-        const int32_t lo = (int32_t)(t * top_k), hi = lo + (int32_t)top_k;
-        for (uint32_t i = threadIdx.x; i < T; i += kGatherThr) {
-            const int32_t f = sorted[i];
-            if (f >= lo && f < hi) s_i[f - lo] = (int32_t)i;
+        if (!GIVEN) {
+            /* The self-scan form: scan `sorted` for this token's slots. An unclaimed slot reads -1, so
+             * the fill and the scan are separated by a barrier. */
+            for (uint32_t j = threadIdx.x; j < top_k; j += kGatherThr) s_i[j] = -1;
+            __syncthreads();
+            const int32_t lo = (int32_t)(t * top_k), hi = lo + (int32_t)top_k;
+            for (uint32_t i = threadIdx.x; i < T; i += kGatherThr) {
+                const int32_t f = sorted[i];
+                if (f >= lo && f < hi) s_i[f - lo] = (int32_t)i;
+            }
+            for (uint32_t j = threadIdx.x; j < top_k; j += kGatherThr)
+                s_w[j] = gather_weight<F32W>(ew, (size_t)t * ew_ld + j);
+            __syncthreads();
+        } else if (cached) {
+            for (uint32_t j = threadIdx.x; j < top_k; j += kGatherThr) {
+                s_i[j] = inv[t * top_k + j];
+                s_w[j] = gather_weight<F32W>(ew, (size_t)t * ew_ld + j);
+            }
+            __syncthreads();
         }
-        for (uint32_t j = threadIdx.x; j < top_k; j += kGatherThr)
-            s_w[j] = gather_weight<F32W>(ew, (size_t)t * ew_ld + j);
-        __syncthreads();
-    } else if (cached) {
-        for (uint32_t j = threadIdx.x; j < top_k; j += kGatherThr) {
-            s_i[j] = inv[t * top_k + j];
-            s_w[j] = gather_weight<F32W>(ew, (size_t)t * ew_ld + j);
-        }
-        __syncthreads();
-    }
 
-    for (uint32_t c = blockIdx.y * kGatherThr + threadIdx.x; c < n; c += kGatherThr * gridDim.y) {
-        float acc = 0.0f;
-        for (uint32_t j = 0; j < top_k; ++j) {
-            const int32_t i = cached ? s_i[j] : inv[t * top_k + j];
-            if (i < 0) continue;
-            const float wj = cached ? s_w[j] : gather_weight<F32W>(ew, (size_t)t * ew_ld + j);
-            acc += wj * bf16_to_f32(ye[(size_t)i * ye_ld + c]);
+        for (uint32_t c = blockIdx.y * kGatherThr + threadIdx.x; c < n; c += kGatherThr * gridDim.y) {
+            float acc = 0.0f;
+            for (uint32_t j = 0; j < top_k; ++j) {
+                const int32_t i = cached ? s_i[j] : inv[t * top_k + j];
+                if (i < 0) continue;
+                const float wj = cached ? s_w[j] : gather_weight<F32W>(ew, (size_t)t * ew_ld + j);
+                acc += wj * bf16_to_f32(ye[(size_t)i * ye_ld + c]);
+            }
+            const uint16_t g = f32_to_bf16(acc);
+            if (!sh) { y[(size_t)t * y_ld + c] = g; continue; }
+            const uint16_t p = f32_to_bf16(bf16_to_f32(sh[(size_t)t * sh_ld + c]) * gate);
+            y[(size_t)t * y_ld + c] = f32_to_bf16(bf16_to_f32(p) + bf16_to_f32(g));
         }
-        const uint16_t g = f32_to_bf16(acc);
-        if (!sh) { y[(size_t)t * y_ld + c] = g; continue; }
-        const uint16_t p = f32_to_bf16(bf16_to_f32(sh[(size_t)t * sh_ld + c]) * gate);
-        y[(size_t)t * y_ld + c] = f32_to_bf16(bf16_to_f32(p) + bf16_to_f32(g));
     }
+    if constexpr (CH::on) r3dh_chain_done();
 }
 
 
@@ -161,30 +165,30 @@ static int gather_body(const RadArgs* a, RadStream s, bool with_inv)
     }
 
     const bool f32w = (ew->dtype == RAD_F32);
+    const bool chain = r3d_geti_or(a, "chain", 0) != 0;
     dim3 grid((unsigned)M, (unsigned)((n + kGatherThr - 1) / kGatherThr)), blk(kGatherThr);
     const int32_t* sp = (const int32_t*)r3d_p(slot);
+#define LAUNCH_GATHER(MODE_) do { \
+    if (chain) \
+        gather_kernel<MODE_, r4dchain><<<grid, blk, 0, (hipStream_t)s>>>( \
+            (const uint16_t*)r3d_p(ye), r3d_p(ew), sp, \
+            (uint16_t*)r3d_wp(y), (uint32_t)M, (uint32_t)n, (uint32_t)top_k, ye_ld, ew_ld, \
+            y_ld, sp, T, shp, sgp, sh_ld, sg_ld, sig); \
+    else \
+        gather_kernel<MODE_, HaloUnchained><<<grid, blk, 0, (hipStream_t)s>>>( \
+            (const uint16_t*)r3d_p(ye), r3d_p(ew), sp, \
+            (uint16_t*)r3d_wp(y), (uint32_t)M, (uint32_t)n, (uint32_t)top_k, ye_ld, ew_ld, \
+            y_ld, sp, T, shp, sgp, sh_ld, sg_ld, sig); \
+    } while (0)
     if (with_inv) {
-        if (f32w)
-            R3D_KLAUNCH(gather_kernel<Gk::f32_inv>, grid, blk, (hipStream_t)s,
-                        (const uint16_t*)r3d_p(ye), r3d_p(ew), sp,
-                        (uint16_t*)r3d_wp(y), (uint32_t)M, (uint32_t)n, (uint32_t)top_k, ye_ld, ew_ld,
-                        y_ld, sp, T, shp, sgp, sh_ld, sg_ld, sig);
-        else
-            R3D_KLAUNCH(gather_kernel<Gk::bf16_inv>, grid, blk, (hipStream_t)s,
-                        (const uint16_t*)r3d_p(ye), r3d_p(ew), sp,
-                        (uint16_t*)r3d_wp(y), (uint32_t)M, (uint32_t)n, (uint32_t)top_k, ye_ld, ew_ld,
-                        y_ld, sp, T, shp, sgp, sh_ld, sg_ld, sig);
+        if (f32w) LAUNCH_GATHER(Gk::f32_inv);
+        else      LAUNCH_GATHER(Gk::bf16_inv);
     } else if (f32w) {
-        R3D_KLAUNCH(gather_kernel<Gk::f32_sorted>, grid, blk, (hipStream_t)s,
-                    (const uint16_t*)r3d_p(ye), r3d_p(ew), sp,
-                    (uint16_t*)r3d_wp(y), (uint32_t)M, (uint32_t)n, (uint32_t)top_k, ye_ld, ew_ld,
-                    y_ld, sp, T, shp, sgp, sh_ld, sg_ld, sig);
+        LAUNCH_GATHER(Gk::f32_sorted);
     } else {
-        R3D_KLAUNCH(gather_kernel<Gk::bf16_sorted>, grid, blk, (hipStream_t)s,
-                    (const uint16_t*)r3d_p(ye), r3d_p(ew), sp,
-                    (uint16_t*)r3d_wp(y), (uint32_t)M, (uint32_t)n, (uint32_t)top_k, ye_ld, ew_ld,
-                    y_ld, sp, T, shp, sgp, sh_ld, sg_ld, sig);
+        LAUNCH_GATHER(Gk::bf16_sorted);
     }
+#undef LAUNCH_GATHER
     return hipGetLastError() == hipSuccess ? RAD_OK : R3D_NO(RAD_E_DEVICE);
 }
 

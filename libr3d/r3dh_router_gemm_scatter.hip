@@ -445,11 +445,16 @@ static bool rg_m16_legal(long long K, int wv, int sk) {
 static int rg_m16_sk(long long K, long long N, int wv, int sk) {
     if (sk > 0 && rg_m16_legal(K, wv, sk)) return sk;
     static const int ladder[] = { 1, 2, 4, 5, 8, 10, 16, 20, 32 };
+#ifdef R3D_DENSE_IQR
+    constexpr long long kWaveTarget = 3072;
+#else
+    constexpr long long kWaveTarget = 1280;
+#endif
     int got = 0;
     for (int cand : ladder) {
         if (!rg_m16_legal(K, wv, cand)) continue;
         got = cand;
-        if (N * cand >= 1280) break;
+        if (N * cand >= kWaveTarget) break;
     }
     if (!got) return 0;
     for (int cand : ladder)

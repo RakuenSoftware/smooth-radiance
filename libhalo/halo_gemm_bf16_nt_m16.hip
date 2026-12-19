@@ -380,14 +380,20 @@ extern "C" int halo_rad_gemm_bf16_m16(const RadArgs* a, RadStream s) {
     const int wv = cv.wv > 0 ? cv.wv : 1;
     int sk = cv.sk;
     if (sk <= 0 || !m16_legal((int)g.K, wv, sk)) {
-        /* The smallest legal split that puts one full card of waves (1280) in flight; the
-         * largest legal split when even that is not reachable. */
+        /* The smallest legal split that puts one full card of waves in flight (3072 for 96-CU
+         * RDNA3 dGPUs in libr3d, 1280 for 40-CU Strix Halo); the largest legal split when even
+         * that is not reachable. */
         static const int ladder[] = { 1, 2, 4, 5, 8, 10, 16, 20, 32 };
+#ifdef R3D_DENSE_IQR
+        constexpr long long kWaveTarget = 3072;
+#else
+        constexpr long long kWaveTarget = 1280;
+#endif
         sk = 0;
         for (int cand : ladder) {
             if (!m16_legal((int)g.K, wv, cand)) continue;
             sk = cand;
-            if (g.N * cand >= 1280) break;
+            if (g.N * cand >= kWaveTarget) break;
         }
         if (!sk) return halo_rad_gemm_bf16_m64(a, s);
         /* Then more splits while a wave's slice passes four 256-wide tiles: the streaming form's

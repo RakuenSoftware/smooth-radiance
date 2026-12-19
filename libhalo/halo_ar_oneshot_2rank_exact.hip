@@ -1222,6 +1222,88 @@ __global__ __launch_bounds__(1024) void halo_ar_wres_write_kernel(
   if (CH::on) halo_chain_done();
 }
 
+template <class CH>
+__global__ __launch_bounds__(1024) void halo_ar_wres_write_reg_kernel(
+    const int4* __restrict__ u4, const int4* __restrict__ u2_4,
+    const void* __restrict__ wl, const void* __restrict__ rl,
+    uint16_t* __restrict__ s_buf, int4* peer_base, const int4* my_base,
+    unsigned int* peer_flags, unsigned int* my_flags, unsigned int* seq_ctrs,
+    int n16, int n, int ns, long sld, int wbf16, long wst, int rbf16, long rst,
+    float mf, int slot_stride16, int drain, unsigned int nbw,
+    long long* gate, unsigned int* gate_ctr) {
+  halo_ar_link_wake(peer_flags, nbw);
+  if (CH::on) halo_chain_wait();
+  const int b = blockIdx.x, nb = gridDim.x, tid = threadIdx.x;
+  __shared__ unsigned int s_seq, s_slot;
+  __shared__ float s_cf[2][8];
+  const long long gate_word = halo_ar_link_word(gate, (unsigned int)tid);
+  if (tid < 16) {
+    const int which = tid >> 3, k = tid & 7;
+    float v = 0.0f;
+    if (k < ns) {
+      if (which == 0) v = arw_bf16_rnd(2.0f * arw_sigm(arw_coef_at(wl, wbf16, wst, k)));
+      else            v = arw_bf16_rnd(1.0f - mf * arw_sigm(-arw_coef_at(rl, rbf16, rst, k)));
+    }
+    s_cf[which][k] = v;
+  }
+  const int w = (n16 + nb - 1) / nb;
+  const int start = b * w;
+  int end = start + w; if (end > n16) end = n16;
+  const int k = start + tid;
+  const bool live = k < end;
+  const int wpr = n >> 3;
+  const int row = live ? (k / wpr) : 0;
+  const int i0  = live ? ((k - row * wpr) * 8) : 0;
+
+  /* Preload local u (+ u2) and all ns residual streams into registers before the
+   * sequence atomic + PCIe RTT so HBM reads overlap the P2P round-trip and u is read once. */
+  const int4 v = live ? arw_u_word(u4, u2_4, k) : make_int4(0, 0, 0, 0);
+  int4 s_pre[8];
+  uint16_t* srow = s_buf + (size_t)row * sld;
+  if (live) {
+    for (int s = 0; s < ns; ++s)
+      s_pre[s] = *reinterpret_cast<const int4*>(srow + (size_t)s * n + i0);
+  }
+
+  halo_ar_seq_take(seq_ctrs, nbw, s_seq, s_slot);
+  const unsigned int sq = s_seq;
+  const int slot = (int)s_slot;
+  int4* ps = peer_base + (size_t)slot * slot_stride16;
+  const int4* ms = my_base + (size_t)slot * slot_stride16;
+
+  int4 m = make_int4(0, 0, 0, 0);
+  halo_ar_word_handshake(peer_flags, my_flags, nbw, (unsigned)slot, (unsigned)b, sq, drain,
+      [&](unsigned int& hh) {
+        if (live) { ps[k] = v; hh = halo_archk_u4(v, 4u * (unsigned)k); }
+      },
+      [&](unsigned int& hh) {
+        if (live) { m = ms[k]; hh += halo_archk_u4(m, 4u * (unsigned)k); }
+      });
+  halo_ar_link_landed(gate, gate_word, gate_ctr, (unsigned int)nb, (unsigned int)tid);
+
+  if (live) {
+    const int4 r = vadd<__hip_bfloat16, 8>(v, m);
+    const uint16_t* ru = reinterpret_cast<const uint16_t*>(&r);
+    float uv[8];
+#pragma unroll
+    for (int q = 0; q < 8; ++q) uv[q] = __uint_as_float((uint32_t)ru[q] << 16);
+    for (int s = 0; s < ns; ++s) {
+      const float bv = s_cf[0][s], gv = s_cf[1][s];
+      const uint16_t* su = reinterpret_cast<const uint16_t*>(&s_pre[s]);
+      int4 out_s;
+      uint16_t* ou = reinterpret_cast<uint16_t*>(&out_s);
+#pragma unroll
+      for (int q = 0; q < 8; ++q) {
+        const float sv = __uint_as_float((uint32_t)su[q] << 16);
+        const float kept = arw_bf16_rnd(sv * gv);
+        ou[q] = f32_to_bf16(kept + uv[q] * bv);
+      }
+      *reinterpret_cast<int4*>(srow + (size_t)s * n + i0) = out_s;
+    }
+  }
+  if (CH::on) halo_chain_done();
+}
+
 }  // namespace
 
 void halo_ar_wres_write(long peer_scratch, long my_scratch, long peer_flags, long my_flags,
@@ -1246,6 +1328,18 @@ void halo_ar_wres_write(long peer_scratch, long my_scratch, long peer_flags, lon
   if (nt < 64) nt = 64;
   if (nt > 1024) nt = 1024;
   nt &= ~31;
+  if (g_ar_form != 0 && (n16 + nb - 1) / nb <= nt && !stage) {
+#define HALO_ARWWR(CH_)                                                                          \
+    halo_ar_wres_write_reg_kernel<CH_><<<nb, nt, 0, st>>>(                                       \
+        (const int4*)u, (const int4*)u2, (const void*)wl, (const void*)rl,                       \
+        (uint16_t*)st_buf, (int4*)peer_scratch, (const int4*)my_scratch,                         \
+        (unsigned int*)peer_flags, (unsigned int*)my_flags, (unsigned int*)seq_ctrs,             \
+        n16, (int)n, (int)ns, sld, (int)wbf16, wst, (int)rbf16, rst, (float)max_forget,          \
+        (int)slot_stride16, (int)drain, nbw, (long long*)gate, (unsigned int*)gate_ctr)
+    if (chain) HALO_ARWWR(r4dchain); else HALO_ARWWR(HaloUnchained);
+#undef HALO_ARWWR
+    return;
+  }
 #define HALO_ARWW(CH_)                                                                           \
   halo_ar_wres_write_kernel<CH_><<<nb, nt, 0, st>>>(                                             \
       (const int4*)u, (const int4*)u2, (const void*)wl, (const void*)rl,                         \
