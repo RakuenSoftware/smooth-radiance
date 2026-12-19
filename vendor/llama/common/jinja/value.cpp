@@ -686,9 +686,17 @@ const func_builtins & global_builtins() {
             return mk_val<value_bool>(res);
         }},
         {"test_is_sameas", [](const func_args & args) -> value {
-            // Check if an object points to the same memory address as another object
-            (void)args;
-            throw not_implemented_exception("sameas test not implemented");
+            /* RADIANCE: Jinja2 `a is sameas b` checks identity (strict type+value for singletons
+             * none/bool/int so `false is sameas false` is true while `0 is sameas false` is false;
+             * pointer identity for heap objects). */
+            args.ensure_count(2);
+            const value & a = args.get_pos(0);
+            const value & b = args.get_pos(1);
+            if (a.get() == b.get()) return mk_val<value_bool>(true);
+            if (is_val<value_none>(a) && is_val<value_none>(b)) return mk_val<value_bool>(true);
+            if (is_val<value_bool>(a) && is_val<value_bool>(b)) return mk_val<value_bool>(a->as_bool() == b->as_bool());
+            if (is_val<value_int>(a) && is_val<value_int>(b)) return mk_val<value_bool>(a->as_int() == b->as_int());
+            return mk_val<value_bool>(false);
         }},
         {"test_is_escaped", [](const func_args & args) -> value {
             (void)args;

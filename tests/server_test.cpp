@@ -8405,4 +8405,46 @@ TEST(native_bank_prepare_list_chat_merge_and_delete) {
     }
 }
 
+TEST(native_bank_format_autodetects_muse_glimmer_and_nemochonk) {
+    /* Muse Glimmer 1.5 (ATEM): <|start|>system<|message|>...<|eot|> with leading BOS. */
+    {
+        Fixture f;
+        f.tok.extra_tokens["<|start|>"] = 200001;
+        f.tok.extra_tokens["<|message|>"] = 200002;
+        f.tok.extra_tokens["<|eot|>"] = 200003;
+        f.tok.add_bos = true;
+        HttpResponse r = f.post("/v1/native/banks", json({
+            { "id", "muse-mem" },
+            { "text", "Muse secret code 42." },
+        }).dump());
+        CHECK_EQ(r.status, 200);
+        json j = json::parse(r.body);
+        CHECK_EQ(j["format"].get<std::string>(), std::string("atem"));
+        CHECK_EQ(j["warmed"].get<bool>(), true);
+        const auto& warmed = f.sched.prompts.back();
+        CHECK(!warmed.empty() && warmed.front() == f.tok.bos());
+        const std::string decoded = f.tok.decode(warmed);
+        CHECK(decoded.find("<|start|>system<|message|>[Aimee Native Memory]\nMuse secret code 42.<|eot|>") != std::string::npos);
+    }
+    /* NemoChonk (Mistral Tekken v15): [SYSTEM_PROMPT]...[/SYSTEM_PROMPT] with leading BOS. */
+    {
+        Fixture f;
+        f.tok.extra_tokens["[SYSTEM_PROMPT]"] = 17;
+        f.tok.extra_tokens["[/SYSTEM_PROMPT]"] = 18;
+        f.tok.add_bos = true;
+        HttpResponse r = f.post("/v1/native/banks", json({
+            { "id", "nemo-mem" },
+            { "text", "Nemo secret code 99." },
+        }).dump());
+        CHECK_EQ(r.status, 200);
+        json j = json::parse(r.body);
+        CHECK_EQ(j["format"].get<std::string>(), std::string("mistral"));
+        CHECK_EQ(j["warmed"].get<bool>(), true);
+        const auto& warmed = f.sched.prompts.back();
+        CHECK(!warmed.empty() && warmed.front() == f.tok.bos());
+        const std::string decoded = f.tok.decode(warmed);
+        CHECK(decoded.find("[SYSTEM_PROMPT][Aimee Native Memory]\nNemo secret code 99.[/SYSTEM_PROMPT]") != std::string::npos);
+    }
+}
+
 RAD_TEST_MAIN()
