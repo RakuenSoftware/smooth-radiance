@@ -32,6 +32,7 @@
 #include "r3d_args.h"
 #include "r3d_common.h"
 #include "r3d_launch.h"
+#include "r3dh_chain.h"
 
 namespace {
 
@@ -84,6 +85,19 @@ __device__ __forceinline__ float group_scale(float am, float top) {
     return am > 0.0f ? am * (1.0f / top) : 1.0f;
 }
 
+__device__ __forceinline__ float ue8m0_ceil(float raw) {
+    if (raw < 1.17549435e-38f) raw = 1.17549435e-38f;
+    const uint32_t bits = __float_as_uint(raw);
+    uint32_t e = (bits + 0x7fffffu) & 0x7f800000u;
+    if (e > 0x7f000000u) e = 0x7f000000u;
+    return __uint_as_float(e);
+}
+
+__device__ __forceinline__ float ue8m0_inv(float sc) {
+    const uint32_t sb = __float_as_uint(sc);
+    return __uint_as_float(sb == 0x7f000000u ? 0x00400000u : (0x7f000000u - sb));
+}
+
 /* ================================================================== quant_act_fp8
  *
  * Per-(row, group) symmetric E4M3 of an activation, over q8_group. One workgroup a row, a wave a
@@ -97,10 +111,11 @@ __device__ __forceinline__ float group_scale(float am, float top) {
  * Rows are dim 0, so a rank-3 activation ([tokens, heads, width], a GDN block's out-projection
  * input) is one row per token, as libref reads it: the consuming GEMM's K is heads*width.
  */
-template <int GROUP>
+template <int GROUP, bool UE8M0 = false, class CH = HaloUnchained>
 __global__ __launch_bounds__(kThreads) R3D_WAVES(8) void quant_act_fp8_kernel(
     const uint16_t* __restrict__ x, uint8_t* __restrict__ q, float* __restrict__ s, uint32_t n,
     uint32_t ngrp, uint32_t x_ld, uint32_t s_ld) {
+    if constexpr (CH::on) r3dh_chain_wait_vec();
     constexpr int kSub   = GROUP >= (int)kWaveCols ? GROUP / (int)kWaveCols : 1;
     constexpr int kPer   = GROUP < (int)kWaveCols ? (int)kWaveCols / GROUP : 1;
     constexpr int kLanes = GROUP < (int)kWaveCols ? (int)(GROUP / kColsPerLane) : (int)kWave;
@@ -131,7 +146,8 @@ __global__ __launch_bounds__(kThreads) R3D_WAVES(8) void quant_act_fp8_kernel(
             for (int j = 0; j < kColsPerLane; ++j) m = fmaxf(m, fabsf(v[sb][j]));
             am = fmaxf(am, r3d_xor_max<kLanes>(m));
         }
-        const float sc = group_scale(am, kTopE4M3);
+        const float raw_sc = group_scale(am, kTopE4M3);
+        const float sc = (UE8M0 && am > 0.0f) ? ue8m0_ceil(raw_sc) : raw_sc;
         /* Guarded by the group count as well as the lane: a wave covers kPer = 128/GROUP groups
          * and ceil(n/group) need not be a multiple of kPer, so the surplus lanes would write past
          * the scale row (and on the last row, past the plane). */
@@ -139,13 +155,14 @@ __global__ __launch_bounds__(kThreads) R3D_WAVES(8) void quant_act_fp8_kernel(
             const uint32_t gi = (kSub > 1) ? g0 : g0 + lane / kLanes;
             if (gi < ngrp) s[(size_t)row * s_ld + gi] = sc;
         }
-        const float inv = 1.0f / sc;
+        const float inv = (UE8M0 && am > 0.0f) ? ue8m0_inv(sc) : (1.0f / sc);
 #pragma unroll
         for (int sb = 0; sb < kSub; ++sb) {
             const uint32_t c0 = cbase + (uint32_t)sb * kWaveCols + lane * kColsPerLane;
             if (c0 < n) *(uint32_t*)(qr + c0) = e4m3_codes4(v[sb], inv);
         }
     }
+    if constexpr (CH::on) r3dh_chain_done();
 }
 
 /* ================================================================== quant_act_i8g
@@ -214,8 +231,8 @@ __global__ __launch_bounds__(kThreads) R3D_WAVES(8) void quant_act_i8g_kernel(
  * Each launcher validates and issues one kernel: 0, -1 a null pointer, -2 a bad extent (including
  * a group with no instantiation), -3 a pitch that does not describe the operand, -4 the HIP launch
  * failed. It allocates nothing and does not synchronise. */
-extern "C" int r3d_quant_act_fp8(long x, long q, long s, int M, int n, int group, int x_ld,
-                                 int s_ld, long stream) {
+static int r3d_quant_act_fp8_impl(long x, long q, long s, int M, int n, int group, int ue8m0,
+                                  int chain, int x_ld, int s_ld, long stream) {
     if (!x || !q || !s) return -1;
     if (M <= 0 || n <= 0) return -2;
     if (n % (int)kColsPerLane) return -3;          /* a lane owns four columns; see the kernel */
@@ -227,10 +244,20 @@ extern "C" int r3d_quant_act_fp8(long x, long q, long s, int M, int n, int group
 
     const hipStream_t st = (hipStream_t)(uintptr_t)stream;
     const dim3 grid((unsigned)M), block(kThreads);
-#define R3D_QAF(G)                                                                                  \
-    R3D_KLAUNCH(R3D_KNAME(quant_act_fp8_kernel<G>), grid, block, st, (const uint16_t*)x,            \
-                (uint8_t*)q, (float*)s, (uint32_t)n, (uint32_t)ngrp, (uint32_t)x_ld,                \
-                (uint32_t)s_ld)
+    const bool ch = (chain != 0) && (M <= 32);
+#define R3D_QAF_C(G, U)                                                                             \
+    do {                                                                                            \
+        if (ch) {                                                                                   \
+            R3D_KLAUNCH(R3D_KNAME(quant_act_fp8_kernel<G, U, r4dchain>), grid, block, st,           \
+                        (const uint16_t*)x, (uint8_t*)q, (float*)s, (uint32_t)n, (uint32_t)ngrp,    \
+                        (uint32_t)x_ld, (uint32_t)s_ld);                                            \
+        } else {                                                                                    \
+            R3D_KLAUNCH(R3D_KNAME(quant_act_fp8_kernel<G, U, HaloUnchained>), grid, block, st,      \
+                        (const uint16_t*)x, (uint8_t*)q, (float*)s, (uint32_t)n, (uint32_t)ngrp,    \
+                        (uint32_t)x_ld, (uint32_t)s_ld);                                            \
+        }                                                                                           \
+    } while (0)
+#define R3D_QAF(G) do { if (ue8m0) R3D_QAF_C(G, true); else R3D_QAF_C(G, false); } while (0)
     switch (group) {
         case 4:   R3D_QAF(4);   break;
         case 8:   R3D_QAF(8);   break;
@@ -243,7 +270,13 @@ extern "C" int r3d_quant_act_fp8(long x, long q, long s, int M, int n, int group
         default:  return -2;
     }
 #undef R3D_QAF
+#undef R3D_QAF_C
     return hipGetLastError() == hipSuccess ? 0 : -4;
+}
+
+extern "C" int r3d_quant_act_fp8(long x, long q, long s, int M, int n, int group, int x_ld,
+                                 int s_ld, long stream) {
+    return r3d_quant_act_fp8_impl(x, q, s, M, n, group, 0, 0, x_ld, s_ld, stream);
 }
 
 /*   x  [M][n]                 bf16, `x_ld` elements a row (0 = n)
@@ -526,8 +559,8 @@ extern "C" int r3d_rad_quant_act_fp8(const RadArgs* a, RadStream stream) {
     const RadTensor* q  = r3d_opt(a, QAF_Q);
     const RadTensor* sc = r3d_opt(a, QAF_S);
     if (!x || !q || !sc) return R3D_NO(RAD_E_INVAL);
-    // `ue8m0` (power-of-two scales, libr4d's MXFP8 activations): only the default, 0, is here.
-    if (r3d_geti_or(a, "ue8m0", 0) != 0) return R3D_NO(RAD_E_UNSUPPORTED);
+    const long long ue8m0_val = r3d_geti_or(a, "ue8m0", 0);
+    if (ue8m0_val != 0 && ue8m0_val != 1) return R3D_NO(RAD_E_UNSUPPORTED);
     R3D_NEED(dt_bf16(x));
     R3D_NEED(dt_e4m3(q));
     R3D_NEED(dt_f32(sc));
@@ -548,9 +581,10 @@ extern "C" int r3d_rad_quant_act_fp8(const RadArgs* a, RadStream stream) {
     if (srows < rows || r3d_numel(sc) < rows * ngrp) return R3D_NO(RAD_E_SHAPE);
     if (!r3d_aligned(r3d_p(q), 4) || !r3d_aligned(r3d_p(sc), 4)) return R3D_NO(RAD_E_ALIGN);
 
-    return r3d_launch_status(r3d_quant_act_fp8(r3d_addr(x), r3d_addr(q), r3d_addr(sc), (int)rows,
-                                              (int)n, group, (int)x_ld, (int)s_ld,
-                                              (long)(uintptr_t)stream));
+    const int chain = r3d_geti_or(a, "chain", 0) != 0 ? 1 : 0;
+    return r3d_launch_status(r3d_quant_act_fp8_impl(r3d_addr(x), r3d_addr(q), r3d_addr(sc), (int)rows,
+                                                    (int)n, group, (int)ue8m0_val, chain, (int)x_ld,
+                                                    (int)s_ld, (long)(uintptr_t)stream));
 }
 
 /* ------------------------------------------------------------------ quant_act_i8g */

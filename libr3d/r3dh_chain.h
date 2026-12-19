@@ -88,18 +88,21 @@ __device__ __forceinline__ const HaloChainRec* r3dh_chain_rec() {
 // The acquire behind a chained wait: the vector caches by the fence, the scalar data cache by
 // hand, which the fence leaves (see the head of this file). Every wave, for the compute unit it
 // runs on.
-__device__ __forceinline__ void r3dh_chain_acquire() {
+__device__ __forceinline__ void r3dh_chain_acquire(bool scalar = true) {
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+    if (scalar) {
 #if defined(__GFX12__)
-    asm volatile("s_dcache_inv\n\ts_wait_kmcnt 0x0" ::: "memory");
+        asm volatile("s_dcache_inv\n\ts_wait_kmcnt 0x0" ::: "memory");
 #elif defined(__GFX10__) || defined(__GFX11__)
-    asm volatile("s_gl1_inv\n\ts_dcache_inv\n\ts_waitcnt lgkmcnt(0)" ::: "memory");
+        asm volatile("s_gl1_inv\n\ts_dcache_inv\n\ts_waitcnt lgkmcnt(0)" ::: "memory");
 #else
-    asm volatile("s_dcache_inv\n\ts_waitcnt lgkmcnt(0)" ::: "memory");
+        asm volatile("s_dcache_inv\n\ts_waitcnt lgkmcnt(0)" ::: "memory");
 #endif
+    }
 }
 
-__device__ __forceinline__ void r3dh_chain_wait() {
+template <bool Scalar>
+__device__ __forceinline__ void r3dh_chain_wait_impl() {
     const HaloChainRec* r = r3dh_chain_rec();
     if (!r) return;
     if (threadIdx.x == 0 && threadIdx.y == 0 && threadIdx.z == 0) {
@@ -116,8 +119,13 @@ __device__ __forceinline__ void r3dh_chain_wait() {
         }
     }
     __syncthreads();
-    r3dh_chain_acquire();
+    r3dh_chain_acquire(Scalar);
 }
+
+__device__ __forceinline__ void r3dh_chain_wait() { r3dh_chain_wait_impl<true>(); }
+__device__ __forceinline__ void r3dh_chain_wait_vec() { r3dh_chain_wait_impl<false>(); }
+
+constexpr long long kR3dhChainMaxRows = 32;
 
 // After the block's last write: release, then one add a block.
 __device__ __forceinline__ void r3dh_chain_done() {

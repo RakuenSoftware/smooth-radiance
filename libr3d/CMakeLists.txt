@@ -105,6 +105,17 @@ set(R3D_UNITS
   # Inkling 2's drafter-side fusions (libr4d's r4d_inkling.hip): loop_ctl, loop_ctl_blend,
   # plane_copy, kv_clip_norm_store (bf16 and int8 caches) and qr_l2_clip.
   "r3d_inkling|"
+  # Mistral 5 / NemoChonk (mistrallarge5) kernels ported from libr4d and libhalo for RDNA3 (gfx11):
+  # wide-residual + relu2_clamped, pow2 E4M3 quant + fp8_ds KV store, GDP recurrence/chunk,
+  # DSA indexer/score/select, sparse MQA h256 (bf16 & fp8_ds), sigmoid router GEMM+topk+scatter,
+  # and eager embed_attn (head_dim 64/128).
+  "r3dh_embed_attn|"
+  "r3dh_nemochonk_elem_bf16|"
+  "r3dh_quant_pow2_e4m3|"
+  "r3dh_gdp|"
+  "r3dh_ernie_dsa|"
+  "r3dh_attn_mqa_sparse_h256|"
+  "r3dh_router_sigmoid|"
   # The sampler's spine: the row's top-R in one scan, and the stages that turn the candidate plane
   # the top-R produces into one token -- argmax, temp, top-k, the draw, and the four narrowings.
   # Activation quantisation: per-(row, group) symmetric E4M3 and int8, the gated form that

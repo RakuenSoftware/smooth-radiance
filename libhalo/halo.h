@@ -294,6 +294,12 @@ void halo_ar_hc_write(long peer_scratch, long my_scratch, long peer_flags, long 
                      long hc, long irow, long hrow, long stream, long nblocks, long nthreads,
                      long drain, long acq, long gate, long gate_ctr, long stage = 0, long chain = 0,
                      long coded = 0);
+void halo_ar_wres_write(long peer_scratch, long my_scratch, long peer_flags, long my_flags,
+                        long seq_ctrs, long slot_stride16, long u, long u2, long wl, long rl,
+                        long st, long M, long n, long ns, long sld, long wbf16, long wst,
+                        long rbf16, long rst, double max_forget, long stream, long nblocks,
+                        long nthreads, long drain, long acq, long gate, long gate_ctr,
+                        long stage = 0, long chain = 0);
 int  halo_ar_coded2_ok(long n16, long slot_stride16, long stage);
 long halo_ar_coded2_bytes(long n16);
 // The same with the MoE gather as its prologue: y is produced, not read, from the routed experts'
