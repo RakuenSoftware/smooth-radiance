@@ -894,7 +894,8 @@ static const RadConstraint cMoeGemmQW4A8[] = { C_IN("dtype", "w4a8"), C_GE("n_ex
 static const RadConstraint cMoeGemmI8A8Gated[] = {
     C_GE("M", 1), C_DIV("N", 256), C_DIV("K", 128), C_GE("n_expert", 1), C_LE("n_expert", 512),
     C_GE("top_k", 1), C_EQ("group", 128), C_EQ("parts", 2),
-    C_IN("a_order", "token"), C_IN("dtype", "i8a8h"), C_IN("a_group", "128 256"),
+    C_IN("a_order", "token"), C_IN("dtype", "i8a8h"),
+    C_GE("a_group", 128), C_LE("a_group", 256), C_DIV("a_group", 128),
 };
 
 /* moe_gemm_q dtype i8a8 / i8a8h, at an activation scale per 128 or per 256 of K (IQ8R's activation),

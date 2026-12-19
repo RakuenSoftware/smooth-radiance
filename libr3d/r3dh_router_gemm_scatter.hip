@@ -550,7 +550,11 @@ extern "C" int r3dh_rad_router_gemm_topk_scatter(const RadArgs* a, RadStream s) 
      * 19.4 and 22.2 us at M = 1, 4 and 8 against 20.1, 21.2 and 24.9. At 16 rows every block
      * would re-read sixteen A rows for its two columns (34.5 against 28.3 us), so wider rows keep
      * the tile. */
-    const uint32_t nw = r3dh_routertopk::scatter_waves((uint32_t)M);
+    uint32_t nw = r3dh_routertopk::scatter_waves((uint32_t)M);
+    /* For WMMA phase at M = 17..32 (e.g. C4 verify M = 28), capping nw to 16 (512 threads/WG)
+     * doubles the GEMM grid width on 48-WGP gfx1100 (18 WGs instead of 10 at n_expert=256, SK=8)
+     * while keeping identical SK and bit-exact top-k + scatter. */
+    if (!m16 && M <= 32 && nw > 16) nw = 16;
     long long tpb = m16 ? 1 : (long long)nw / cr.sk;
     if (tpb < 1) tpb = 1;
     if (tpb > ntiles) tpb = ntiles;
