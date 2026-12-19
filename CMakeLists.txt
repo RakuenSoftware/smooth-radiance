@@ -145,19 +145,51 @@ if(RAD_CUDA_FOUND AND NOT RAD_CUDA_ARCHITECTURES)
   endif()
   if(NOT RAD_CUDA_ARCHITECTURES)
     if(RAD_WITH_CUDA STREQUAL "ON")
-      # Headless / cross-compile CUDA build: target Turing + Ampere + Ada + Blackwell by default.
-      set(RAD_CUDA_ARCHITECTURES "75;80;86;89;120" CACHE STRING "CUDA SM architectures" FORCE)
+      # Headless / cross-compile CUDA build: Pascal + Turing + Ampere + Ada + Blackwell by default.
+      # Toolkits that drop older SMs (e.g. CUDA 13.x dropping sm_6x) are filtered automatically below.
+      set(RAD_CUDA_ARCHITECTURES "60;61;75;80;86;89;120" CACHE STRING "CUDA SM architectures" FORCE)
     else()
       set(RAD_CUDA_FOUND OFF)
       message(WARNING
         "radiance: nvcc was found but no NVIDIA GPU could be enumerated, so this build has no CUDA "
         "device kernels. To cross-compile them anyway, pass -DRAD_WITH_CUDA=ON "
-        "-DRAD_CUDA_ARCHITECTURES='75;80;86;89;120'.")
+        "-DRAD_CUDA_ARCHITECTURES='60;61;75;80;86;89;120'.")
     endif()
   endif()
 endif()
 
 if(RAD_CUDA_FOUND)
+  # Filter RAD_CUDA_ARCHITECTURES against what the active nvcc actually supports (for example,
+  # CUDA 13.x dropped Pascal sm_60/sm_61 while CUDA 12.8/12.9 compiles 60..120 in one fatbin).
+  execute_process(
+    COMMAND ${RAD_NVCC} --list-gpu-arch
+    OUTPUT_VARIABLE _nvcc_arches_out RESULT_VARIABLE _nvcc_arches_rc
+    ERROR_QUIET OUTPUT_STRIP_TRAILING_WHITESPACE)
+  if(_nvcc_arches_rc EQUAL 0 AND _nvcc_arches_out)
+    string(REPLACE "\n" ";" _nvcc_arches "${_nvcc_arches_out}")
+    set(_kept_arches "")
+    set(_dropped_arches "")
+    foreach(_sm ${RAD_CUDA_ARCHITECTURES})
+      string(REGEX MATCH "^[0-9]+" _sm_num "${_sm}")
+      if(_sm_num AND "compute_${_sm_num}" IN_LIST _nvcc_arches)
+        list(APPEND _kept_arches "${_sm}")
+      else()
+        list(APPEND _dropped_arches "${_sm}")
+      endif()
+    endforeach()
+    if(_dropped_arches)
+      if(NOT _kept_arches)
+        message(FATAL_ERROR
+          "radiance: none of RAD_CUDA_ARCHITECTURES (${RAD_CUDA_ARCHITECTURES}) are supported by "
+          "${RAD_NVCC}. For Pascal (sm_60/sm_61) + Blackwell (sm_120), build with CUDA 12.8 or 12.9.")
+      endif()
+      message(WARNING
+        "radiance: ${RAD_NVCC} does not support CUDA arch(es) ${_dropped_arches} -- building with "
+        "${_kept_arches} instead. Use CUDA 12.8/12.9 to include Pascal (sm_60;sm_61).")
+      set(RAD_CUDA_ARCHITECTURES "${_kept_arches}" CACHE STRING "CUDA SM architectures" FORCE)
+    endif()
+  endif()
+
   # Mirror CUDA architectures into RAD_GPU_TARGETS as sm_<N> so rad_plugin_gpu_targets() works
   # uniformly across AMD (^gfx), NVIDIA (^sm_) and future Intel (^xpu_) plugins.
   set(_rad_sm_targets "")

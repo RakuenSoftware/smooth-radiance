@@ -34,6 +34,8 @@ inline std::string gfx_family(const std::string& arch) {
         { "sm_89",         "sm_89"   },  /* NVIDIA Ada Lovelace: sm_89 */
         { "sm_8",          "sm_8x"   },  /* NVIDIA Ampere: sm_80, sm_86 */
         { "sm_75",         "sm_75"   },  /* NVIDIA Turing: sm_75 */
+        { "sm_70",         "sm_70"   },  /* NVIDIA Volta: sm_70 */
+        { "sm_6",          "sm_6x"   },  /* NVIDIA Pascal: sm_60, sm_61 */
     };
     for (const auto& f : kFam)
         if (a.rfind(f.p, 0) == 0) return f.fam;

@@ -46,14 +46,14 @@
     },
     {
       "name": "smoothllm-cuda",
-      "displayName": "SmoothLLM Release build for NVIDIA GPUs (Turing/Ampere/Ada/Blackwell: sm_75/80/86/89/120)",
+      "displayName": "SmoothLLM Release build for NVIDIA GPUs (Pascal..Blackwell: sm_60/61/75/80/86/89/120)",
       "inherits": "default",
       "binaryDir": "${sourceDir}/build-cuda",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
         "RAD_WITH_HIP": "OFF",
         "RAD_WITH_CUDA": "ON",
-        "RAD_CUDA_ARCHITECTURES": "75;80;86;89;120",
+        "RAD_CUDA_ARCHITECTURES": "60;61;75;80;86;89;120",
         "RAD_WITH_FFMPEG": "ON",
         "CMAKE_INSTALL_PREFIX": "/opt/radiance"
       }

@@ -213,7 +213,10 @@ __global__ __launch_bounds__(32) void cuda_gate_wait_kernel(volatile uint32_t* f
             __nanosleep(64);
 #else
             v = *flag;
-            if (v != 0u) break;
+            if (v != 0u) {
+                __threadfence_system();
+                break;
+            }
 #endif
         }
     }
