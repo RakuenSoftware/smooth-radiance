@@ -698,7 +698,7 @@ __device__ __forceinline__ void i8_tiled_block(
 
     const int nk = K / FT_BK;
     for (int kt = 0; kt < nk; ++kt) {
-        __syncthreads();
+        if (kt > 0) __builtin_amdgcn_s_barrier();
 #pragma unroll
         for (int i = 0; i < AL; ++i) *(r3dh_u32x4*)adst[i] = ra[i];
 #pragma unroll
@@ -707,7 +707,7 @@ __device__ __forceinline__ void i8_tiled_block(
             *(uint2*)(wdst[i] + 16) = make_uint2(rw[i][2], rw[i][3]);   // fragment t + 1's
         }
         if ((kt % TPG) == 0 && tid < BM) sS[tid] = rs;
-        __syncthreads();
+        asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
         if (kt + 1 < nk) fetch(kt + 1);
 #pragma unroll
         for (int s = 0; s < FT_BK / 16; ++s) {
@@ -728,6 +728,7 @@ __device__ __forceinline__ void i8_tiled_block(
                 __builtin_amdgcn_sched_group_barrier(0x100, TM + TN, 0);    /* DS reads */
                 __builtin_amdgcn_sched_group_barrier(0x008, TM * TN, 0);    /* WMMA */
             }
+            __builtin_amdgcn_sched_barrier(0);
         }
         if ((kt % TPG) == TPG - 1) {
             const int g = kt / TPG;

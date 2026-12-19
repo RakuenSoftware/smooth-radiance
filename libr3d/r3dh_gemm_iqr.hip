@@ -246,8 +246,16 @@ void iqr_tile_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restri
         __syncthreads();
     }
     uint8_t* const tr = s_tr + wave * kTrBytes;
-    const uint32_t rt = blockIdx.x, row0 = rt * 16u;
-    const uint32_t m0 = blockIdx.y * 16u * NT;
+    /* 8-wide M-group CTA swizzle for 96 MB Infinity Cache (MALL) reuse across WGPs. */
+    const uint32_t lin = blockIdx.y * gridDim.x + blockIdx.x;
+    constexpr uint32_t kSwzG = 8u;
+    const uint32_t grp_tiles = kSwzG * gridDim.x;
+    const uint32_t grp = lin / grp_tiles;
+    const uint32_t first_y = grp * kSwzG;
+    const uint32_t g_h = (gridDim.y - first_y < kSwzG) ? (gridDim.y - first_y) : kSwzG;
+    const uint32_t rem = lin - grp * grp_tiles;
+    const uint32_t rt = rem / g_h, row0 = rt * 16u;
+    const uint32_t m0 = (first_y + (rem % g_h)) * 16u * NT;
     const uint32_t mg = M - m0 < 16u * NT ? M - m0 : 16u * NT;
     /* Token tile j is the group's tokens 16 j .. 16 j + 15; a column past the group reads its last
      * token, and its outputs are not stored. */
