@@ -103,15 +103,12 @@ __device__ __forceinline__ void r3dh_fp8x8_w4(uint2 raw, uint32_t w4[4]) {
         #pragma unroll
         for (int q = 0; q < 2; ++q) {
             const uint32_t w = q ? raw.y : raw.x;
-            const uint32_t m = w & 0x7F7F7F7Fu, sg = w & 0x80808080u;
             #pragma unroll
             for (int j = 0; j < 2; ++j) {
-                // Bytes 2j and 2j+1: magnitudes to bits 0-7 and 16-23, signs to bytes 1 and 3
-                // (perm selector 0x0c is a zero byte).
-                const uint32_t lo = 0x0c000c00u | (uint32_t)(2 * j) | ((uint32_t)(2 * j + 1) << 16);
-                const uint32_t hi = 0x000c000cu | ((uint32_t)(2 * j) << 8) | ((uint32_t)(2 * j + 1) << 24);
-                const uint32_t n = (__builtin_amdgcn_perm(0u, m, lo) << 7) |
-                                   __builtin_amdgcn_perm(0u, sg, hi);
+                // Caldera 1-perm E4M3 -> 2^-8 * f16 (bit-exact on all 256 codes including 0/subnormals).
+                const uint32_t sel = j ? 0x030c020cu : 0x010c000cu;
+                const uint32_t p = __builtin_amdgcn_perm(0u, w, sel);
+                const uint32_t n = (p & 0x80008000u) | ((p >> 1) & 0x3F803F80u);
                 w4[2 * q + j] = __builtin_bit_cast(uint32_t, __builtin_bit_cast(h2, n) * k256);
             }
         }
@@ -151,8 +148,9 @@ __device__ __forceinline__ uint32_t r3dh_qcvt(uint32_t w, float s) {
 }
 
 // ---- the split-KV law (the launch side is at the end of this file) ----------------------------
-#define R3DH_P_SLOTS     20         // workgroups resident at once: one 24-wave workgroup a WGP
-#define R3DH_P_UNITS_MAX 160        // grids this large lose < 1/8 to the last round: never split
+// RX 7900 XTX (gfx1100) has 48 WGPs / 96 CUs (vs Strix Halo's 20 WGPs).
+#define R3DH_P_SLOTS     48         // workgroups resident at once: one 24-wave workgroup a WGP
+#define R3DH_P_UNITS_MAX 384        // grids this large lose < 1/8 to the last round: never split
 #define R3DH_P_MIN_TILES 4          // tiles a split walks at least
 #define R3DH_P_MAX_SPLIT 64
 #define R3DH_P_OVH_TILES 4          // a split's fixed cost (query load, partial, merge), in tiles

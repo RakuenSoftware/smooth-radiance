@@ -1311,7 +1311,8 @@ static inline int r3dh_decode_splits(const HaloArgs* a, int tile) {
     const int tiles = (a->max_ctx + tile - 1) / tile;
     const int units = std::max(1, a->kv_heads * a->num_seqs);
     const int gqa = a->kv_heads > 0 ? std::max(1, a->q_heads / a->kv_heads) : 1;
-    int s = (a->q_len * gqa > 32 ? 128 : r3dh_dec_ds(a->head_dim) > 1 ? 192 : 256) / units;
+    /* RX 7900 XTX has 48 WGPs (96 CUs); align target workgroup counts to multiples of 48 WGPs. */
+    int s = (a->q_len * gqa > 32 ? 240 : r3dh_dec_ds(a->head_dim) > 1 ? 288 : 384) / units;
     const int cap = tiles / 2;
     if (s > cap) s = cap;
     if (s > tiles) s = tiles;

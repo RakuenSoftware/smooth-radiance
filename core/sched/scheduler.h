@@ -58,6 +58,7 @@ struct SchedReq {
     int32_t  draft[RAD_SCHED_MAX_SPEC] = {};
     int32_t  n_draft = 0;
     int32_t  conv_cursor = 0;
+    int32_t  prefill_yields = 0; /* BYIELD: times this long prefill yielded to a shorter one */
     /* A tree drafter's parents for `draft` (StepEntry::draft_parent), valid while `draft_tree`;
      * a chain proposal (prompt lookup, or a chain drafter) clears it. */
     int32_t  draft_par[RAD_SCHED_MAX_SPEC] = {};

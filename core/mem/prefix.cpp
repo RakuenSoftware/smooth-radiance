@@ -368,6 +368,7 @@ PrefixCache::deepest_ckpt(const std::vector<BlockHash>& hs, int64_t limit) const
 }
 
 void PrefixCache::touch(Entry& e, uint64_t now_ns) const {
+    if (e.hits < UINT32_MAX) ++e.hits;
     if (!e.in_lru) return;
     lru_.splice(lru_.end(), lru_, e.lru);
     e.used_ns = now_ns;
@@ -1146,19 +1147,41 @@ int64_t PrefixCache::evict_lru(int64_t n) {
     int64_t done = 0;
     /* One pass over the list as it was on entry. An entry a live sequence also holds is in use:
      * it moves to the back, stamped, so the list stays in clock order and the next call does not
-     * walk the same shared run. */
+     * walk the same shared run. Under EvictionPolicy::Value, each eviction picks the lowest
+     * value-scored eligible entry within a bounded 64-entry cold window from the LRU head. */
     const uint64_t now = rad_mono_ns();
+    constexpr int kValueWindow = 64;
     for (int64_t seen = (int64_t)lru_.size(); done < n && seen > 0 && !lru_.empty(); --seen) {
-        const BlockHash h = lru_.front();
+        auto victim_it = lru_.begin();
+        if (eviction_ == EvictionPolicy::Value) {
+            double best_score = 1e300;
+            bool found = false;
+            int inspected = 0;
+            for (auto it = lru_.begin(); it != lru_.end() && inspected < kValueWindow; ++it, ++inspected) {
+                auto mi = map_.find(*it);
+                if (mi == map_.end()) { victim_it = it; found = true; break; }
+                const Entry& ce = mi->second;
+                if (shared_with_live(ce)) continue;
+                const uint64_t idle = now > ce.used_ns ? (now - ce.used_ns) : 0ull;
+                const int64_t b = std::max<int64_t>(1, (int64_t)ce.blocks.size() * block_size_);
+                const double sc = eviction_score(ce.hits, idle, block_size_, b);
+                if (!found || sc < best_score) {
+                    best_score = sc;
+                    victim_it = it;
+                    found = true;
+                }
+            }
+        }
+        const BlockHash h = *victim_it;
         auto it = map_.find(h);
-        if (it == map_.end()) { lru_.pop_front(); continue; }
+        if (it == map_.end()) { lru_.erase(victim_it); continue; }
         Entry& e = it->second;
         if (shared_with_live(e)) {
-            lru_.splice(lru_.end(), lru_, lru_.begin());
+            lru_.splice(lru_.end(), lru_, victim_it);
             e.used_ns = now;
             continue;
         }
-        lru_.pop_front();
+        lru_.erase(victim_it);
         e.in_lru = false;
         release_blocks(e);
         if (tiers_) {

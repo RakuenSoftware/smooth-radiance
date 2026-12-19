@@ -929,6 +929,68 @@ const std::vector<ConfigOpt>& config_opts() {
                 "RAM cap in MiB for the async NVMe prefix cache write queue\n"
                 "                                    (default 256)",
                 &Config::prefix_cache_disk_queue_mib, 0, INT32_MAX, "256"),
+        opt_str_enum("--prefix-cache-eviction", "POLICY",
+                "prefix cache eviction policy: lru (default) or value\n"
+                "                                    (scores entries by ((1+hits)/(1+idle_hours))*tokens/MiB)",
+                &Config::prefix_cache_eviction, { "lru", "value" }, "lru or value"),
+        opt_int_z("--mtp-window", "N",
+                "cap MTP drafter attention to the most recent N KV tokens\n"
+                "                                    (0 is unlimited; keeps drafter O(1) at 128K-256K ctx)",
+                &Config::mtp_window, 0, INT32_MAX, "0 (unlimited)"),
+        opt_int_z("--draft-vocab", "N",
+                "restrict drafter LM head to top N vocabulary rows (0 = full)",
+                &Config::draft_vocab, 0, INT32_MAX, "0 (full)"),
+        opt_prob("--relaxed-drafting", "P",
+                "opt-in lossy speculative acceptance under sampling (T > 0,\n"
+                "                                    no grammar/logit_bias): accept draft if target p(d) >= P\n"
+                "                                    (0 is exact lossless rejection sampling)",
+                &Config::relaxed_drafting, "a probability in [0, 1]"),
+        opt_prob("--route-prior", "F",
+                "opt-in lossy MoE router bonus (+F) for VRAM-resident experts\n"
+                "                                    under heavy spill (0 is exact routing)",
+                &Config::route_prior, "a value in [0, 1]"),
+        opt_int_z("--route-tail-skip", "N",
+                "opt-in lossy MoE routing: drop off-GPU experts ranked >= N\n"
+                "                                    (0 is off)",
+                &Config::route_tail_skip, 0, 64, "0 (off)"),
+        opt_str_enum("--script-filter", "MODE",
+                "zero-cost-unhit script leakage guard: off (default), auto,\n"
+                "                                    ban-cjk, or ban-latin",
+                &Config::script_filter, { "off", "auto", "ban-cjk", "ban-latin" },
+                "off, auto, ban-cjk or ban-latin"),
+        opt_custom("--thinking-temperature", "T",
+                "override sampling temperature while inside <think> (-1 = off)",
+                [](const char* f, const char* v, Config* c, ParseCtx*) {
+                    char* e = nullptr;
+                    const double x = std::strtod(v, &e);
+                    if (!e || *e || !std::isfinite(x) || x < 0.0 || x > 10.0) {
+                        RAD_ERR("%s must be a number in [0, 10], not '%s'", f, v);
+                        return false;
+                    }
+                    c->thinking_temperature = x;
+                    return true;
+                },
+                [](const Config& c) {
+                    return c.thinking_temperature < 0.0 ? std::string("off") : fnum(c.thinking_temperature);
+                }),
+        opt_int_z("--thinking-max-codeblocks", "N",
+                "force </think> exit after N fenced code blocks in thinking\n"
+                "                                    (0 is off)",
+                &Config::thinking_max_codeblocks, 0, 1000, "0 (off)"),
+        opt_flag("--force-call-on-reopen",
+                "if tools are offered and model reopens <think>, force tool call",
+                &Config::force_call_on_reopen),
+        opt_bool("--grammar-draft-prune", "MODE",
+                "prune grammar-disallowed drafts and inject deterministic\n"
+                "                                    forced tokens before verify (off or on, default on)",
+                &Config::grammar_draft_prune, "on", "off"),
+        opt_bool("--swap-preempt", "MODE",
+                "save preempted KV+GDN state to RAM instead of recomputing\n"
+                "                                    (off or on, default off)",
+                &Config::swap_preempt, "on", "off"),
+        opt_flag("--vision-dynamic",
+                "borrow vision encoder VRAM from the elastic expert slab on demand",
+                &Config::vision_dynamic),
         opt_str("--prefill-model", "NAME",
                 "disaggregated prefill: prompts of this model are computed by\n"
                 "                                    the model NAME (the same container on other cards) and\n"

@@ -698,7 +698,7 @@ __device__ __forceinline__ void i8_tiled_block(
 
     const int nk = K / FT_BK;
     for (int kt = 0; kt < nk; ++kt) {
-        __syncthreads();
+        if (kt > 0) __builtin_amdgcn_s_barrier();
 #pragma unroll
         for (int i = 0; i < AL; ++i) *(r3dh_u32x4*)adst[i] = ra[i];
 #pragma unroll
@@ -707,7 +707,7 @@ __device__ __forceinline__ void i8_tiled_block(
             *(uint2*)(wdst[i] + 16) = make_uint2(rw[i][2], rw[i][3]);   // fragment t + 1's
         }
         if ((kt % TPG) == 0 && tid < BM) sS[tid] = rs;
-        __syncthreads();
+        asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
         if (kt + 1 < nk) fetch(kt + 1);
 #pragma unroll
         for (int s = 0; s < FT_BK / 16; ++s) {
@@ -728,6 +728,7 @@ __device__ __forceinline__ void i8_tiled_block(
                 __builtin_amdgcn_sched_group_barrier(0x100, TM + TN, 0);    /* DS reads */
                 __builtin_amdgcn_sched_group_barrier(0x008, TM * TN, 0);    /* WMMA */
             }
+            __builtin_amdgcn_sched_barrier(0);
         }
         if ((kt % TPG) == TPG - 1) {
             const int g = kt / TPG;
@@ -799,23 +800,28 @@ static int i8_tiled(long a, long ascale, long wq, long ws, long c, int M, int K,
     /* Past one 64-row band, the LDS-tiled kernel: the same bytes (see its contract). */
     if (a_ld <= 0) a_ld = K;
     if (sa_ld <= 0) sa_ld = K / sb;
+    const long long g192 = (N % 192 == 0) ? (long long)(N / 192) * ((M + 127) / 128) : 0;
+    const bool wide = g192 >= 48;
     const long long g128 = (long long)(N / 128) * ((M + 127) / 128);
-    const bool big = g128 >= 32;
-    const int bt = big ? 128 : 64;
-    const dim3 grid((unsigned)(N / bt), (unsigned)((M + bt - 1) / bt));
+    const bool big = !wide && g128 >= 32;
+    const int bm = (wide || big) ? 128 : 64;
+    const int bn = wide ? 192 : big ? 128 : 64;
+    const dim3 grid((unsigned)(N / bn), (unsigned)((M + bm - 1) / bm));
     auto A = (const uint8_t*)a; auto As = (const float*)ascale;
     auto W = (const uint8_t*)wq; auto Ws = (const uint16_t*)ws;
     auto C = (__hip_bfloat16*)c;
     hipStream_t st = (hipStream_t)stream;
-    const bool part = M % bt != 0;
+    const bool part = M % bm != 0;
 #define IT_GO(TM, TN, P, SB) hipLaunchKernelGGL((r3dh_gemm_i8a8_tiled_kernel<TM, TN, P, SB>), \
         grid, dim3(256), 0, st, A, As, W, Ws, C, M, K, N, a_ld, sa_ld, N)
     if (sb == 256) {
-        if (big) { if (part) IT_GO(4, 2, true, 256); else IT_GO(4, 2, false, 256); }
-        else     { if (part) IT_GO(2, 1, true, 256); else IT_GO(2, 1, false, 256); }
+        if (wide)     { if (part) IT_GO(4, 3, true, 256); else IT_GO(4, 3, false, 256); }
+        else if (big) { if (part) IT_GO(4, 2, true, 256); else IT_GO(4, 2, false, 256); }
+        else          { if (part) IT_GO(2, 1, true, 256); else IT_GO(2, 1, false, 256); }
     } else {
-        if (big) { if (part) IT_GO(4, 2, true, 128); else IT_GO(4, 2, false, 128); }
-        else     { if (part) IT_GO(2, 1, true, 128); else IT_GO(2, 1, false, 128); }
+        if (wide)     { if (part) IT_GO(4, 3, true, 128); else IT_GO(4, 3, false, 128); }
+        else if (big) { if (part) IT_GO(4, 2, true, 128); else IT_GO(4, 2, false, 128); }
+        else          { if (part) IT_GO(2, 1, true, 128); else IT_GO(2, 1, false, 128); }
     }
 #undef IT_GO
     return hipGetLastError() == hipSuccess ? 0 : -5;

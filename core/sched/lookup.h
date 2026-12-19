@@ -118,6 +118,7 @@ public:
     /* The expected wall time of a decode step of `rows` rows: ms once anything is timed, else the
      * unitless prior. Only ratios are used. */
     double step_cost(int64_t rows) const;
+    void set_moe(int64_t n_experts, int64_t top_k) { cost_.set_moe(n_experts, top_k); }
     int64_t cost_samples(int64_t rows) const;
 
     /* Across all sequences, for metrics: proposals offered; proposals held back and their drafts;

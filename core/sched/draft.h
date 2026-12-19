@@ -266,6 +266,10 @@ public:
     /* Expected cost of a step of `q_rows` query rows (StepCost::cost): ms once anything is timed,
      * else the unitless prior. */
     double step_cost(int q_rows) const;
+    void set_moe(int64_t n_experts, int64_t top_k) {
+        cost_.set_moe(n_experts, top_k);
+        plain_.set_moe(n_experts, top_k);
+    }
     /* Samples behind a row count: for tests and logs. */
     int64_t cost_samples(int q_rows) const;
 

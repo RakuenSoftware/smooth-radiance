@@ -561,6 +561,19 @@ public:
     int load(const std::string& path, const std::string& identity, HostArena* ck_store,
              FileStats* out);
 
+    /* Eviction ordering for PrefixCache::evict_lru (Basalt-style value scoring vs pure LRU). */
+    enum class EvictionPolicy : uint8_t { Lru = 0, Value = 1 };
+    void set_eviction_policy(EvictionPolicy p) { eviction_ = p; }
+    EvictionPolicy eviction_policy() const { return eviction_; }
+
+    /* Basalt-style value score: ((1 + hits) / (1 + idle_hours)) * tokens / MiB.
+     * Lower score = evicted first. */
+    static double eviction_score(uint32_t hits, uint64_t idle_ns, int64_t tokens, int64_t bytes) {
+        const double idle_hours = (double)idle_ns / (3600.0 * 1e9);
+        const double mib = std::max(1.0 / 1024.0, (double)bytes / (1024.0 * 1024.0));
+        return ((1.0 + (double)hits) / (1.0 + idle_hours)) * (double)std::max<int64_t>(1, tokens) / mib;
+    }
+
     /* ---------------- linear checkpoints ---------------- */
     /* The next position strictly after `pos` at which the scheduler must split a chunk so that a
      * checkpoint lands on a boundary (spec §7.1, §7.3). */
@@ -633,6 +646,7 @@ private:
         /* Last hit or publish, monotonic clock. Every path that moves an entry to the LRU's back
          * stamps it, so the list is in this order and expiry stops at the first entry it keeps. */
         uint64_t used_ns = 0;
+        uint32_t hits = 0;              /* reuse count for value-based eviction */
         std::list<BlockHash>::iterator lru;
     };
     struct Ckpt {
@@ -719,6 +733,7 @@ private:
     std::vector<int32_t> per_;            /* blocks of groups_[i] an entry holds */
     std::vector<int32_t> entry_groups_;   /* the group of each of an entry's blocks */
     bool        has_linear_ = false;
+    EvictionPolicy eviction_ = EvictionPolicy::Lru;
 
     mutable std::unordered_map<BlockHash, Entry, BlockHashHash> map_;
     mutable std::list<BlockHash> lru_;    /* front = oldest; resident entries only */

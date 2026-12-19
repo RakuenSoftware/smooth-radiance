@@ -103,6 +103,20 @@ constexpr int kTileQuads = 512;              /* MT * CHUNK/4, constant over MT: 
  * bytes in k order (word 0 = elements 0..3, word 1 = 4..7). Even and odd nibbles each go through
  * the magnitude bytes with a v_perm_b32 on the 3-bit magnitude, bit 3 of the code shifts onto the
  * e4m3 sign, and two more v_perm_b32 interleave the halves. */
+/* Caldera direct 1-perm E2M1 -> FP16x2 unpack (zero LDS LUT, zero E4M3 intermediate).
+ * Unpacks 8 E2M1 nibbles (one uint32_t `wv`, element 2j in low nibble of byte j) into
+ * 4 packed FP16x2 words `w[0..3]`. Bit-exact for all 16 E2M1 codes. */
+__device__ __forceinline__ void mxfp4_unpack8_f16(uint32_t wv, uint32_t* w)
+{
+#pragma unroll
+    for (int b_idx = 0; b_idx < 4; ++b_idx) {
+        const uint32_t b = (wv >> (b_idx * 8)) & 0xFFu;
+        const uint32_t sel = 0x000C000Cu | ((b & 0x07u) << 8) | ((b & 0x70u) << 20);
+        w[b_idx] = __builtin_amdgcn_perm(0x46444240u, 0x3E3C3800u, sel)
+                 | ((b & 0x08u) << 12) | ((b & 0x80u) << 24);
+    }
+}
+
 __device__ __forceinline__ void mxfp4_unpack8(uint32_t wv, uint32_t* lo, uint32_t* hi)
 {
     const uint32_t ev = wv & 0x0F0F0F0Fu;              /* low nibble of each byte -> even elements */
@@ -158,8 +172,16 @@ mxfp4a8_tiled_kernel(const uint8_t* __restrict__ a, ActQ aq, MxWQ h, void* __res
     const int tid = (int)threadIdx.x;
     if (!ALU) r3d_e4m3_f16_init(sTbl, tid, kBlockThreads);
 
-    const int m0 = (int)blockIdx.y * kTM;
-    const int n0 = (int)blockIdx.x * kTN;
+    /* 8-wide M-group CTA swizzle for 96 MB Infinity Cache (MALL) reuse across WGPs. */
+    const uint32_t lin = blockIdx.y * gridDim.x + blockIdx.x;
+    constexpr uint32_t kSwzG = 8u;
+    const uint32_t grp_tiles = kSwzG * gridDim.x;
+    const uint32_t grp = lin / grp_tiles;
+    const uint32_t first_y = grp * kSwzG;
+    const uint32_t g_h = (gridDim.y - first_y < kSwzG) ? (gridDim.y - first_y) : kSwzG;
+    const uint32_t rem = lin - grp * grp_tiles;
+    const int m0 = (int)(first_y + (rem % g_h)) * kTM;
+    const int n0 = (int)(rem / g_h) * kTN;
     const int rg = tid >> 4, cg = tid & 15;
 
     float acc[8][8];
@@ -204,12 +226,7 @@ mxfp4a8_tiled_kernel(const uint8_t* __restrict__ a, ActQ aq, MxWQ h, void* __res
                 const uint32_t d[4] = { cv.x, cv.y, cv.z, cv.w };
                 uint32_t w[16];
 #pragma unroll
-                for (int q = 0; q < 4; ++q) {
-                    uint32_t lo, hi;
-                    mxfp4_unpack8(d[q], &lo, &hi);
-                    r3d_e4m3x4_decode<ALU>(sTbl, lo, w + 4 * q);
-                    r3d_e4m3x4_decode<ALU>(sTbl, hi, w + 4 * q + 2);
-                }
+                for (int q = 0; q < 4; ++q) mxfp4_unpack8_f16(d[q], w + 4 * q);
                 st[0] = make_uint4(w[0], w[1], w[2], w[3]);
                 st[1] = make_uint4(w[4], w[5], w[6], w[7]);
                 st[2] = make_uint4(w[8], w[9], w[10], w[11]);
@@ -218,7 +235,7 @@ mxfp4a8_tiled_kernel(const uint8_t* __restrict__ a, ActQ aq, MxWQ h, void* __res
 #pragma unroll
             for (int q = 0; q < 4; ++q) *(uint4*)&sB[srow(nn, q, kKC)] = st[q];
         }
-        __syncthreads();
+        asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
 
         /* The chunk's e8 for the lane's eight columns, in registers for the flush. sE8 holds
          * this tile's 128 columns, so the index is tile-local. */
@@ -249,7 +266,7 @@ mxfp4a8_tiled_kernel(const uint8_t* __restrict__ a, ActQ aq, MxWQ h, void* __res
                 total[i][j] += acc[i][j] * e8s[j];
                 acc[i][j] = 0.0f;
             }
-        __syncthreads();
+        __builtin_amdgcn_s_barrier();
     }
 
     /* y is bf16: one narrowing, 16-byte runs of eight columns. Rows past M write nothing. */
@@ -386,7 +403,7 @@ gemm_mxfp4a8_m16_kernel(const uint8_t* __restrict__ a, const float* __restrict__
             for (int bl = 0; bl < BPR; ++bl)
                 if (m < M) acc += sB[warp * 64 + m * BPR + bl];
         }
-        __syncthreads();
+        __builtin_amdgcn_s_barrier();
     }
     if (live && kl == 0 && m < M) y[(long long)m * y_pitch + n] = f32_to_bf16(acc);
 }

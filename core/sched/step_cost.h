@@ -40,6 +40,20 @@ public:
         for (int k = 0; k < kKeys; ++k) { r_[k] = 0.0; ms_[k] = 0.0; n_[k] = 0; }
     }
 
+    /* Configure MoE sublinear unique-expert prior U(R) = E * (1 - (1 - k/E)^R) (Basalt/NInfer).
+     * When E <= 0 or k <= 0 or k >= E, falls back to the linear prior 1 + row_cost * (R - 1). */
+    void set_moe(int64_t n_experts, int64_t top_k) {
+        moe_e_ = n_experts;
+        moe_k_ = top_k;
+    }
+
+    static double unique_experts(double rows, int64_t E, int64_t k) {
+        if (E <= 0 || k <= 0) return rows;
+        if (k >= E) return (double)E;
+        const double p = 1.0 - (double)k / (double)E;
+        return (double)E * (1.0 - std::pow(p, rows));
+    }
+
     /* A step of `rows` query rows took `ms`. Nonsense is not a sample. */
     void sample(int64_t rows, double ms) {
         if (rows < 1 || !(ms > 0.0) || !std::isfinite(ms)) return;
@@ -81,6 +95,8 @@ public:
 
 private:
     double  row_cost_ = 0.0;
+    int64_t moe_e_ = 0;
+    int64_t moe_k_ = 0;
     double  r_[kKeys] = {};     /* mean rows of the samples in each key */
     double  ms_[kKeys] = {};
     int64_t n_[kKeys] = {};
@@ -91,7 +107,14 @@ private:
         const int64_t k = kExact + (rows - kExact - 1) / kBand;
         return (int)(k < kKeys ? k : kKeys - 1);
     }
-    double prior(double rows) const { return 1.0 + row_cost_ * (rows - 1.0); }
+    double prior(double rows) const {
+        if (moe_e_ > 0 && moe_k_ > 0 && moe_k_ < moe_e_) {
+            const double u = unique_experts(rows, moe_e_, moe_k_);
+            const double u_norm = (u - (double)moe_k_) / (double)moe_k_;
+            return 1.0 + row_cost_ * u_norm;
+        }
+        return 1.0 + row_cost_ * (rows - 1.0);
+    }
 };
 
 }  /* namespace rad */

@@ -76,9 +76,12 @@ __device__ __forceinline__ uint16_t r3d_e4m3_ld(const uint16_t* tbl, uint8_t cod
  * variant is the table above. The two rows per op let the tune pick the faster per geometry. */
 __device__ __forceinline__ uint32_t r3d_e4m3x2_to_f16x2_alu(const uint32_t pair)
 {
-    const uint32_t lo = ((pair & 0xffu) << 7) + ((pair & 0x80u) << 7) + 0x2000u;
-    const uint32_t hi = (((pair >> 8) & 0xffu) << 7) + (((pair >> 8) & 0x80u) << 7) + 0x2000u;
-    return lo | (hi << 16);
+    /* Caldera 1-perm bit-exact E4M3 -> 2^-8 * f16, then packed * 256.0 (exact on 0 & subnormals). */
+    typedef _Float16 r3d_h2 __attribute__((ext_vector_type(2)));
+    const uint32_t p = __builtin_amdgcn_perm(0u, pair, 0x010c000cu);
+    const uint32_t n = (p & 0x80008000u) | ((p >> 1) & 0x3F803F80u);
+    const r3d_h2 k256 = { (_Float16)256.0f, (_Float16)256.0f };
+    return __builtin_bit_cast(uint32_t, __builtin_bit_cast(r3d_h2, n) * k256);
 }
 
 /* Eight codes (two dwords) as four f16 pairs, pure ALU (no table). */

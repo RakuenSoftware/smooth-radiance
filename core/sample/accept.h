@@ -38,6 +38,28 @@ namespace rad {
 int accept_greedy(const int32_t* draft, int n_draft, const int32_t* target,
                   int32_t* out, int32_t* n_accepted);
 
+/* Opt-in relaxed speculative acceptance (Basalt `--relaxed-drafting P`):
+ * Under sampling (T > 0, no grammar / logit_bias), accepts draft[k] whenever either
+ * `draft[k] == target[k]` OR the target's probability for `draft[k]` meets `threshold`
+ * (`target_draft_prob[k] >= threshold`). When `threshold <= 0.0f` or `target_draft_prob == nullptr`,
+ * falls back identically to exact agreement. Always emits `n_accepted + 1` tokens into `out`. */
+inline int accept_relaxed(const int32_t* draft, int n_draft, const int32_t* target,
+                          const float* target_draft_prob, float threshold,
+                          int32_t* out, int32_t* n_accepted) {
+    if (!draft || !target || !out || !n_accepted || n_draft < 0) return RAD_E_INVAL;
+    int32_t acc = 0;
+    for (int k = 0; k < n_draft; ++k) {
+        const bool match = (draft[k] == target[k]);
+        const bool relaxed = (!match && target_draft_prob && threshold > 0.0f &&
+                              target_draft_prob[k] >= threshold);
+        if (!match && !relaxed) break;
+        out[acc++] = draft[k];
+    }
+    out[acc] = target[acc];
+    *n_accepted = acc;
+    return RAD_OK;
+}
+
 /* The same rule over a tree (rad_drafter_tree). Node 0 is the verify's first row (the bonus token
  * it starts from); node j, 1 <= j <= n_draft, is draft[j - 1], verified at row j, and its parent
  * is node parent[j - 1] (< j), or node j - 1 when `parent` is null (a chain). `target[r]` is the

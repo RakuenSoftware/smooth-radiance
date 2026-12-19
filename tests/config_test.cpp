@@ -816,6 +816,17 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--prefix-cache-disk-dir", { "/tmp/rad-kv-disk" } },
         { "--prefix-cache-disk-mib", { "4096" } },
         { "--prefix-cache-disk-queue-mib", { "256" } },
+        { "--prefix-cache-eviction", { "value" } },
+        { "--mtp-window", { "32768" } },
+        { "--draft-vocab", { "32768" } },
+        { "--relaxed-drafting", { "0.5" } },
+        { "--route-prior", { "0.2" } },
+        { "--route-tail-skip", { "4" } },
+        { "--script-filter", { "auto" } },
+        { "--thinking-temperature", { "0.6" } },
+        { "--thinking-max-codeblocks", { "3" } },
+        { "--grammar-draft-prune", { "on" } },
+        { "--swap-preempt", { "on" } },
     };
     return v;
 }

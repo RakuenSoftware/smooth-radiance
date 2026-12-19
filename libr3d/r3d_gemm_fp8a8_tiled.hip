@@ -242,8 +242,16 @@ fp8a8_tiled_kernel(const uint8_t* __restrict__ a, ActQ aq, const uint8_t* __rest
         for (int i = tid; i < 16; i += kBlockThreads) sTbl[i] = f32_to_f16((float)i);
         __syncthreads();
     }
-    const int m0 = (int)blockIdx.y * kTM;
-    const int n0 = (int)blockIdx.x * kTN;
+    /* 8-wide M-group CTA swizzle for 96 MB Infinity Cache (MALL) reuse across WGPs. */
+    const uint32_t lin = blockIdx.y * gridDim.x + blockIdx.x;
+    constexpr uint32_t kSwzG = 8u;
+    const uint32_t grp_tiles = kSwzG * gridDim.x;
+    const uint32_t grp = lin / grp_tiles;
+    const uint32_t first_y = grp * kSwzG;
+    const uint32_t g_h = (gridDim.y - first_y < kSwzG) ? (gridDim.y - first_y) : kSwzG;
+    const uint32_t rem = lin - grp * grp_tiles;
+    const int m0 = (int)(first_y + (rem % g_h)) * kTM;
+    const int n0 = (int)(rem / g_h) * kTN;
     const int rg = tid >> 4, cg = tid & 15;
 
     float acc[8][8];
@@ -375,7 +383,7 @@ fp8a8_tiled_kernel(const uint8_t* __restrict__ a, ActQ aq, const uint8_t* __rest
      * barrier a slab, after the dot, keeps the next slab's stage clear of the dot's LDS reads. */
     int tbuf = 0;
     stage_slab(0, 0);
-    __syncthreads();
+    asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
     for (int k0 = 0; k0 < K; k0 += kKC) {
         const int k1 = k0 + kKC;
         if (k1 < K) stage_slab(1 - tbuf, k1);
@@ -393,7 +401,7 @@ fp8a8_tiled_kernel(const uint8_t* __restrict__ a, ActQ aq, const uint8_t* __rest
 #pragma unroll
                 for (int j = 0; j < 8; ++j) acc[i][j] = dot2_f16x2(af[i], bf[j], acc[i][j]);
         }
-        __syncthreads();
+        asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
         tbuf = 1 - tbuf;
     }
 

@@ -67,9 +67,20 @@ __global__ __launch_bounds__(kBlockThreads) R3D_WAVES(8) void gemm_m64_wmma_kern
     const uint32_t waves = blockDim.x / kWave;
     const uint32_t r = lane & 15;                   // the replicated row/column index
 
-    const uint32_t n0 = ((uint32_t)blockIdx.x * waves + wave) * 16 + r;
+    /* 8-wide M-group CTA swizzle for 96 MB Infinity Cache (MALL) reuse across WGPs. */
+    const uint32_t lin = blockIdx.y * gridDim.x + blockIdx.x;
+    constexpr uint32_t kSwzG = 8u;
+    const uint32_t grp_tiles = kSwzG * gridDim.x;
+    const uint32_t grp = lin / grp_tiles;
+    const uint32_t first_y = grp * kSwzG;
+    const uint32_t g_h = (gridDim.y - first_y < kSwzG) ? (gridDim.y - first_y) : kSwzG;
+    const uint32_t rem = lin - grp * grp_tiles;
+    const uint32_t swz_x = rem / g_h;
+    const uint32_t swz_y = first_y + (rem % g_h);
+
+    const uint32_t n0 = (swz_x * waves + wave) * 16 + r;
     const int n_real = (int)(n0 < (uint32_t)N ? n0 : (uint32_t)(N - 1));
-    const uint32_t mt0 = (uint32_t)blockIdx.y * MT * 16;   // this block's first row
+    const uint32_t mt0 = swz_y * MT * 16;   // this block's first row
 
     const int kbeg = (int)blockIdx.y * 0;             // the split is blockIdx.z; see the launch
     (void)kbeg;
