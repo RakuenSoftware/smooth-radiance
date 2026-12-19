@@ -71,22 +71,14 @@ __device__ __forceinline__ V8F r3dh_wmma_bf16_g12_compat(V8S a8, V8S b8, V8F c12
     return __builtin_bit_cast(V8F, d12);
 }
 
-/* Software E4M3 -> f32 (exact on all finite E4M3 codes, including subnormals). */
-__device__ __forceinline__ float r3dh_g12_e4m3_to_f32(uint8_t c) {
-    const uint32_t sign = (uint32_t)(c & 0x80u) << 24;
-    const uint32_t exp  = (c >> 3) & 0x0Fu;
-    const uint32_t mant = c & 0x07u;
-    if (exp == 0u) {
-        if (mant == 0u) return __uint_as_float(sign);
-        const float v = (float)mant * (1.0f / 512.0f);
-        return sign ? -v : v;
-    }
-    if (exp == 15u && mant == 7u) return __uint_as_float(sign | 0x7FC00000u);
-    return __uint_as_float(sign | ((exp + 120u) << 23) | (mant << 20));
-}
-
+/* Caldera 1-perm bit-exact E4M3x2 -> FP16x2 -> BF16x2 (4 VALU ops/pair vs ~50 branchy ops). */
 __device__ __forceinline__ uint32_t r3dh_g12_e4m3x2_to_bf16x2(uint32_t pair) {
-    const uint32_t a = __float_as_uint(r3dh_g12_e4m3_to_f32((uint8_t)(pair & 0xffu)));
-    const uint32_t b = __float_as_uint(r3dh_g12_e4m3_to_f32((uint8_t)((pair >> 8) & 0xffu)));
+    typedef _Float16 h2_g12 __attribute__((ext_vector_type(2)));
+    const uint32_t p = __builtin_amdgcn_perm(0u, pair, 0x010c000cu);
+    const uint32_t n = (p & 0x80008000u) | ((p >> 1) & 0x3F803F80u);
+    const h2_g12 k256 = { (_Float16)256.0f, (_Float16)256.0f };
+    const h2_g12 h = __builtin_bit_cast(h2_g12, n) * k256;
+    const uint32_t a = __float_as_uint((float)h[0]);
+    const uint32_t b = __float_as_uint((float)h[1]);
     return __builtin_amdgcn_perm(b, a, 0x07060302u);
 }

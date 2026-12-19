@@ -844,6 +844,11 @@ static const RadConstraint cRouterSigmoidGemmTopkScatter[] = {
     C_GE("M", 1), C_LE("M", 64), C_DIV("K", 16), C_GE("n_expert", 1), C_LE("n_expert", 512),
     C_GE("top_k", 1), C_LE("top_k", 32), C_IN("dtype", "bf16"),
 };
+static const RadConstraint cMoeMxRelu2Fp8[] = {
+    C_GE("M", 1), C_LE("M", 32767), C_DIV("N", 32), C_DIV("K", 128),
+    C_GE("n_expert", 2), C_LE("n_expert", 512), C_GE("top_k", 1), C_LE("top_k", 32),
+    C_EQ("group", 128), C_IN("a_order", "token"), C_IN("dtype", "mxfp4a8"),
+};
 /* `quant_act_i8` is the per-row int8 whose codes are in the int8 WMMA's step order, so its width
  * is a whole 16-byte step. `quant_act_i8g` is per group with row-major codes, as a dot2 GEMM reads
  * them; it is the activation of this library's i8a8 row. */
@@ -891,12 +896,12 @@ static const RadConstraint cGemmNtF32[] = { C_GE("M", 1),         C_LE("M", 6553
                                             C_GE("K", 1),         C_LE("K", 16384),
                                             C_IN("dtype", "bf16") };
 static const RadConstraint cGemmM16[] = { C_IN("dtype", "bf16"), C_GE("M", 1), C_LE("M", 16),
-                                          C_DIV("K", 2), C_GE("N", 1) };
+                                          C_DIV("K", 8), C_GE("N", 1) };
 /* The biased tiled GEMM stages 16-byte chunks, so K must be a multiple of 8 (a chunk is whole or
  * absent); M and N take the kernel's tile tails at any positive extent. */
 static const RadConstraint cGemmBias[] = { C_GE("M", 1), C_DIV("K", 8), C_IN("dtype", "bf16") };
 static const RadConstraint cGemmM16F16[] = { C_IN("dtype", "f16"), C_GE("M", 1), C_LE("M", 16),
-                                             C_DIV("K", 2), C_GE("N", 1) };
+                                             C_DIV("K", 8), C_GE("N", 1) };
 /* The a16 band: the 16x16x16 f16 tile's M, the group's K, the tile's N. K divisible by 128
  * because the slab is a whole (scale, zero) group; N by 16 because a wave's column tile is a
  * tile. */
@@ -1853,6 +1858,11 @@ static const RadConstraint cHaloArHcWrite[] = {
     C_EQ("world_size", 2),
     C_P2P,
 };
+static const RadConstraint cHaloArWresWrite[] = {
+    C_GE("M", 1), C_DIV("n", 8), C_GE("streams", 1), C_LE("streams", 8), C_IN("dtype", "bf16"),
+    C_EQ("world_size", 2),
+    C_P2P,
+};
 
 static const RadConstraint cHaloArHcWrite4[] = {
     C_GE("M", 1), C_DIV("n", 8), C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"),
@@ -1936,6 +1946,7 @@ int  halo_rad_ar_rmsnorm_quant_fp8(const RadArgs*, RadStream);
 int  halo_rad_ar_rmsnorm(const RadArgs*, RadStream);
 int  halo_rad_ar_rmsnorm_had_quant_i8g(const RadArgs*, RadStream);
 int  halo_rad_ar_hc_write(const RadArgs*, RadStream);
+int  halo_rad_ar_wres_write(const RadArgs*, RadStream);
 int  halo_rad_ar_hc_wide_init(const RadParam*, int, int rank, int world, void** out);
 int  halo_rad_ar_hc_write_4rank(const RadArgs*, RadStream);
 int  halo_rad_ar_gather_hc_write(const RadArgs*, RadStream);
@@ -3604,6 +3615,12 @@ ROW_DEV("ar_hc_write", "ar_hc_write", "norm",
     "bf16 throughout; the sum rounded to bf16 exactly as the standalone all-reduce of the SAME wire stores it and the write in hc_write's arithmetic over that bf16 value -- byte-identical to the pair it replaces",
     R3D_PRIO_ONLY, cHaloArHcWrite, ROW(tHaloAr), nullptr, halo_rad_ar_ln_init, halo_rad_ar_fini, halo_rad_ar_hc_write, nullptr, nullptr, nullptr, nullptr),
 
+ROW_DEV("ar_wres_write", "ar_wres_write", "norm",
+    "the two-rank exact all-reduce and NemoChonk wide-residual write in one kernel",
+    "exactly 2 ranks, peer-accessible; exact wire; n a multiple of 8, streams 1..8",
+    "bf16 streams and branch inputs, f32 or bf16 logits; byte-identical to [add(u, u2),] exact all_reduce and wres_write",
+    R3D_PRIO_ONLY, cHaloArWresWrite, ROW(tHaloAr), nullptr, halo_rad_ar_ln_init, halo_rad_ar_fini, halo_rad_ar_wres_write, nullptr, nullptr, nullptr, nullptr),
+
 ROW_DEV("ar_hc_write_4rank", "ar_hc_write", "norm",
     "the four-rank exact all-reduce and the gated residual's write that follows it, in one kernel: h[s] += inj[s] * y over the reduced y",
     "exactly 4 ranks, all peer-accessible; exact wire only; n a multiple of 8 and y unpitched, because y is the message and a block pushes it as 16B words; the stream pitch a multiple of 8; hc 2..8; the wide one-shot's handshake, slots and block partition, on an instance keyed by its own M bound -- the wide family's flag/seq/slot discipline is what lets it share a stream, or an instance where the keys agree, with the plain all-reduce; cudagraph-safe",
@@ -3781,6 +3798,12 @@ ROW_DEV("router_sigmoid_gemm_topk_scatter_bf16", "router_sigmoid_gemm_topk_scatt
     "M <= 64 and M*top_k <= 1024; n_expert <= 512, top_k <= min(n_expert, 32); K a multiple of 16",
     "bf16 activation and router weight, optional f32 bias; f32 logits and weights, i32 ids, sorted slots, offsets, counts out",
     R3D_PRIO_ONLY, cRouterSigmoidGemmTopkScatter, NOTUNE, r3dh_rad_router_sigmoid_gemm_topk_scatter_init, r3dh_rad_router_sigmoid_gemm_topk_scatter_fini, r3dh_rad_router_sigmoid_gemm_topk_scatter),
+
+ROW_DEV_NOTUNE("moe_mxfp4_relu2_fp8", "moe_gemm_q_relu2_fp8", "moe",
+    "fused canonical MXFP4 grouped GEMM + clamped relu^2 + per-32 E4M3 quantiser (parallel-expert GEMV for decode, tiled WMMA for prefill)",
+    "N multiple 32, K multiple 128, group 128, parts 1, out_group 32, n_expert 2..512, a_order token, dtype mxfp4a8, a_group 32 or 128",
+    "E2M1 and E8M0 weights, E4M3 activations and f32 scales; E4M3 codes [T, N] and f32 scales [T, N/32] out",
+    R3D_PRIO_ONLY, cMoeMxRelu2Fp8, r3d_rad_moe_mxfp4_relu2_fp8),
 };
 #undef ROW_DEV_NOTUNE
 #undef ROW_DEV
@@ -3947,7 +3970,7 @@ extern "C" int rad_kernel_collective(int i) {
      * reduce is fused with the phase-2 push); the 3- and 8-rank entries pass no gate and answer
      * 1. */
     static const RadLaunchFn kReleasing[] = {
-        halo_rad_ar_hc_write, halo_rad_ar_gather_hc_write,
+        halo_rad_ar_hc_write, halo_rad_ar_wres_write, halo_rad_ar_gather_hc_write,
         halo_rad_ar_oneshot_4rank_exact, halo_rad_ar_twoshot_4rank_exact,
         halo_rad_ar_twoshot_4rank_ti8, halo_rad_ar_gather_4rank,
         halo_rad_ar_hc_write_4rank, halo_rad_ar_gather_hc_write_4rank,
@@ -4025,10 +4048,20 @@ extern "C" int rad_kernel_chain(int i) {
         /* fused QSA key-side pass (r3dh_qsa_work_bkey_tail_bf16.hip) */ "qsa_work_bkey_tail_bf16",
         /* 2-rank exact all-reduce, 2-rank all-gather, fused HC writes, and cache prefetch */
         "ar_oneshot_2rank_exact", "ar_gather_2rank", "ar_gather_2rank_host",
-        "ar_hc_write", "ar_gather_hc_write",
+        "ar_hc_write", "ar_wres_write", "ar_gather_hc_write",
         "ar_hc_write_host", "ar_gather_hc_write_host", "prefetch",
         /* unquantised bf16 experts and int8 experts (plain and fused gated) at decode heights */
         "moe_gemm_bf16", "moe_gemm_i8a8", "moe_gemm_i8a8_gated",
+        /* MXFP4 experts (plain and fused relu2_fp8) and Mistral 5 Nano (mistrallarge5) ops */
+        "moe_gemm_mxfp4a8", "moe_mxfp4_relu2_fp8", "quant_act_fp8_bf16", "quant_act_fp8_g32",
+        "relu2_clamped_bf16", "relu2_clamped_quant_fp8_g32", "relu2_clamped_had_quant_i8g",
+        "wres_read_bf16", "wres_read_had_quant_i8g", "wres_read_had_quant_i8g_dual",
+        "gdp_gate_norm_had_quant_i8g", "wres_write_bf16",
+        "gdp_update_k128_bf16",
+        "dsa_index_store_fp8", "dsa_token_score_fp8_h4", "dsa_token_select_nemo_i32",
+        "dsa_quant_pow2_e4m3", "kv_store_fp8ds",
+        "mqa_attn_sparse_h256_bf16", "mqa_attn_sparse_h256_fp8ds",
+        "router_sigmoid_gemm_topk_scatter_bf16",
     };
     for (const char* p : kChained)
         if (std::strcmp(k->name, p) == 0) return 2;

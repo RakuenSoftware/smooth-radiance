@@ -1,152 +1,403 @@
-/* r3d_moe_gemm_mxfp4a8.hip -- moe_gemm_mxfp4a8: the grouped GEMM with canonical MXFP4 experts.
+/* r3d_moe_gemm_mxfp4a8.hip -- moe_gemm_mxfp4a8 & moe_mxfp4_relu2_fp8 (fused up + relu2 + fp8):
+ * grouped MXFP4 experts for RDNA3 (gfx11).
  *
  *   y[i, n] = sum_k a[tok(i), k] * w_e[n, k],   e = the expert of sorted row i
  *
- * The activation is E4M3 with one f32 scale per (row, 128 of K). The weight is canonical MXFP4:
- * packed E2M1 codes (two a byte) with one E8M0 scale per 32 of K. E2M1's eight magnitudes
- * {0, .5, 1, 1.5, 2, 3, 4, 6} are exactly representable in E4M3, so each weight code is decoded to
- * an E4M3 byte (the v_perm_b32 unpack, the exact d=0 row) and both operands run on the f16
- * wave-matrix (f32 accumulate). Each 32-wide E8M0 scale folds into the f32 accumulator per group.
+ * Two execution paths:
+ *   1. Parallel-expert GEMV (T <= 64 && K <= 8192):
+ *      grid = ((N + 63) / 64, T), 256 threads (8 waves, 8 cols/wave, 4 K-lanes/col).
+ *      Every active expert slot t = 0..T-1 runs in parallel across all CUs (60..640 blocks on
+ *      96-CU 7900 XTX vs 6 blocks in the old tiled path), saturating both HBM and PCIe host-pool
+ *      reads. The single token's activation a[tok] is pre-decoded once from E4M3 -> FP16x2 into
+ *      LDS (1.5 KiB for K=768, 8 KiB for K=4096), and each lane streams 16-byte global_load_b128
+ *      E2M1 weight chunks directly into registers via Caldera 1-perm E2M1 -> FP16x2 + v_dot2acc.
+ *   2. Tiled WMMA (T > 64 || K > 8192):
+ *      16 sorted rows x 128 cols per block on f16 WMMA with direct 1-perm E2M1 -> FP16x2,
+ *      Caldera 1-perm ALU E4M3 decode, and LDS-only barriers.
  *
- * One block per 16 expert-sorted rows, walking the runs (contiguous rows per expert) in its tile,
- * the same run-walk / gather structure as moe_gemm_q. Expert e is entry e/2 of the even (`w` /
- * `w_scale`) or odd (`w_odd` / `w_odd_scale`) weight tables (r3d_moe_tab.h). K is a multiple of
- * 128; the N tail clamps.
+ * Both paths support a_group=32 and a_group=128, r4dchain AQL barrier chaining, and the fused
+ * moe_gemm_q_relu2_fp8 epilogue (clamped relu^2 + per-32 E4M3 quantisation with optional ue8m0).
  */
 #include "r3d_moe_gemm_common.h"
 #include "r3d_fp8_dequant.h"
+#include "r3dh_chain.h"
+
+#include <cmath>
 
 namespace {
 
-constexpr int kThreads = 256;           // eight waves
-constexpr int kWaves   = kThreads / kWave;
-constexpr int kNBlock  = 128;           // a block is 16 rows x 128 cols: eight waves x 16 cols
-constexpr int kGroup   = 128;           // a k tile: four 32-wide E8M0 groups
-constexpr int kAPitch  = 33;            // dwords a staged activation row: 32 (128 E4M3) + 1
-constexpr int kWPitch  = 17;            // dwords a staged weight row: 16 (128 E2M1 = 64 B) + 1
+constexpr int kThreads     = 256;       // eight waves
+constexpr int kWaves       = kThreads / kWave;
+constexpr int kGemvNBlock  = 64;        // GEMV: 8 waves x 8 cols/wave (2 groups of 32 cols)
+constexpr int kTileNBlock  = 128;       // Tiled: 8 waves x 16 cols/wave
+constexpr int kGroup       = 128;       // 128-wide K tile (four 32-wide E8M0 groups)
+constexpr int kAPitch      = 33;        // dwords a staged activation row: 32 (128 E4M3) + 1
+constexpr int kWPitch      = 17;        // dwords a staged weight row: 16 (128 E2M1 = 64 B) + 1
+constexpr int kGemvMaxK    = 8192;      // max K for LDS pre-decoded f16x2 activation (16 KiB)
+constexpr int kGemvMaxT    = 64;        // GEMV up to T=64 (covers C1..C4 decode)
 
-/* Eight packed E2M1 codes (four bytes, element 2j in the low nibble of byte j) -> eight E4M3 bytes
- * in k order (word 0 = elements 0..3, word 1 = 4..7). The exact d=0 row of the folded-magnitude
- * table (R4D_MXFP4_MAG0); E2M1's magnitudes are a subset of E4M3, so this is lossless. */
-__device__ __forceinline__ void e2m1x8_to_e4m3x8(uint32_t wv, uint32_t* lo, uint32_t* hi)
+/* LDS-only barrier (no global L0/L1 invalidation). */
+__device__ __forceinline__ void mx_lds_barrier()
 {
-    const uint32_t t0 = 0x3c383000u, t1 = 0x4c484440u;
-    const uint32_t ev = wv & 0x0F0F0F0Fu;          // low nibble of each byte  -> even elements
-    const uint32_t od = (wv >> 4) & 0x0F0F0F0Fu;   // high nibble              -> odd elements
-    const uint32_t be = __builtin_amdgcn_perm(t1, t0, ev & 0x07070707u) | ((ev & 0x08080808u) << 4);
-    const uint32_t bo = __builtin_amdgcn_perm(t1, t0, od & 0x07070707u) | ((od & 0x08080808u) << 4);
-    *lo = __builtin_amdgcn_perm(bo, be, 0x05010400u);
-    *hi = __builtin_amdgcn_perm(bo, be, 0x07030602u);
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
 }
 
-/* An E8M0 byte to f32: the byte is the f32 exponent field (bias 127). Code 255 is NaN, code 0 is
- * 2^-127 (a representable subnormal). */
+/* Caldera direct 1-perm E2M1 -> FP16x2 unpack (zero LDS LUT, zero E4M3 intermediate).
+ * Unpacks 8 E2M1 nibbles (one uint32_t `wv`, element 2j in low nibble of byte j) into
+ * 4 packed FP16x2 words `w[0..3]`. Bit-exact for all 16 E2M1 codes. */
+__device__ __forceinline__ void mx_unpack8_f16(uint32_t wv, uint32_t* w)
+{
+#pragma unroll
+    for (int b_idx = 0; b_idx < 4; ++b_idx) {
+        const uint32_t b = (wv >> (b_idx * 8)) & 0xFFu;
+        const uint32_t sel = 0x000C000Cu | ((b & 0x07u) << 8) | ((b & 0x70u) << 20);
+        w[b_idx] = __builtin_amdgcn_perm(0x46444240u, 0x3E3C3800u, sel)
+                 | ((b & 0x08u) << 12) | ((b & 0x80u) << 24);
+    }
+}
+
+/* An E8M0 byte to f32: the byte is the f32 exponent field (bias 127). */
 __device__ __forceinline__ float e8m0_to_f32(uint32_t e)
 {
-    return __uint_as_float(e == 255 ? 0x7fc00000u : e ? (e << 23) : 0x00200000u);
+    return __uint_as_float(e == 255u ? 0x7fc00000u : e ? (e << 23) : 0x00200000u);
 }
 
 __device__ __forceinline__ _Float16 h16(uint32_t w) { return __builtin_bit_cast(_Float16, (uint16_t)w); }
 
-__global__ __launch_bounds__(kThreads) R3D_WAVES(kWaves) void moe_mx_kernel(
+__device__ __forceinline__ float mx_fast_tanh_pos(float x)
+{
+    const float e = __builtin_amdgcn_exp2f(x * (-2.8853900817779268147f));
+    const float big_t = (1.0f - e) * __builtin_amdgcn_rcpf(1.0f + e);
+    return x < 0.004f ? x : big_t;
+}
+
+__device__ __forceinline__ float mx_bf16_round(float x)
+{
+    return bf16_to_f32(f32_to_bf16(x));
+}
+
+__device__ __forceinline__ float mx_relu2_clamped(float acc, float limit, float inv_limit, int round)
+{
+    const float v = mx_bf16_round(acc);
+    const float vp = (v <= 0.0f) ? 0.0f : v;
+    const float x = (inv_limit != 0.0f) ? (vp * inv_limit) : (vp / limit);
+    float t = limit * mx_fast_tanh_pos(x);
+    if (round) t = mx_bf16_round(t);
+    return t * t;
+}
+
+__device__ __forceinline__ float mx_ue8m0_ceil(float raw)
+{
+    if (raw < 1.17549435e-38f) raw = 1.17549435e-38f;
+    const uint32_t bits = __float_as_uint(raw);
+    uint32_t e = (bits + 0x7fffffu) & 0x7f800000u;
+    if (e > 0x7f000000u) e = 0x7f000000u;
+    return __uint_as_float(e);
+}
+
+__device__ __forceinline__ float mx_ue8m0_inv(float sc)
+{
+    const uint32_t sb = __float_as_uint(sc);
+    return __uint_as_float(sb == 0x7f000000u ? 0x00400000u : (0x7f000000u - sb));
+}
+
+__device__ __forceinline__ float mx_clamp448(float c)
+{
+    if (c > 448.0f) c = 448.0f;
+    if (c < -448.0f) c = -448.0f;
+    return c;
+}
+
+/* Binary search expert e in off[0..n_expert] such that off[e] <= t < off[e+1]; -1 if none. */
+__device__ __forceinline__ int find_expert_for_row(const int32_t* __restrict__ off,
+                                                   int n_expert, int t)
+{
+    if (t >= off[n_expert]) return -1;
+    int lo = 0, hi = n_expert;
+    while (lo + 1 < hi) {
+        const int mid = (lo + hi) >> 1;
+        if (off[mid] <= t) lo = mid;
+        else hi = mid;
+    }
+    return (t >= off[lo] && t < off[lo + 1]) ? lo : -1;
+}
+
+/* ================================================================ Fast Path 1: Parallel-Expert GEMV */
+template <bool FUSED_RELU2, class CH>
+__global__ __launch_bounds__(kThreads) R3D_WAVES(8) void moe_mx_gemv_kernel(
     const uint8_t* __restrict__ a, const float* __restrict__ a_scale,
     const int32_t* __restrict__ sorted, const int32_t* __restrict__ off, R3dMoeTabs tw,
-    uint16_t* __restrict__ y, int T, int N, int K, int a_ld, int as_ld, int y_ld,
-    int n_expert, int top_k, int a_sorted, int a_group32)
+    uint16_t* __restrict__ y_bf16, uint8_t* __restrict__ y_q, float* __restrict__ y_qs,
+    int T, int N, int K, int a_ld, int as_ld, int y_ld, int qs_ld,
+    int n_expert, int top_k, int a_sorted, int a_group32,
+    float limit, float inv_limit, int relu2_round, int ue8m0)
 {
+    if constexpr (CH::on) r3dh_chain_wait();
+
+    extern __shared__ uint32_t s_dyn[];
+    /* s_a_f16[K/2] (f16x2 pairs), s_as[K/32] (f32 scales), s_out[64] (for FUSED_RELU2). */
+    uint32_t* s_a_f16 = s_dyn;
+    float*    s_as    = reinterpret_cast<float*>(s_a_f16 + (K >> 1));
+    float*    s_out   = s_as + (K >> 5);
+
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t lane = tid & (kWave - 1);
+    const uint32_t wv   = tid / kWave;
+    const int      t    = (int)blockIdx.y;
+    const int      n0   = (int)blockIdx.x * kGemvNBlock;
+
+    if (t < T) {
+        const int e = find_expert_for_row(off, n_expert, t);
+        const int slot = sorted[t];
+        const int src  = (slot < 0) ? -1 : (a_sorted ? t : (slot / top_k));
+
+        if (e < 0 || src < 0) {
+            /* Zero-fill inactive / empty slot output. */
+            if constexpr (!FUSED_RELU2) {
+                if (tid < kGemvNBlock && n0 + (int)tid < N)
+                    y_bf16[(size_t)t * y_ld + n0 + tid] = 0u;
+            } else {
+                if (tid < kGemvNBlock && n0 + (int)tid < N)
+                    y_q[(size_t)t * y_ld + n0 + tid] = 0u;
+                if (tid < 2u && (n0 / 32) + (int)tid < (N / 32))
+                    y_qs[(size_t)t * qs_ld + (n0 / 32) + tid] = 1.0f;
+            }
+        } else {
+            /* Cooperatively load & pre-decode a[src, 0..K] (E4M3 -> f16x2) into LDS once. */
+            const uint8_t* arow = a + (size_t)src * a_ld;
+            const int n_dwords = K >> 2;
+            for (int d = (int)tid; d < n_dwords; d += kThreads) {
+                const uint32_t pk = *(const uint32_t*)(arow + d * 4);
+                s_a_f16[2 * d + 0] = r3d_e4m3x2_to_f16x2_alu(pk & 0xffffu);
+                s_a_f16[2 * d + 1] = r3d_e4m3x2_to_f16x2_alu(pk >> 16);
+            }
+            const int n_scales = a_group32 ? (K >> 5) : (K >> 7);
+            const float* asrow = a_scale + (size_t)src * as_ld;
+            for (int si = (int)tid; si < n_scales; si += kThreads)
+                s_as[si] = asrow[si];
+
+            mx_lds_barrier();
+
+            const int col = n0 + (int)wv * 8 + (int)(lane >> 2);
+            const int kl  = (int)(lane & 3u);
+            const int cls = e & 1, e2 = e >> 1;
+            const uint8_t* wbase = r3d_tab_at(tw.w[cls], e2);
+            const int w_ld_b     = tw.w[cls].ld / 2;
+            const uint8_t* wsb   = r3d_tab_at(tw.s[cls], e2);
+            const int ws_ld      = tw.s[cls].ld;
+
+            float acc = 0.0f;
+            if (col < N) {
+                const uint8_t* wrow  = wbase + (size_t)col * w_ld_b;
+                const uint8_t* wsrow = wsb   + (size_t)col * ws_ld;
+                for (int k = kl * 32; k < K; k += 128) {
+                    const uint4 wq = *(const uint4*)(wrow + (k >> 1));
+                    const float sw = e8m0_to_f32((uint32_t)wsrow[k >> 5]);
+                    const float sa = s_as[a_group32 ? (k >> 5) : (k >> 7)];
+                    const uint32_t* ap = s_a_f16 + (k >> 1);
+                    uint32_t wf[4];
+                    float blk = 0.0f;
+                    mx_unpack8_f16(wq.x, wf);
+                    blk = dot2_f16x2(ap[0], wf[0], blk);
+                    blk = dot2_f16x2(ap[1], wf[1], blk);
+                    blk = dot2_f16x2(ap[2], wf[2], blk);
+                    blk = dot2_f16x2(ap[3], wf[3], blk);
+                    mx_unpack8_f16(wq.y, wf);
+                    blk = dot2_f16x2(ap[4], wf[0], blk);
+                    blk = dot2_f16x2(ap[5], wf[1], blk);
+                    blk = dot2_f16x2(ap[6], wf[2], blk);
+                    blk = dot2_f16x2(ap[7], wf[3], blk);
+                    mx_unpack8_f16(wq.z, wf);
+                    blk = dot2_f16x2(ap[8],  wf[0], blk);
+                    blk = dot2_f16x2(ap[9],  wf[1], blk);
+                    blk = dot2_f16x2(ap[10], wf[2], blk);
+                    blk = dot2_f16x2(ap[11], wf[3], blk);
+                    mx_unpack8_f16(wq.w, wf);
+                    blk = dot2_f16x2(ap[12], wf[0], blk);
+                    blk = dot2_f16x2(ap[13], wf[1], blk);
+                    blk = dot2_f16x2(ap[14], wf[2], blk);
+                    blk = dot2_f16x2(ap[15], wf[3], blk);
+                    acc += blk * (sw * sa);
+                }
+            }
+
+            /* 4-lane DPP reduction across K-lanes kl=0..3. */
+            acc += r3d_xor_lane<1>(acc);
+            acc += r3d_xor_lane<2>(acc);
+
+            if constexpr (!FUSED_RELU2) {
+                if (kl == 0 && col < N)
+                    y_bf16[(size_t)t * y_ld + col] = f32_to_bf16(acc);
+            } else {
+                if (kl == 0)
+                    s_out[wv * 8u + (lane >> 2)] = (col < N) ? acc : 0.0f;
+                mx_lds_barrier();
+                /* Waves 0 and 1 each own one 32-column output group. */
+                if (wv < 2u) {
+                    const int g = (int)wv;
+                    const int gcol = n0 + g * 32 + (int)lane;
+                    const float val = (gcol < N)
+                        ? mx_relu2_clamped(s_out[g * 32 + (int)lane], limit, inv_limit, relu2_round)
+                        : 0.0f;
+                    const float am = r3d_xor_max<32>(fabsf(val));
+                    const float raw_sc = am > 0.0f ? am * (1.0f / 448.0f) : 1.0f;
+                    const float sc = (ue8m0 && am > 0.0f) ? mx_ue8m0_ceil(raw_sc) : raw_sc;
+                    const float inv = (ue8m0 && am > 0.0f) ? mx_ue8m0_inv(sc) : (1.0f / sc);
+                    if (lane == 0u && (n0 / 32) + g < (N / 32))
+                        y_qs[(size_t)t * qs_ld + (n0 / 32) + g] = sc;
+                    if (gcol < N) {
+                        const uint8_t code = (uint8_t)(e4m3x2_pack(mx_clamp448(val * inv), 0.0f) & 0xffu);
+                        y_q[(size_t)t * y_ld + gcol] = code;
+                    }
+                }
+            }
+        }
+    }
+
+    if constexpr (CH::on) r3dh_chain_done();
+}
+
+/* ================================================================ Fast Path 2: Tiled WMMA (T > 64) */
+template <bool FUSED_RELU2, class CH>
+__global__ __launch_bounds__(kThreads) R3D_WAVES(kWaves) void moe_mx_tiled_kernel(
+    const uint8_t* __restrict__ a, const float* __restrict__ a_scale,
+    const int32_t* __restrict__ sorted, const int32_t* __restrict__ off, R3dMoeTabs tw,
+    uint16_t* __restrict__ y_bf16, uint8_t* __restrict__ y_q, float* __restrict__ y_qs,
+    int T, int N, int K, int a_ld, int as_ld, int y_ld, int qs_ld,
+    int n_expert, int top_k, int a_sorted, int a_group32,
+    float limit, float inv_limit, int relu2_round, int ue8m0)
+{
+    if constexpr (CH::on) r3dh_chain_wait();
+
     __shared__ __align__(16) uint32_t s_a[16 * kAPitch];
-    __shared__ __align__(16) uint32_t s_w[kNBlock * kWPitch];
+    __shared__ __align__(16) uint32_t s_w[kTileNBlock * kWPitch];
     __shared__ int32_t s_tok[16];
     __shared__ int32_t s_nruns;
     __shared__ int32_t s_rs[16], s_re[16], s_e[16];
+    /* Reuse a small 16x128 float tile only when FUSED_RELU2 is active. */
+    __shared__ __align__(16) float s_y[FUSED_RELU2 ? (16 * kTileNBlock) : 1];
 
-    const uint32_t tid = threadIdx.x;
+    const uint32_t tid  = threadIdx.x;
     const uint32_t lane = tid & (kWave - 1);
-    const uint32_t wv = tid / kWave;          // the wave index (0..7): owns cols wv*16..wv*16+16
-    const uint32_t r = lane & 15;
+    const uint32_t wv   = tid / kWave;
+    const uint32_t r    = lane & 15;
 
-    const uint32_t r0 = (uint32_t)blockIdx.y * 16;   // the block's sorted rows
-    const uint32_t n0 = (uint32_t)blockIdx.x * kNBlock;
+    const uint32_t r0 = (uint32_t)blockIdx.y * 16;
+    const uint32_t n0 = (uint32_t)blockIdx.x * kTileNBlock;
     const uint32_t r1 = (r0 + 16 < (uint32_t)T) ? r0 + 16 : (uint32_t)T;
 
     r3d_moe::setup_runs(sorted, off, r0, r1, tid, 16, T, n_expert, top_k, a_sorted,
                         s_tok, &s_nruns, s_rs, s_re, s_e);
     const int nruns = s_nruns;
 
-    const uint32_t nc = n0 + wv * 16 + r;   // this wave's output column
+    const uint32_t nc = n0 + wv * 16 + r;
     const int n_real = (int)(nc < (uint32_t)N ? nc : (uint32_t)N - 1);
 
-    // One GEMM per run: the run's rows read the gathered activation and expert e's weight. Rows the
-    // run does not own are padding (reading the run's first row) and their output is dropped.
     for (int run = 0; run < nruns; ++run) {
         const int rs = s_rs[run], re = s_re[run], e = s_e[run];
         v8float acc = v8float{ 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
         if (e >= 0) {
-        // Expert e is entry e/2 of class e%2's tables: E2M1 codes two a byte, one E8M0 exponent
-        // per (row, 32 of K).
-        const int cls = e & 1, e2 = e >> 1;
-        const uint8_t* wbase = r3d_tab_at(tw.w[cls], e2);
-        const int w_ld_b = tw.w[cls].ld / 2;
-        const uint8_t* wsb = r3d_tab_at(tw.s[cls], e2);
-        const int ws_ld = tw.s[cls].ld;
+            const int cls = e & 1, e2 = e >> 1;
+            const uint8_t* wbase = r3d_tab_at(tw.w[cls], e2);
+            const int w_ld_b     = tw.w[cls].ld / 2;
+            const uint8_t* wsb   = r3d_tab_at(tw.s[cls], e2);
+            const int ws_ld      = tw.s[cls].ld;
 
-        for (int b = 0; b < K / kGroup; ++b) {
-            const int kt = b * kGroup;
-
-            // Stage 16 rows x 128 E4M3 of the gathered activation; padding rows read the run's first.
-            for (int i = (int)tid; i < 16 * (kGroup / 4); i += kThreads) {
-                const int row = i / (kGroup / 4), d = i % (kGroup / 4);
-                const int src = (rs <= (int)(r0 + row) && (int)(r0 + row) < re) ? s_tok[row]
-                                                                                 : s_tok[rs - (int)r0];
-                const int rr = (src < 0) ? 0 : src;
-                s_a[(size_t)row * kAPitch + d] = *(const uint32_t*)(a + (size_t)rr * a_ld + kt + 4 * d);
-            }
-            // Stage 128 cols x 128 E2M1 of the expert's weight (64 bytes = 16 dwords a row).
-            for (int i = (int)tid; i < kNBlock * (kGroup / 8); i += kThreads) {
-                const int col = i / (kGroup / 8), d = i % (kGroup / 8);
-                const int nn = (int)(n0 + col < (uint32_t)N ? n0 + col : (uint32_t)N - 1);
-                s_w[(size_t)col * kWPitch + d] =
-                    *(const uint32_t*)(wbase + (size_t)nn * w_ld_b + kt / 2 + 4 * d);
-            }
-            group_barrier();
-
-            const uint32_t* ap = s_a + (size_t)r * kAPitch;
-            const uint32_t* wp = s_w + (size_t)(wv * 16 + r) * kWPitch;   // this wave's 16 cols
-            // The weight scale for this lane's column, per 32-of-K group.
-            const int wn = n_real;
-#pragma unroll
-            for (int g32 = 0; g32 < 4; ++g32) {
-                v8float blk = v8float{ 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
-#pragma unroll
-                for (int k = g32 * 32; k < g32 * 32 + 32; k += 16) {
-                    uint32_t af[8], bf[8];
-                    // 16 E4M3 (four dwords) -> 16 f16 (eight dwords) via Caldera 1-perm ALU decode.
-                    r3d_e4m3x8_decode<1>(nullptr, uint2{ ap[k / 4], ap[k / 4 + 1] }, af);
-                    r3d_e4m3x8_decode<1>(nullptr, uint2{ ap[k / 4 + 2], ap[k / 4 + 3] }, af + 4);
-                    // 16 E2M1 (two dwords) -> 16 E4M3 (four dwords) -> 16 f16 (eight dwords).
-                    uint32_t e4lo, e4hi, e4lo2, e4hi2;
-                    e2m1x8_to_e4m3x8(wp[k / 8], &e4lo, &e4hi);
-                    e2m1x8_to_e4m3x8(wp[k / 8 + 1], &e4lo2, &e4hi2);
-                    r3d_e4m3x8_decode<1>(nullptr, uint2{ e4lo, e4hi }, bf);
-                    r3d_e4m3x8_decode<1>(nullptr, uint2{ e4lo2, e4hi2 }, bf + 4);
-                    v16half fa, fb;
-#pragma unroll
-                    for (int q = 0; q < 8; ++q) { fa[2 * q] = h16(af[q] & 0xffffu); fa[2 * q + 1] = h16(af[q] >> 16); }
-#pragma unroll
-                    for (int q = 0; q < 8; ++q) { fb[2 * q] = h16(bf[q] & 0xffffu); fb[2 * q + 1] = h16(bf[q] >> 16); }
-                    blk = wmma_f16(fa, fb, blk);
+            for (int b = 0; b < K / kGroup; ++b) {
+                const int kt = b * kGroup;
+                for (int i = (int)tid; i < 16 * (kGroup / 4); i += kThreads) {
+                    const int row = i / (kGroup / 4), d = i % (kGroup / 4);
+                    const int src = (rs <= (int)(r0 + row) && (int)(r0 + row) < re)
+                                        ? s_tok[row]
+                                        : s_tok[rs - (int)r0];
+                    const int rr = (src < 0) ? 0 : src;
+                    s_a[(size_t)row * kAPitch + d] =
+                        *(const uint32_t*)(a + (size_t)rr * a_ld + kt + 4 * d);
                 }
-                // Fold the g32-group's scales: weight E8M0 (per 32) and activation f32 (per 32 or 128).
-                const float sw = e8m0_to_f32((uint32_t)wsb[(size_t)wn * ws_ld + b * 4 + g32]);
-                const int as_col = a_group32 ? (b * 4 + g32) : b;
-                r3d_moe::fold_scales(acc, blk, a_scale, sw, s_tok, r0, rs, re, as_ld, as_col, lane);
+                for (int i = (int)tid; i < kTileNBlock * (kGroup / 8); i += kThreads) {
+                    const int col = i / (kGroup / 8), d = i % (kGroup / 8);
+                    const int nn = (int)(n0 + col < (uint32_t)N ? n0 + col : (uint32_t)N - 1);
+                    s_w[(size_t)col * kWPitch + d] =
+                        *(const uint32_t*)(wbase + (size_t)nn * w_ld_b + kt / 2 + 4 * d);
+                }
+                mx_lds_barrier();
+
+                const uint32_t* ap = s_a + (size_t)r * kAPitch;
+                const uint32_t* wp = s_w + (size_t)(wv * 16 + r) * kWPitch;
+                const int wn = n_real;
+#pragma unroll
+                for (int g32 = 0; g32 < 4; ++g32) {
+                    v8float blk = v8float{ 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
+#pragma unroll
+                    for (int k = g32 * 32; k < g32 * 32 + 32; k += 16) {
+                        uint32_t af[8], bf[8];
+                        r3d_e4m3x8_decode<1>(nullptr, uint2{ ap[k / 4],     ap[k / 4 + 1] }, af);
+                        r3d_e4m3x8_decode<1>(nullptr, uint2{ ap[k / 4 + 2], ap[k / 4 + 3] }, af + 4);
+                        mx_unpack8_f16(wp[k / 8],     bf);
+                        mx_unpack8_f16(wp[k / 8 + 1], bf + 4);
+                        v16half fa, fb;
+#pragma unroll
+                        for (int q = 0; q < 8; ++q) {
+                            fa[2 * q]     = h16(af[q] & 0xffffu);
+                            fa[2 * q + 1] = h16(af[q] >> 16);
+                            fb[2 * q]     = h16(bf[q] & 0xffffu);
+                            fb[2 * q + 1] = h16(bf[q] >> 16);
+                        }
+                        blk = wmma_f16(fa, fb, blk);
+                    }
+                    const float sw = e8m0_to_f32((uint32_t)wsb[(size_t)wn * ws_ld + b * 4 + g32]);
+                    const int as_col = a_group32 ? (b * 4 + g32) : b;
+                    r3d_moe::fold_scales(acc, blk, a_scale, sw, s_tok, r0, rs, re, as_ld, as_col, lane);
+                }
+                mx_lds_barrier();
             }
-            group_barrier();
         }
 
+        if constexpr (!FUSED_RELU2) {
+            r3d_moe::store_run(y_bf16, acc, r0, rs, re, nc, N, y_ld, lane);
+        } else {
+            /* Stage this run's rows into s_y, then quantise per 32-col group. */
+            const uint32_t half = lane >> 4;
+            const uint32_t lcol = wv * 16 + r;
+#pragma unroll
+            for (uint32_t g = 0; g < 8; ++g) {
+                const uint32_t rr = g * 2 + half;
+                const int row = (int)(r0 + rr);
+                if (row >= rs && row < re)
+                    s_y[rr * kTileNBlock + lcol] = (nc < (uint32_t)N) ? acc[g] : 0.0f;
+            }
+            mx_lds_barrier();
+            /* 8 waves process (row, g32) pairs for rows in [rs, re). */
+            const int n_rows = re - rs;
+            const int total_g = n_rows * 4;
+            for (int gi = (int)wv; gi < total_g; gi += kWaves) {
+                const int dr   = gi >> 2;
+                const int g32  = gi & 3;
+                const int row  = rs + dr;
+                const int rr   = row - (int)r0;
+                const int gcol = (int)n0 + g32 * 32 + (int)lane;
+                const float val = (gcol < N)
+                    ? mx_relu2_clamped(s_y[rr * kTileNBlock + g32 * 32 + (int)lane],
+                                       limit, inv_limit, relu2_round)
+                    : 0.0f;
+                const float am = r3d_xor_max<32>(fabsf(val));
+                const float raw_sc = am > 0.0f ? am * (1.0f / 448.0f) : 1.0f;
+                const float sc = (ue8m0 && am > 0.0f) ? mx_ue8m0_ceil(raw_sc) : raw_sc;
+                const float inv = (ue8m0 && am > 0.0f) ? mx_ue8m0_inv(sc) : (1.0f / sc);
+                if (lane == 0u && ((int)n0 / 32) + g32 < (N / 32))
+                    y_qs[(size_t)row * qs_ld + ((int)n0 / 32) + g32] = sc;
+                if (gcol < N) {
+                    const uint8_t code = (uint8_t)(e4m3x2_pack(mx_clamp448(val * inv), 0.0f) & 0xffu);
+                    y_q[(size_t)row * y_ld + gcol] = code;
+                }
+            }
+            mx_lds_barrier();
         }
-        r3d_moe::store_run(y, acc, r0, rs, re, nc, N, y_ld, lane);
     }
+
+    if constexpr (CH::on) r3dh_chain_done();
 }
 
 }  // namespace
@@ -161,22 +412,127 @@ int r3d_rad_moe_gemm_mxfp4a8(const RadArgs* a, RadStream s)
     if (!c.a_scale) return R3D_NO(RAD_E_INVAL);
     if (c.a->dtype != RAD_F8E4M3 || c.a_scale->dtype != RAD_F32 || c.y->dtype != RAD_BF16)
         return R3D_NO(RAD_E_DTYPE);
-    if (c.K % kGroup) return R3D_NO(RAD_E_SHAPE);   // the N tail clamps
-    R3dMoeTabs tw;
-    rc = r3d_moe_q_tabs(c, RAD_FP4E2M1, 4, RAD_E8M0, 8, c.N, c.K / 32, &tw);
-    if (rc != RAD_OK) return rc;
-    if ((tw.w[0].ld | tw.w[1].ld) & 1) return R3D_NO(RAD_E_STRIDE);   // whole bytes a row
+    if (c.K % kGroup) return R3D_NO(RAD_E_SHAPE);
     const long long a_group = r3d_geti_or(a, "a_group", 128);
     if (a_group != 32 && a_group != 128) return R3D_NO(RAD_E_UNSUPPORTED);
     const int a_group32 = (a_group == 32) ? 1 : 0;
-    const int a_ld = (int)c.a->stride[0], as_ld = (int)c.a_scale->stride[0];
-    const int y_ld = (int)c.y->stride[0];
 
-    dim3 grid((unsigned)((c.N + kNBlock - 1) / kNBlock), (unsigned)((c.T + 15) / 16)), blk(kThreads);
-    moe_mx_kernel<<<grid, blk, 0, (hipStream_t)s>>>(
-        (const uint8_t*)r3d_p(c.a), (const float*)r3d_p(c.a_scale), (const int32_t*)r3d_p(c.sorted),
-        (const int32_t*)r3d_p(c.off), tw, (uint16_t*)r3d_wp(c.y), (int)c.T, (int)c.N, (int)c.K,
-        a_ld, as_ld, y_ld, (int)c.n_expert, (int)c.top_k, c.a_sorted, a_group32);
+    R3dMoeTabs tw;
+    rc = r3d_moe_q_tabs(c, RAD_FP4E2M1, 4, RAD_E8M0, 8, c.N, c.K / 32, &tw);
+    if (rc != RAD_OK) return rc;
+    if ((tw.w[0].ld | tw.w[1].ld) & 1) return R3D_NO(RAD_E_STRIDE);
+
+    const int a_ld  = (int)c.a->stride[0];
+    const int as_ld = (int)c.a_scale->stride[0];
+    const int y_ld  = (int)c.y->stride[0];
+    const bool chain = (r3d_geti_or(a, "chain", 0) != 0) && (c.T <= kGemvMaxT);
+
+    if (c.T <= kGemvMaxT && c.K <= kGemvMaxK) {
+        const size_t lds = ((size_t)(c.K >> 1) + (size_t)(c.K >> 5)) * sizeof(uint32_t);
+        dim3 grid((unsigned)((c.N + kGemvNBlock - 1) / kGemvNBlock), (unsigned)c.T);
+        dim3 blk(kThreads);
+        if (chain) {
+            moe_mx_gemv_kernel<false, r4dchain><<<grid, blk, lds, (hipStream_t)s>>>(
+                (const uint8_t*)r3d_p(c.a), (const float*)r3d_p(c.a_scale),
+                (const int32_t*)r3d_p(c.sorted), (const int32_t*)r3d_p(c.off), tw,
+                (uint16_t*)r3d_wp(c.y), nullptr, nullptr,
+                (int)c.T, (int)c.N, (int)c.K, a_ld, as_ld, y_ld, 0,
+                (int)c.n_expert, (int)c.top_k, c.a_sorted, a_group32,
+                0.0f, 0.0f, 0, 0);
+        } else {
+            moe_mx_gemv_kernel<false, HaloUnchained><<<grid, blk, lds, (hipStream_t)s>>>(
+                (const uint8_t*)r3d_p(c.a), (const float*)r3d_p(c.a_scale),
+                (const int32_t*)r3d_p(c.sorted), (const int32_t*)r3d_p(c.off), tw,
+                (uint16_t*)r3d_wp(c.y), nullptr, nullptr,
+                (int)c.T, (int)c.N, (int)c.K, a_ld, as_ld, y_ld, 0,
+                (int)c.n_expert, (int)c.top_k, c.a_sorted, a_group32,
+                0.0f, 0.0f, 0, 0);
+        }
+    } else {
+        dim3 grid((unsigned)((c.N + kTileNBlock - 1) / kTileNBlock), (unsigned)((c.T + 15) / 16));
+        dim3 blk(kThreads);
+        moe_mx_tiled_kernel<false, HaloUnchained><<<grid, blk, 0, (hipStream_t)s>>>(
+            (const uint8_t*)r3d_p(c.a), (const float*)r3d_p(c.a_scale),
+            (const int32_t*)r3d_p(c.sorted), (const int32_t*)r3d_p(c.off), tw,
+            (uint16_t*)r3d_wp(c.y), nullptr, nullptr,
+            (int)c.T, (int)c.N, (int)c.K, a_ld, as_ld, y_ld, 0,
+            (int)c.n_expert, (int)c.top_k, c.a_sorted, a_group32,
+            0.0f, 0.0f, 0, 0);
+    }
+    return hipGetLastError() == hipSuccess ? RAD_OK : R3D_NO(RAD_E_DEVICE);
+}
+
+int r3d_rad_moe_mxfp4_relu2_fp8(const RadArgs* a, RadStream s)
+{
+    if (!a || a->n_t < 10) return R3D_NO(RAD_E_INVAL);
+    R3dMoeCall c;
+    /* Slot 8 is y_q (E4M3 [T, N]), slot 9 is y_qs (f32 [T, N/32]). */
+    int rc = r3d_moe_call(a, true, &c);
+    if (rc != RAD_OK) return rc;
+    const RadTensor* y_qs = r3d_opt(a, 9);
+    if (!c.a_scale || !y_qs) return R3D_NO(RAD_E_INVAL);
+    if (c.a->dtype != RAD_F8E4M3 || c.a_scale->dtype != RAD_F32 ||
+        c.y->dtype != RAD_F8E4M3 || y_qs->dtype != RAD_F32)
+        return R3D_NO(RAD_E_DTYPE);
+    if (c.K % kGroup || c.N % 32) return R3D_NO(RAD_E_SHAPE);
+    if (r3d_geti_or(a, "out_group", 32) != 32) return R3D_NO(RAD_E_SHAPE);
+    const long long a_group = r3d_geti_or(a, "a_group", 128);
+    if (a_group != 32 && a_group != 128) return R3D_NO(RAD_E_UNSUPPORTED);
+    const int a_group32 = (a_group == 32) ? 1 : 0;
+
+    const double limit_d = r3d_getf(a, "limit", 0.0);
+    if (!std::isfinite(limit_d) || !(limit_d > 0.0)) return R3D_NO(RAD_E_SHAPE);
+    const float limit = (float)limit_d;
+    int ex = 0;
+    const float inv_limit = (std::frexp(limit, &ex) == 0.5f && ex > -125 && ex < 126)
+                                ? std::ldexp(1.0f, 1 - ex)
+                                : 0.0f;
+    const int relu2_round = r3d_geti_or(a, "round", 1) != 0 ? 1 : 0;
+    const int ue8m0       = r3d_geti_or(a, "ue8m0", 1) != 0 ? 1 : 0;
+
+    R3dMoeTabs tw;
+    rc = r3d_moe_q_tabs(c, RAD_FP4E2M1, 4, RAD_E8M0, 8, c.N, c.K / 32, &tw);
+    if (rc != RAD_OK) return rc;
+    if ((tw.w[0].ld | tw.w[1].ld) & 1) return R3D_NO(RAD_E_STRIDE);
+
+    const int a_ld  = (int)c.a->stride[0];
+    const int as_ld = (int)c.a_scale->stride[0];
+    const int y_ld  = (int)c.y->stride[0];
+    const int qs_ld = (int)y_qs->stride[0];
+    const bool chain = (r3d_geti_or(a, "chain", 0) != 0) && (c.T <= kGemvMaxT);
+
+    if (c.T <= kGemvMaxT && c.K <= kGemvMaxK) {
+        const size_t lds = ((size_t)(c.K >> 1) + (size_t)(c.K >> 5) + kGemvNBlock) * sizeof(uint32_t);
+        dim3 grid((unsigned)((c.N + kGemvNBlock - 1) / kGemvNBlock), (unsigned)c.T);
+        dim3 blk(kThreads);
+        if (chain) {
+            moe_mx_gemv_kernel<true, r4dchain><<<grid, blk, lds, (hipStream_t)s>>>(
+                (const uint8_t*)r3d_p(c.a), (const float*)r3d_p(c.a_scale),
+                (const int32_t*)r3d_p(c.sorted), (const int32_t*)r3d_p(c.off), tw,
+                nullptr, (uint8_t*)r3d_wp(c.y), (float*)r3d_wp(y_qs),
+                (int)c.T, (int)c.N, (int)c.K, a_ld, as_ld, y_ld, qs_ld,
+                (int)c.n_expert, (int)c.top_k, c.a_sorted, a_group32,
+                limit, inv_limit, relu2_round, ue8m0);
+        } else {
+            moe_mx_gemv_kernel<true, HaloUnchained><<<grid, blk, lds, (hipStream_t)s>>>(
+                (const uint8_t*)r3d_p(c.a), (const float*)r3d_p(c.a_scale),
+                (const int32_t*)r3d_p(c.sorted), (const int32_t*)r3d_p(c.off), tw,
+                nullptr, (uint8_t*)r3d_wp(c.y), (float*)r3d_wp(y_qs),
+                (int)c.T, (int)c.N, (int)c.K, a_ld, as_ld, y_ld, qs_ld,
+                (int)c.n_expert, (int)c.top_k, c.a_sorted, a_group32,
+                limit, inv_limit, relu2_round, ue8m0);
+        }
+    } else {
+        dim3 grid((unsigned)((c.N + kTileNBlock - 1) / kTileNBlock), (unsigned)((c.T + 15) / 16));
+        dim3 blk(kThreads);
+        moe_mx_tiled_kernel<true, HaloUnchained><<<grid, blk, 0, (hipStream_t)s>>>(
+            (const uint8_t*)r3d_p(c.a), (const float*)r3d_p(c.a_scale),
+            (const int32_t*)r3d_p(c.sorted), (const int32_t*)r3d_p(c.off), tw,
+            nullptr, (uint8_t*)r3d_wp(c.y), (float*)r3d_wp(y_qs),
+            (int)c.T, (int)c.N, (int)c.K, a_ld, as_ld, y_ld, qs_ld,
+            (int)c.n_expert, (int)c.top_k, c.a_sorted, a_group32,
+            limit, inv_limit, relu2_round, ue8m0);
+    }
     return hipGetLastError() == hipSuccess ? RAD_OK : R3D_NO(RAD_E_DEVICE);
 }
 

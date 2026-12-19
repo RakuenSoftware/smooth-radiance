@@ -196,22 +196,8 @@ __device__ __forceinline__ v8f_t wmma_bf16(v8s_t a, v8s_t b, v8f_t c) {
 
 /* Eight E4M3 codes (a little-endian dword pair) as eight bf16 in a WMMA fragment.
  * Every finite E4M3 value is exact in bf16. Software decode for RDNA3 (gfx11). */
-__device__ __forceinline__ float mqa_e4m3_to_f32(uint8_t c) {
-    const uint32_t sign = (uint32_t)(c & 0x80u) << 24;
-    const uint32_t exp  = (c >> 3) & 0x0Fu;
-    const uint32_t mant = c & 0x07u;
-    if (exp == 0u) {
-        if (mant == 0u) return __uint_as_float(sign);
-        const float v = (float)mant * (1.0f / 512.0f);
-        return sign ? -v : v;
-    }
-    if (exp == 15u && mant == 7u) return __uint_as_float(sign | 0x7FC00000u);
-    return __uint_as_float(sign | ((exp + 120u) << 23) | (mant << 20));
-}
 __device__ __forceinline__ uint32_t fp8x2_to_bf16x2(uint32_t pair) {
-    const float f0 = mqa_e4m3_to_f32((uint8_t)(pair & 0xffu));
-    const float f1 = mqa_e4m3_to_f32((uint8_t)((pair >> 8) & 0xffu));
-    return bf16_pack_hi(__float_as_uint(f0), __float_as_uint(f1));
+    return r3dh_g12_e4m3x2_to_bf16x2(pair);
 }
 __device__ __forceinline__ v8s_t fp8x8_to_v8s(u32x2_t w) {
     const uint32_t p0 = fp8x2_to_bf16x2(w[0] & 0xffffu);
