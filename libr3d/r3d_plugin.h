@@ -670,6 +670,34 @@ int r3d_shape_loop_ctl_blend     (const RadParam*, int, int, RadOpdDesc*);
 int r3d_shape_plane_copy         (const RadParam*, int, int, RadOpdDesc*);
 int r3d_shape_kv_clip_norm_store (const RadParam*, int, int, RadOpdDesc*);
 int r3d_shape_qr_l2_clip         (const RadParam*, int, int, RadOpdDesc*);
+
+/* --- Mistral 5 / NemoChonk (mistrallarge5) ops ported for RDNA3 (gfx11) --- */
+int     r3dh_rad_embed_attn                (const RadArgs* a, RadStream s);
+int64_t r3dh_nemotron_scratch              (const RadArgs* a);
+int     r3dh_rad_relu2_clamped             (const RadArgs* a, RadStream s);
+int     r3dh_rad_relu2_clamped_quant_fp8   (const RadArgs* a, RadStream s);
+int     r3dh_rad_relu2_clamped_had_quant_i8g(const RadArgs* a, RadStream s);
+int     r3dh_rad_wres_read                 (const RadArgs* a, RadStream s);
+int     r3dh_rad_wres_read_had_quant_i8g   (const RadArgs* a, RadStream s);
+int     r3dh_rad_wres_read_had_quant_i8g_dual(const RadArgs* a, RadStream s);
+int     r3dh_rad_gdp_gate_norm_had_quant_i8g(const RadArgs* a, RadStream s);
+int     r3dh_rad_wres_write                (const RadArgs* a, RadStream s);
+int     r3dh_rad_dsa_quant_pow2            (const RadArgs* a, RadStream s);
+int     r3dh_rad_kv_store_fp8ds            (const RadArgs* a, RadStream s);
+int     r3dh_rad_gdp_update                (const RadArgs* a, RadStream s);
+int     r3dh_rad_gdp_chunk                 (const RadArgs* a, RadStream s);
+int64_t r3dh_rad_gdp_chunk_scratch         (const RadArgs* a);
+int     r3dh_rad_dsa_index_store           (const RadArgs* a, RadStream s);
+int     r3dh_rad_dsa_token_score           (const RadArgs* a, RadStream s);
+int     r3dh_rad_dsa_token_score_h4        (const RadArgs* a, RadStream s);
+int     r3dh_rad_dsa_token_select          (const RadArgs* a, RadStream s);
+int     r3dh_rad_dsa_token_select_nemo     (const RadArgs* a, RadStream s);
+int64_t r3dh_rad_dsa_token_select_nemo_scratch(const RadArgs* a);
+int     r3dh_rad_mqa_attn_sparse_h256      (const RadArgs* a, RadStream s);
+int64_t r3dh_rad_mqa_attn_sparse_h256_scratch(const RadArgs* a);
+int     r3dh_rad_router_sigmoid_gemm_topk_scatter_init(const RadParam*, int, int, int, void**);
+void    r3dh_rad_router_sigmoid_gemm_topk_scatter_fini(void* inst);
+int     r3dh_rad_router_sigmoid_gemm_topk_scatter(const RadArgs* a, RadStream s);
 }  /* extern "C" */
 
 #endif  /* RAD_R3D_PLUGIN_H */

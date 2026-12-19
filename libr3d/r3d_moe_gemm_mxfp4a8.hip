@@ -52,11 +52,10 @@ __global__ __launch_bounds__(kThreads) R3D_WAVES(kWaves) void moe_mx_kernel(
     const uint8_t* __restrict__ a, const float* __restrict__ a_scale,
     const int32_t* __restrict__ sorted, const int32_t* __restrict__ off, R3dMoeTabs tw,
     uint16_t* __restrict__ y, int T, int N, int K, int a_ld, int as_ld, int y_ld,
-    int n_expert, int top_k, int a_sorted)
+    int n_expert, int top_k, int a_sorted, int a_group32)
 {
     __shared__ __align__(16) uint32_t s_a[16 * kAPitch];
     __shared__ __align__(16) uint32_t s_w[kNBlock * kWPitch];
-    __shared__ __align__(16) uint16_t s_tbl[R3D_E4M3_TBL];
     __shared__ int32_t s_tok[16];
     __shared__ int32_t s_nruns;
     __shared__ int32_t s_rs[16], s_re[16], s_e[16];
@@ -65,8 +64,6 @@ __global__ __launch_bounds__(kThreads) R3D_WAVES(kWaves) void moe_mx_kernel(
     const uint32_t lane = tid & (kWave - 1);
     const uint32_t wv = tid / kWave;          // the wave index (0..7): owns cols wv*16..wv*16+16
     const uint32_t r = lane & 15;
-
-    r3d_e4m3_f16_init(s_tbl, (int)tid, kThreads);   // the E4M3 -> f16 table
 
     const uint32_t r0 = (uint32_t)blockIdx.y * 16;   // the block's sorted rows
     const uint32_t n0 = (uint32_t)blockIdx.x * kNBlock;
@@ -123,15 +120,15 @@ __global__ __launch_bounds__(kThreads) R3D_WAVES(kWaves) void moe_mx_kernel(
 #pragma unroll
                 for (int k = g32 * 32; k < g32 * 32 + 32; k += 16) {
                     uint32_t af[8], bf[8];
-                    // 16 E4M3 (four dwords) -> 16 f16 (eight dwords).
-                    r3d_e4m3x8_decode<0>(s_tbl, uint2{ ap[k / 4], ap[k / 4 + 1] }, af);
-                    r3d_e4m3x8_decode<0>(s_tbl, uint2{ ap[k / 4 + 2], ap[k / 4 + 3] }, af + 4);
+                    // 16 E4M3 (four dwords) -> 16 f16 (eight dwords) via Caldera 1-perm ALU decode.
+                    r3d_e4m3x8_decode<1>(nullptr, uint2{ ap[k / 4], ap[k / 4 + 1] }, af);
+                    r3d_e4m3x8_decode<1>(nullptr, uint2{ ap[k / 4 + 2], ap[k / 4 + 3] }, af + 4);
                     // 16 E2M1 (two dwords) -> 16 E4M3 (four dwords) -> 16 f16 (eight dwords).
                     uint32_t e4lo, e4hi, e4lo2, e4hi2;
                     e2m1x8_to_e4m3x8(wp[k / 8], &e4lo, &e4hi);
                     e2m1x8_to_e4m3x8(wp[k / 8 + 1], &e4lo2, &e4hi2);
-                    r3d_e4m3x8_decode<0>(s_tbl, uint2{ e4lo, e4hi }, bf);
-                    r3d_e4m3x8_decode<0>(s_tbl, uint2{ e4lo2, e4hi2 }, bf + 4);
+                    r3d_e4m3x8_decode<1>(nullptr, uint2{ e4lo, e4hi }, bf);
+                    r3d_e4m3x8_decode<1>(nullptr, uint2{ e4lo2, e4hi2 }, bf + 4);
                     v16half fa, fb;
 #pragma unroll
                     for (int q = 0; q < 8; ++q) { fa[2 * q] = h16(af[q] & 0xffffu); fa[2 * q + 1] = h16(af[q] >> 16); }
@@ -139,11 +136,12 @@ __global__ __launch_bounds__(kThreads) R3D_WAVES(kWaves) void moe_mx_kernel(
                     for (int q = 0; q < 8; ++q) { fb[2 * q] = h16(bf[q] & 0xffffu); fb[2 * q + 1] = h16(bf[q] >> 16); }
                     blk = wmma_f16(fa, fb, blk);
                 }
-                group_barrier();
-                // Fold the g32-group's scales: the weight E8M0 (per 32) and the activation f32 (per 128).
+                // Fold the g32-group's scales: weight E8M0 (per 32) and activation f32 (per 32 or 128).
                 const float sw = e8m0_to_f32((uint32_t)wsb[(size_t)wn * ws_ld + b * 4 + g32]);
-                r3d_moe::fold_scales(acc, blk, a_scale, sw, s_tok, r0, rs, re, as_ld, b, lane);
+                const int as_col = a_group32 ? (b * 4 + g32) : b;
+                r3d_moe::fold_scales(acc, blk, a_scale, sw, s_tok, r0, rs, re, as_ld, as_col, lane);
             }
+            group_barrier();
         }
 
         }
@@ -168,6 +166,9 @@ int r3d_rad_moe_gemm_mxfp4a8(const RadArgs* a, RadStream s)
     rc = r3d_moe_q_tabs(c, RAD_FP4E2M1, 4, RAD_E8M0, 8, c.N, c.K / 32, &tw);
     if (rc != RAD_OK) return rc;
     if ((tw.w[0].ld | tw.w[1].ld) & 1) return R3D_NO(RAD_E_STRIDE);   // whole bytes a row
+    const long long a_group = r3d_geti_or(a, "a_group", 128);
+    if (a_group != 32 && a_group != 128) return R3D_NO(RAD_E_UNSUPPORTED);
+    const int a_group32 = (a_group == 32) ? 1 : 0;
     const int a_ld = (int)c.a->stride[0], as_ld = (int)c.a_scale->stride[0];
     const int y_ld = (int)c.y->stride[0];
 
@@ -175,7 +176,7 @@ int r3d_rad_moe_gemm_mxfp4a8(const RadArgs* a, RadStream s)
     moe_mx_kernel<<<grid, blk, 0, (hipStream_t)s>>>(
         (const uint8_t*)r3d_p(c.a), (const float*)r3d_p(c.a_scale), (const int32_t*)r3d_p(c.sorted),
         (const int32_t*)r3d_p(c.off), tw, (uint16_t*)r3d_wp(c.y), (int)c.T, (int)c.N, (int)c.K,
-        a_ld, as_ld, y_ld, (int)c.n_expert, (int)c.top_k, c.a_sorted);
+        a_ld, as_ld, y_ld, (int)c.n_expert, (int)c.top_k, c.a_sorted, a_group32);
     return hipGetLastError() == hipSuccess ? RAD_OK : R3D_NO(RAD_E_DEVICE);
 }
 
