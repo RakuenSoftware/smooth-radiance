@@ -192,21 +192,45 @@ __global__ __launch_bounds__(kThreads) void qsa_score_kernel(
                     for (int j = 0; j < VPL; ++j) d = fmaf(qv[mi][h][j], kv[j], d);
                     dv[h] = d;
                 }
+                if constexpr (HEADS == 4) {
+                    /* Bit-exact 4-head scatter reduction (Strata QSA_ROWS): pair (0,2)/(1,3)
+                     * across xor-16, pair (0,1)/(2,3) across xor-8, then reduce one head per
+                     * 8-lane group (6 reduction shuffles + 3 gather shuffles instead of 20). */
+                    const bool hi16 = (lane & 16) != 0;
+                    const bool hi8  = (lane & 8) != 0;
+                    const float t0 = halo_pick(hi16, dv[2], dv[0])
+                                   + swap16(halo_pick(hi16, dv[0], dv[2]));
+                    const float t1 = halo_pick(hi16, dv[3], dv[1])
+                                   + swap16(halo_pick(hi16, dv[1], dv[3]));
+                    const float pval = halo_pick(hi8, t1, t0);
+                    const float qval = halo_pick(hi8, t0, t1);
+                    float v = pval + __builtin_bit_cast(float,
+                        __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, qval), 0x168, 0xF, 0xF, true));
+                    v = halo_dpp_xor_add<0x164>(v);
+                    v = halo_dpp_xor_add<0x162>(v);
+                    v = halo_dpp_xor_add<0x161>(v);
+                    const float r  = fmaxf(v, 0.0f);
+                    const float r1 = __shfl(r, 8, 32);
+                    const float r2 = __shfl(r, 16, 32);
+                    const float r3 = __shfl(r, 24, 32);
+                    if (lane == 0) out[(size_t)(m + mi) * out_ld + b] = (((r + r1) + r2) + r3) * inv;
+                } else {
 #pragma unroll
-                for (int h = 0; h < HEADS; ++h) dv[h] += swap16(dv[h]);       /* xor 16 */
+                    for (int h = 0; h < HEADS; ++h) dv[h] += swap16(dv[h]);       /* xor 16 */
 #pragma unroll
-                for (int h = 0; h < HEADS; ++h) dv[h] = halo_dpp_xor_add<0x168>(dv[h]);   /* xor 8 */
+                    for (int h = 0; h < HEADS; ++h) dv[h] = halo_dpp_xor_add<0x168>(dv[h]);   /* xor 8 */
 #pragma unroll
-                for (int h = 0; h < HEADS; ++h) dv[h] = halo_dpp_xor_add<0x164>(dv[h]);   /* xor 4 */
+                    for (int h = 0; h < HEADS; ++h) dv[h] = halo_dpp_xor_add<0x164>(dv[h]);   /* xor 4 */
 #pragma unroll
-                for (int h = 0; h < HEADS; ++h) dv[h] = halo_dpp_xor_add<0x162>(dv[h]);   /* xor 2 */
+                    for (int h = 0; h < HEADS; ++h) dv[h] = halo_dpp_xor_add<0x162>(dv[h]);   /* xor 2 */
 #pragma unroll
-                for (int h = 0; h < HEADS; ++h) dv[h] = halo_dpp_xor_add<0x161>(dv[h]);   /* xor 1 */
-                /* Every lane holds the full reduction; lane 0 stores. */
-                float s = 0.0f;
+                    for (int h = 0; h < HEADS; ++h) dv[h] = halo_dpp_xor_add<0x161>(dv[h]);   /* xor 1 */
+                    /* Every lane holds the full reduction; lane 0 stores. */
+                    float s = 0.0f;
 #pragma unroll
-                for (int h = 0; h < HEADS; ++h) s += fmaxf(dv[h], 0.0f);
-                if (lane == 0) out[(size_t)(m + mi) * out_ld + b] = s * inv;
+                    for (int h = 0; h < HEADS; ++h) s += fmaxf(dv[h], 0.0f);
+                    if (lane == 0) out[(size_t)(m + mi) * out_ld + b] = s * inv;
+                }
             }
         }
         m = mend;

@@ -24,6 +24,7 @@
 #include "device/device.h"
 #include "device/aql.h"
 #include "device/directio.h"
+#include "device/kfd_guard.h"
 #include "format/radfile.h"
 #include "format/rope_override.h"
 #include "format/share.h"
@@ -3968,6 +3969,13 @@ int Engine::start() {
                      r->device, humanb(got).c_str(), asked.c_str());
     }
     seal_base_weights();
+    /* On integrated gfx11 APUs (780M / Strix Point / Strix Halo), wait until the KFD queue
+     * eviction counter goes quiet after weight/arena loading before arming ready state. */
+    if (const kfd::SettleResult sr = kfd::settle_before_ready(); sr.why != kfd::SettleResult::NoCounter) {
+        RAD_INFO("kfd settle: %s after %.2f s (evicted_ms=%lld)",
+                 sr.why == kfd::SettleResult::Quiet ? "quiet" : "cap",
+                 sr.waited_s, (long long)sr.ms);
+    }
     /* Bringup done: everything this engine loads is loaded. From here the stuck-exit watchdog
      * treats a device that advances nothing as a hang; before here it treats it as a slow load
      * (device.h's dev_engine_ready). */

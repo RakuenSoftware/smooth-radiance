@@ -26,10 +26,193 @@
 #pragma once
 #include "ngram.h"
 
+#include <algorithm>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 namespace rad {
+
+/* Polynomial numeric-progression drafter (Strata suffix_drafter.cpp).
+ *
+ * Scans the trailing window (up to 400 tokens) of `seq` for alternating decimal-digit runs
+ * (single-digit tokens `digit0 .. digit0+9`) and repeating separator templates with column period
+ * `p` in [1..8]. Fits each numeric column to a degree 0..3 polynomial via backward differences,
+ * preserves fixed zero-padding widths, and drafts up to `max_k` upcoming tokens into `out`.
+ * Pure heuristic: every drafted token is verified against the target distribution. */
+inline int numeric_progression_draft(const TokenSeq& seq, int32_t digit0, int max_k, int32_t* out) {
+    const int64_t n = seq.size();
+    if (digit0 < 0 || n < 8 || max_k <= 0 || !out) return 0;
+    auto is_digit = [digit0](int32_t t) { return t >= digit0 && t < digit0 + 10; };
+
+    struct Seg { int64_t s, e; bool num; };
+    struct ColFit {
+        bool ok = false;
+        int deg = 0;
+        int at = -1;
+        long long tab[4] = { 0, 0, 0, 0 };
+        long long advance() {
+            for (int k = deg - 1; k >= 0; --k) tab[k] += tab[k + 1];
+            return tab[0];
+        }
+    };
+    auto fit_column = [](const std::vector<long long>& v, ColFit& f) -> bool {
+        const int t = (int)v.size();
+        if (t < 3 || t > 8) return false;
+        long long lvl[4][8];
+        int len[4];
+        for (int i = 0; i < t; ++i) lvl[0][i] = v[(size_t)i];
+        len[0] = t;
+        for (int k = 1; k < 4; ++k) {
+            len[k] = std::max(0, len[k - 1] - 1);
+            for (int i = 0; i < len[k]; ++i) lvl[k][i] = lvl[k - 1][i + 1] - lvl[k - 1][i];
+        }
+        for (int deg = 0; deg < 4; ++deg) {
+            const int need = (deg == 0) ? 3 : (deg + 2);
+            if (t < need || len[deg] < 2) continue;
+            bool constant = true;
+            for (int i = 1; i < len[deg]; ++i) constant = constant && (lvl[deg][i] == lvl[deg][0]);
+            if (!constant) continue;
+            f.ok = true;
+            f.deg = deg;
+            for (int k = 0; k <= deg; ++k) f.tab[k] = lvl[k][len[k] - 1];
+            return true;
+        }
+        return false;
+    };
+
+    const int64_t W = std::min<int64_t>(n, 400);
+    std::vector<Seg> segs;
+    segs.reserve(96);
+    for (int64_t i = n - W; i < n; ) {
+        const bool d = is_digit(seq[i]);
+        int64_t j = i + 1;
+        while (j < n && is_digit(seq[j]) == d) ++j;
+        segs.push_back({ i, j, d });
+        i = j;
+    }
+    if (segs.size() > 1) segs.erase(segs.begin());   /* drop possibly clipped leading segment */
+
+    std::vector<int> ns;
+    for (size_t k = 0; k < segs.size(); ++k)
+        if (segs[k].num) ns.push_back((int)k);
+    const int m = (int)ns.size();
+    if (m < 4) return 0;
+
+    const bool ends_num = segs.back().num;
+    const int kn = ends_num ? (m - 1) : m;
+    std::vector<long long> val((size_t)kn, -1);
+    for (int i = 0; i < kn; ++i) {
+        const Seg& g = segs[(size_t)ns[(size_t)i]];
+        if (g.e - g.s > 12) continue;
+        long long x = 0;
+        for (int64_t j = g.s; j < g.e; ++j) x = x * 10 + (seq[j] - digit0);
+        val[(size_t)i] = x;
+    }
+
+    auto sep_len = [&](int i) { const Seg& g = segs[(size_t)(ns[(size_t)i] + 1)]; return (int)(g.e - g.s); };
+    auto sep_tok = [&](int i, int j) { return seq[segs[(size_t)(ns[(size_t)i] + 1)].s + j]; };
+    auto sep_eq = [&](int a, int b) {
+        if (sep_len(a) != sep_len(b)) return false;
+        for (int j = 0; j < sep_len(a); ++j)
+            if (sep_tok(a, j) != sep_tok(b, j)) return false;
+        return true;
+    };
+
+    for (int p = 1; p <= 8; ++p) {
+        if (m < 3 * p + 1) break;
+        bool same = true;
+        for (int i = m - 1 - 2 * p; i <= m - 2 && same; ++i) same = sep_eq(i, i - p);
+        if (!same) continue;
+
+        auto tsep = [&](int c) {
+            int j = m - 2;
+            while (j >= 0 && j % p != c) --j;
+            return j;
+        };
+        ColFit fits[8];
+        bool fitted[8] = {};
+        int pad_width[8] = {};
+        for (int c = 0; c < p; ++c) {
+            std::vector<long long> v;
+            int last = -1, col_w = -1;
+            bool same_w = true, has_lz = false;
+            for (int i = kn - 1; i >= 0 && (int)v.size() < 6; --i) {
+                if (i % p != c) continue;
+                if (val[(size_t)i] < 0) { v.clear(); break; }
+                if (last < 0) last = i;
+                const Seg& g = segs[(size_t)ns[(size_t)i]];
+                const int w = (int)(g.e - g.s);
+                if (col_w < 0) col_w = w;
+                else if (w != col_w) same_w = false;
+                if (w > 1 && seq[g.s] == digit0) has_lz = true;
+                v.push_back(val[(size_t)i]);
+            }
+            std::reverse(v.begin(), v.end());
+            if (last >= 0 && fit_column(v, fits[c])) {
+                fits[c].at = last;
+                fitted[c] = true;
+                if (same_w && has_lz && col_w >= 2) pad_width[c] = col_w;
+            }
+        }
+        auto fmt_num = [&](int c, long long x) {
+            std::string d = std::to_string(x);
+            if (pad_width[c] > (int)d.size())
+                d.insert(d.begin(), (size_t)(pad_width[c] - (int)d.size()), '0');
+            return d;
+        };
+        auto number_at = [&](int idx, long long& x) {
+            const int c = idx % p;
+            if (!fitted[c]) return false;
+            ColFit& f = fits[c];
+            while (f.at < idx) { x = f.advance(); f.at += p; }
+            return x >= 0;
+        };
+
+        std::vector<int32_t> toks;
+        int idx = m - 1;
+        if (ends_num) {
+            long long x = 0;
+            if (!number_at(idx, x)) continue;
+            const std::string d = fmt_num(idx % p, x);
+            const Seg& g = segs.back();
+            const int lp = (int)(g.e - g.s);
+            if ((int)d.size() < lp) continue;
+            bool pre = true;
+            for (int j = 0; j < lp && pre; ++j) pre = (d[(size_t)j] - '0') == (seq[g.s + j] - digit0);
+            if (!pre) continue;
+            for (size_t j = (size_t)lp; j < d.size(); ++j) toks.push_back(digit0 + (d[j] - '0'));
+            const int t = tsep(idx % p);
+            if (t < 0) continue;
+            for (int j = 0; j < sep_len(t); ++j) toks.push_back(sep_tok(t, j));
+        } else {
+            const int t = tsep(idx % p);
+            if (t < 0) continue;
+            const Seg& g = segs.back();
+            const int lp = (int)(g.e - g.s);
+            if (lp > sep_len(t)) continue;
+            bool pre = true;
+            for (int j = 0; j < lp && pre; ++j) pre = (seq[g.s + j] == sep_tok(t, j));
+            if (!pre) continue;
+            for (int j = lp; j < sep_len(t); ++j) toks.push_back(sep_tok(t, j));
+        }
+        while ((int)toks.size() < max_k) {
+            ++idx;
+            long long x = 0;
+            if (!number_at(idx, x)) break;
+            const std::string d = fmt_num(idx % p, x);
+            for (char ch : d) toks.push_back(digit0 + (ch - '0'));
+            const int t = tsep(idx % p);
+            if (t < 0) break;
+            for (int j = 0; j < sep_len(t); ++j) toks.push_back(sep_tok(t, j));
+        }
+        const int k = std::min<int>(max_k, (int)toks.size());
+        if (k <= 0) continue;
+        for (int i = 0; i < k; ++i) out[i] = toks[(size_t)i];
+        return k;
+    }
+    return 0;
+}
 
 class SuffixIndex {
 public:
@@ -56,9 +239,10 @@ public:
 
     /* The proposal for `seq`: at most `max_rows` tokens into `out` (the index is brought up to the
      * sequence first). n == 0 when the last `min_match` tokens did not occur before, or the first
-     * token's own score is under `min_score`. 1 <= min_match <= kMaxK. */
+     * token's own score is under `min_score`. When `digit0 >= 0` and exact suffix matching yields
+     * no proposal, falls back to `numeric_progression_draft`. 1 <= min_match <= kMaxK. */
     Out propose(const TokenSeq& seq, uint64_t owner, int min_match, int max_rows, float min_score,
-                int32_t* out) {
+                int32_t* out, int32_t digit0 = -1) {
         Out r;
         if (min_match < 1 || min_match > kMaxK || max_rows < 1 || seq.size() <= min_match) return r;
         if (ix_.owner() != owner || k_ != min_match) { reset(owner); k_ = min_match; }
@@ -67,23 +251,34 @@ public:
         index_to(seq, L);
         int match = 0;
         const int n = ix_.propose(seq, min_match, min_match + kExtra, max_rows, out, &match, 64);
-        if (n <= 0) return r;
-        /* Score the chain: the context moves forward over the proposal's own tokens. */
-        int32_t win[kMaxK];
-        for (int i = 0; i < k_; ++i) win[i] = seq[L - k_ + i];
-        float d = 1.0f, sum = 0.0f;
         int m = 0;
-        for (; m < n; ++m) {
-            const uint64_t h = hash_ctx(win, k_);
-            const uint32_t a = followed_.get(h);
-            const uint32_t b = follow_.get(mix(h, (uint64_t)(uint32_t)out[m]));
-            if (a == 0 || b == 0) break;                   /* a path the history never took */
-            const float c = (float)b / (float)a;
-            if (d * c < min_score) break;
-            d *= c;
-            sum += d;
-            for (int i = 0; i + 1 < k_; ++i) win[i] = win[i + 1];
-            win[k_ - 1] = out[m];
+        float d = 1.0f, sum = 0.0f;
+        if (n > 0) {
+            /* Score the chain: the context moves forward over the proposal's own tokens. */
+            int32_t win[kMaxK];
+            for (int i = 0; i < k_; ++i) win[i] = seq[L - k_ + i];
+            for (; m < n; ++m) {
+                const uint64_t h = hash_ctx(win, k_);
+                const uint32_t a = followed_.get(h);
+                const uint32_t b = follow_.get(mix(h, (uint64_t)(uint32_t)out[m]));
+                if (a == 0 || b == 0) break;                   /* a path the history never took */
+                const float c = (float)b / (float)a;
+                if (d * c < min_score) break;
+                d *= c;
+                sum += d;
+                for (int i = 0; i + 1 < k_; ++i) win[i] = win[i + 1];
+                win[k_ - 1] = out[m];
+            }
+        }
+        if (m == 0 && digit0 >= 0) {
+            const int nk = numeric_progression_draft(seq, digit0, max_rows, out);
+            if (nk > 0) {
+                r.n = nk;
+                r.match = min_match + kExtra;
+                r.score = 0.90f;
+                r.expect = (float)nk * 0.90f;
+                return r;
+            }
         }
         r.n = m;
         r.match = match;

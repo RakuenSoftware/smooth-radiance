@@ -3,6 +3,7 @@
  */
 #include "engine.h"
 #include "device/device.h"
+#include "device/kfd_guard.h"
 #include "fleet/config.h"
 #include "fleet/fleet.h"
 #include "hf_model.h"
@@ -26,6 +27,7 @@ int refuse_flags(int argc, char** argv) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    rad::kfd::apply_early_env();
     std::string path;
     bool check = false;
     for (int i = 1; i < argc; ++i) {
