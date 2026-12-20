@@ -20,6 +20,7 @@
 #include "rad_internal.h"
 #include "diag/trace_ring.h"
 #include "sample/thinking_control.h"
+#include "server/responses_store.h"
 #include "text/tokenizer.h"
 
 #include "util/json.h"
@@ -736,6 +737,57 @@ HttpResponse Server::handle_trace(const HttpRequest& req) {
     }
     metrics_.observe_http(200);
     return HttpResponse::json_body(200, ring.dump_perfetto_json());
+}
+
+/* ================================================================== /v1/responses/:id */
+/* Stateful OpenAI Responses Store endpoints (GET, GET input_items, DELETE). */
+HttpResponse Server::handle_response_get(const HttpRequest& req) {
+    const std::string id = req.param("id");
+    StoredResponse rec;
+    if (id.empty() || !OpenAIResponsesStore::instance().get(id, &rec)) {
+        metrics_.observe_http(404);
+        return error_response(err_not_found("response", id), req.peer);
+    }
+    metrics_.observe_http(200);
+    return HttpResponse::json_body(200, rec.response_json);
+}
+
+HttpResponse Server::handle_response_input_items(const HttpRequest& req) {
+    const std::string id = req.param("id");
+    std::vector<ResponseItem> items;
+    if (id.empty() || !OpenAIResponsesStore::instance().get_full_items(id, items)) {
+        metrics_.observe_http(404);
+        return error_response(err_not_found("response", id), req.peer);
+    }
+    json arr = json::array();
+    for (const auto& it : items) {
+        json o;
+        o["type"] = it.type;
+        if (!it.role.empty()) o["role"] = it.role;
+        if (!it.call_id.empty()) o["call_id"] = it.call_id;
+        if (!it.name.empty()) o["name"] = it.name;
+        o["content"] = it.content;
+        arr.push_back(std::move(o));
+    }
+    json resp;
+    resp["object"] = "list";
+    resp["data"] = std::move(arr);
+    metrics_.observe_http(200);
+    return HttpResponse::json_body(200, json_dump(resp));
+}
+
+HttpResponse Server::handle_response_delete(const HttpRequest& req) {
+    const std::string id = req.param("id");
+    if (id.empty() || !OpenAIResponsesStore::instance().erase(id)) {
+        metrics_.observe_http(404);
+        return error_response(err_not_found("response", id), req.peer);
+    }
+    json resp;
+    resp["id"] = id;
+    resp["object"] = "response.deleted";
+    resp["deleted"] = true;
+    metrics_.observe_http(200);
+    return HttpResponse::json_body(200, json_dump(resp));
 }
 
 HttpResponse Server::handle_max_in_flight(const HttpRequest& req) {

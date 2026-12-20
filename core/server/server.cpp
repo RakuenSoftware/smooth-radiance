@@ -238,6 +238,9 @@ void Server::register_routes() {
     };
     router_.post("/v1/responses/input_tokens", responses_tokens);
     router_.post("/responses/input_tokens", responses_tokens);
+    router_.get ("/v1/responses/:id",             [this](const HttpRequest& q) { return handle_response_get(q); });
+    router_.get ("/v1/responses/:id/input_items", [this](const HttpRequest& q) { return handle_response_input_items(q); });
+    router_.add ("DELETE", "/v1/responses/:id",   [this](const HttpRequest& q) { return handle_response_delete(q); });
 
     router_.get ("/metrics",             [this](const HttpRequest& q) { return handle_metrics(q); });
     router_.get ("/health",              [this](const HttpRequest& q) { return handle_health(q); });
