@@ -82,6 +82,7 @@
 #include "../rad_core.h"
 #include "grammar.h"
 #include "host_ref.h"
+#include "thinking_control.h"
 #include "vocab_view.h"
 
 #include <memory>
@@ -268,9 +269,14 @@ private:
         std::unique_ptr<GrammarBackend> grammar;
         DryBreakers                     dry;
         /* Reasoning-block state over `output[0, think_seen)`. build_step advances it over the
-         * newly committed tokens only. Read only when the request carries a thinking budget. */
+         * newly committed tokens only. Tracked whenever reasoning span is known (for thinking
+         * budgets, live /v1/answer_now aborts, and repeat loop guard). */
         ReasoningCount                  think;
         size_t                          think_seen = 0;
+        ThinkingLoopGuard               think_loop;
+        bool                            think_aborted = false;
+        std::string                     answer_now_key;
+        std::string                     session_label;
         /* SamplingParams::grammar_after_reasoning: the reasoning block over the tokens the grammar
          * was offered, kept beside it by accept_token, and the span it is read by. */
         bool                            gate = false;

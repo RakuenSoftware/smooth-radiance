@@ -15,6 +15,7 @@
  */
 #include "engine_priv.h"
 
+#include "mm/media_cache.h"
 #include "mm/processor.h"
 
 #include <chrono>
@@ -103,6 +104,32 @@ int Engine::run_encodes() {
             s.encodes_done(items, patches, wall_s);
         }
     } run_end{sched_, n_items, n_patches, t0};
+
+    /* Content-addressed MediaPreprocessCache lookup (media_cache.h): satisfy repeated multi-turn
+     * VLM images/audio from host LRU cache in O(1) without re-running the GPU vision tower. */
+    auto make_mm_key = [](const mm::Item& it) {
+        mm::MediaCacheKey k{};
+        uint64_t raw[4] = {
+            it.key_hi, it.key_lo,
+            ((uint64_t)(uint32_t)it.grid_t << 32) | (uint64_t)(uint32_t)it.grid_h,
+            (uint64_t)(uint32_t)it.grid_w,
+        };
+        std::memcpy(k.digest.bytes.data(), raw, 32);
+        k.modality = (uint32_t)it.kind;
+        k.profile  = (uint32_t)it.row_tokens.size();
+        return k;
+    };
+    for (auto& ip : items) {
+        if (ip->encoded || (ip->key_hi == 0 && ip->key_lo == 0)) continue;
+        if (auto hit = mm::MediaPreprocessCache::instance().lookup(make_mm_key(*ip))) {
+            ip->embd = hit->bf16_patches;
+            ip->seg_done = ip->n_seg;
+            ip->encoded = true;
+            ip->pixels.clear();
+            ip->pixels.shrink_to_fit();
+            ++n_items;
+        }
+    }
 
     /* Pick the encoder of the first unencoded item and run at most one pass so concurrent decode
      * sequences are not stalled across a multi-item or multi-segment backlog. */
@@ -436,6 +463,14 @@ int Engine::run_encodes() {
                 it.encoded = true;
                 it.pixels.clear();
                 it.pixels.shrink_to_fit();
+                if ((it.key_hi != 0 || it.key_lo != 0) && !it.embd.empty()) {
+                    auto payload = std::make_shared<mm::CachedMediaPayload>();
+                    payload->bf16_patches = it.embd;
+                    payload->grid_t = it.grid_t;
+                    payload->grid_h = it.grid_h;
+                    payload->grid_w = it.grid_w;
+                    mm::MediaPreprocessCache::instance().put(make_mm_key(it), std::move(payload));
+                }
                 ++n_items;
                 if (dump_dir && *dump_dir) dump(it, ".bf16", it.embd.data(), it.embd.size());
             }

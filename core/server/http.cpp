@@ -1,4 +1,5 @@
 #include "http.h"
+#include "socket_hardening.h"
 #include "rad_internal.h"
 #include "text/tokenizer.h"
 
@@ -710,8 +711,14 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
     svr.set_payload_max_length(o.max_body_bytes);
     /* Streamed replies are one small write per token; Nagle would hold a chunk (the final one
      * included) for a delayed ACK, which is latency on every token for no throughput gain at
-     * these write sizes. */
+     * these write sizes. Apply Linux TCP keepalive + TCP_USER_TIMEOUT so dead/dropped NAT/Wi-Fi
+     * peers free GPU decode slots within seconds. */
     svr.set_tcp_nodelay(true);
+    svr.set_socket_options([](socket_t sock) {
+        int yes = 1;
+        ::setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&yes), sizeof(yes));
+        (void)apply_tcp_keepalive((int)sock);
+    });
 
     const int nt = idle_workers(o.n_threads);
     const size_t most = (size_t)std::max<int64_t>(o.max_threads, nt);

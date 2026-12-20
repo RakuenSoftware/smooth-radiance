@@ -2,6 +2,7 @@
 #include "http.h"
 #include "json_partial.h"
 #include "rad_internal.h"
+#include "responses_store.h"
 #include "util/json.h"
 
 #include <algorithm>
@@ -113,11 +114,23 @@ int responses_to_chat(const std::string& body, const OaiLimits& lim, std::string
                       std::map<std::string, std::pair<std::string, std::string>>* ns) {
     json b;
     RAD_TRY(parse_request_object(body, lim, &b, err));
+    std::string prev_id;
+    std::vector<ResponseItem> prev_items;
     auto prev = b.find("previous_response_id");
     if (prev != b.end() && prev->is_string() && !prev->get<std::string>().empty()) {
-        *err = err_unsupported("previous_response_id", "responses are not stored on this server; "
-                               "send the conversation as `input`");
-        return RAD_E_UNSUPPORTED;
+        prev_id = prev->get<std::string>();
+        std::vector<ResponseItem> raw_prev;
+        if (!OpenAIResponsesStore::instance().get_full_items(prev_id, raw_prev)) {
+            *err = err_not_found("previous_response_id",
+                                 "no stored response found for id \"" + prev_id + "\"");
+            return RAD_E_NOTFOUND;
+        }
+        std::string norm_err;
+        if (!normalize_call_graph(raw_prev, prev_items, &norm_err)) {
+            *err = err_bad("previous_response_id",
+                           norm_err.empty() ? "invalid stored tool call graph" : norm_err);
+            return RAD_E_INVAL;
+        }
     }
     /* Refused rather than computed and dropped: several choices (a response is one reply), and
      * logprobs, which the Responses API reports per output_text part, a token split this server
@@ -159,6 +172,35 @@ int responses_to_chat(const std::string& body, const OaiLimits& lim, std::string
     json msgs = json::array();
     if (b.contains("instructions") && b.at("instructions").is_string())
         msgs.push_back(json{ { "role", "system" }, { "content", b.at("instructions") } });
+    /* Prepend normalized history from previous_response_id (if any) and resolve preserve_thinking. */
+    if (!prev_id.empty()) {
+        int explicit_pt = -1;
+        auto pt_it = b.find("preserve_thinking");
+        if (pt_it != b.end() && pt_it->is_boolean()) explicit_pt = pt_it->get<bool>() ? 1 : 0;
+        bool eff_pt = false, sem_change = false;
+        if (OpenAIResponsesStore::instance().resolve_thinking_flag(prev_id, explicit_pt, &eff_pt,
+                                                                   &sem_change)) {
+            if (explicit_pt < 0 && eff_pt) o["preserve_thinking"] = true;
+            if (sem_change) o["preserve_thinking"] = eff_pt;
+        }
+        for (const ResponseItem& it : prev_items) {
+            if (it.type == "message") {
+                msgs.push_back(json{ { "role", it.role.empty() ? "user" : it.role },
+                                     { "content", it.content } });
+            } else if (it.type == "function_call") {
+                msgs.push_back(json{ { "role", "assistant" }, { "content", nullptr },
+                                     { "tool_calls", json::array({ json{
+                                         { "id", it.call_id }, { "type", "function" },
+                                         { "function", { { "name", it.name }, { "arguments", it.content } } } } }) } });
+            } else if (it.type == "function_call_output") {
+                msgs.push_back(json{ { "role", "tool" }, { "tool_call_id", it.call_id },
+                                     { "content", it.content } });
+            } else if (it.type == "reasoning") {
+                msgs.push_back(json{ { "role", "assistant" }, { "content", "" },
+                                     { "reasoning_content", it.content } });
+            }
+        }
+    }
 
     auto in = b.find("input");
     if (in == b.end()) { *err = err_bad("input", "is required"); return RAD_E_INVAL; }
@@ -348,10 +390,48 @@ int responses_to_chat(const std::string& body, const OaiLimits& lim, std::string
                                 !member_str(*tc, "namespace", "tool_choice.namespace", &space, err)))
             return RAD_E_INVAL;
         if (!space.empty()) name = space + "__" + name;
-        if (!tc->is_object()) o["tool_choice"] = *tc;
-        else if (type == "function")
+        if (!tc->is_object()) {
+            o["tool_choice"] = *tc;
+        } else if (type == "allowed_tools") {
+            /* Responses API allowed_tools (Basalt docs/configuration/index.md:107-111):
+             * filters offered tools to the named subset and applies `mode` ("auto"|"required"). */
+            std::string mode = "auto";
+            if (!member_str(*tc, "mode", "tool_choice.mode", &mode, err)) return RAD_E_INVAL;
+            if (mode != "auto" && mode != "required") {
+                *err = err_bad("tool_choice.mode", "expected \"auto\" or \"required\"");
+                return RAD_E_INVAL;
+            }
+            auto allowed_it = tc->find("tools");
+            if (allowed_it == tc->end() || !allowed_it->is_array()) {
+                *err = err_bad("tool_choice.tools", "expected an array of allowed tools");
+                return RAD_E_INVAL;
+            }
+            std::set<std::string> allow_set;
+            for (const json& at : *allowed_it) {
+                std::string aname, aspace;
+                if (!member_str(at, "name", "tool_choice.tools[].name", &aname, err) ||
+                    !member_str(at, "namespace", "tool_choice.tools[].namespace", &aspace, err))
+                    return RAD_E_INVAL;
+                if (!aname.empty())
+                    allow_set.insert(aspace.empty() ? aname : aspace + "__" + aname);
+            }
+            if (o.contains("tools") && o["tools"].is_array()) {
+                json filtered = json::array();
+                for (const json& ft : o["tools"]) {
+                    const std::string fn = ft.contains("function") && ft["function"].contains("name") &&
+                                                   ft["function"]["name"].is_string()
+                                               ? ft["function"]["name"].get<std::string>()
+                                               : std::string();
+                    if (allow_set.count(fn)) filtered.push_back(ft);
+                }
+                o["tools"] = std::move(filtered);
+            }
+            o["tool_choice"] = mode;
+        } else if (type == "function") {
             o["tool_choice"] = json{ { "type", "function" }, { "function", { { "name", name } } } };
-        else o["tool_choice"] = type;
+        } else {
+            o["tool_choice"] = type;
+        }
     }
     if (b.contains("max_output_tokens")) o["max_tokens"] = b.at("max_output_tokens");
     auto re = b.find("reasoning");
@@ -386,8 +466,9 @@ int responses_to_chat(const std::string& body, const OaiLimits& lim, std::string
     e["reasoning"] = b.contains("reasoning") ? b.at("reasoning")
                                              : json{ { "effort", nullptr }, { "summary", nullptr } };
     e["metadata"] = b.contains("metadata") ? b.at("metadata") : json::object();
-    e["previous_response_id"] = nullptr;
-    e["store"] = false;
+    const bool do_store = !b.contains("store") || !b.at("store").is_boolean() || b.at("store").get<bool>();
+    e["previous_response_id"] = prev_id.empty() ? json(nullptr) : json(prev_id);
+    e["store"] = do_store;
     e["truncation"] = "disabled";
     if (echo) *echo = e.dump();
     return RAD_OK;

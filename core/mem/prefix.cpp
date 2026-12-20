@@ -2,6 +2,8 @@
 #include "mem/prefix.h"
 
 #include "mem/kvtier.h"
+#include "mem/prefix_respell.h"
+#include "sample/vocab_view.h"
 
 #include <algorithm>
 #include <cstring>
@@ -620,6 +622,13 @@ int PrefixCache::insert(uint64_t session,
     }
     /* Deepest first, as in lookup: the first block ends most recent. */
     for (int64_t b = n_full - 1; b >= 0; --b) touch(*entries[(size_t)b], now);
+    /* Retain a small rolling set of recently published token chains for byte-level prefix
+     * respelling (prefix_respell.h) when a client echoes text with a 1-byte BPE boundary shift. */
+    if (mm.empty() && n_full > 0 && n_full * block_size_ <= 131072) {
+        const size_t keep_n = (size_t)(n_full * block_size_);
+        if (recent_chains_.size() >= 16) recent_chains_.pop_front();
+        recent_chains_.emplace_back(tokens.begin(), tokens.begin() + (std::ptrdiff_t)keep_n);
+    }
 
     /* The tiers learn the chain only here: insert() is the one call that knows a chain was
      * completed, and the only place every entry's block ids are in hand.
@@ -710,6 +719,40 @@ int64_t PrefixCache::import_entries(const std::vector<int32_t>& tokens,
     /* Deepest first, as a publish leaves a chain: its first block ends most recent. */
     for (size_t i = made.size(); i-- > 0;) touch(*made[i], now);
     return took;
+}
+
+bool PrefixCache::respell_prompt(std::vector<int32_t>* tokens,
+                                 const std::vector<MMContentKey>& mm,
+                                 int64_t max_ctx) const {
+    if (!enabled_ || !vocab_ || !tokens || tokens->empty() || !mm.empty() ||
+        recent_chains_.empty() || block_size_ <= 0)
+        return false;
+    const int64_t n_prompt = (int64_t)tokens->size();
+    RespellLimits lim{};
+    lim.max_ctx = max_ctx > 0 ? max_ctx : INT64_MAX;
+    lim.min_gain = block_size_;  /* only splice if respelling reclaims at least one full block */
+    auto piece_fn = [&](int32_t tok) -> std::string_view {
+        if (tok < 0 || tok >= vocab_->n_tokens() || vocab_->is_eog(tok)) return {};
+        return vocab_->token_piece(tok);
+    };
+    const std::vector<int32_t>* best_chain = nullptr;
+    RespellMatch best_m{};
+    for (auto it = recent_chains_.rbegin(); it != recent_chains_.rend(); ++it) {
+        const auto& held = *it;
+        if ((int64_t)held.size() < block_size_) continue;
+        lim.backed_cells = (int64_t)held.size();
+        const RespellMatch m = meet_held(held.data(), (int64_t)held.size(),
+                                         tokens->data(), n_prompt, lim, piece_fn);
+        if (m.ok() && m.held > best_m.held) {
+            best_m = m;
+            best_chain = &held;
+        }
+    }
+    if (!best_chain || !best_m.ok()) return false;
+    std::vector<int32_t> spliced = splice_held(best_chain->data(), tokens->data(), n_prompt, best_m);
+    if (spliced.empty()) return false;
+    *tokens = std::move(spliced);
+    return true;
 }
 
 int64_t PrefixCache::probe(const std::vector<int32_t>& tokens,

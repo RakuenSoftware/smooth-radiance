@@ -17,6 +17,8 @@
 #include "build/startup.h"
 #include "build/rad_build.h"
 #include "device/device.h"
+#include "device/kfd_guard.h"
+#include "diag/trace_ring.h"
 #include "format/radfile.h"
 #include "gen_config.h"
 #include "kvstream/bringup.h"
@@ -1122,17 +1124,27 @@ void Engine::drain_p2p_snaps() {
 }
 
 Engine::~Engine() {
-    export_pump_stop();
-    if (p2p_stream_sink_) p2p_stream_sink_->close();
-    {
-        std::lock_guard<std::mutex> lk(p2p_peers_mu_);
-        for (auto& pr : p2p_arena_wakes_)
-            if (auto a = pr.first.lock()) a->remove_wake(pr.second);
-        p2p_arena_wakes_.clear();
-    }
+    using clock = std::chrono::steady_clock;
+    const auto td_base = clock::now();
+    const rad::kfd::TeardownResult td = rad::kfd::teardown(
+        [&]() {
+            export_pump_stop();
+            if (p2p_stream_sink_) p2p_stream_sink_->close();
+            {
+                std::lock_guard<std::mutex> lk(p2p_peers_mu_);
+                for (auto& pr : p2p_arena_wakes_)
+                    if (auto a = pr.first.lock()) a->remove_wake(pr.second);
+                p2p_arena_wakes_.clear();
+            }
+        },
+        [&](int /*left_ms*/) { return producers_stopped(); },
+        [&](int /*left_ms*/) { return drain_streams() >= 0; },
+        [&]() {},
+        [&]() { return std::chrono::duration<double>(clock::now() - td_base).count(); },
+        rad::kfd::kExitBoundS);
     /* A destructor cannot retain ownership for a retry. Do not unwind through allocations
      * the device might still use: the established device-fault policy is a process restart. */
-    if (!producers_stopped() || drain_streams() < 0)
+    if (!td.released || !td.drained)
         fatal("model %s: refusing to free memory after a failed device fence; exiting for restart",
               cfg_.served_model_name.c_str());
     export_ev_pool_.clear();
@@ -1832,10 +1844,17 @@ int Engine::step_loop() {
         ahead = nullptr;
         /* Read before the step looks for work, so a request added after it found none still wakes
          * the idle wait below. */
+        const uint64_t t_step0 = rad_mono_ns();
         const uint64_t woke = issued ? 0 : sched_.wake_seq();
         int step_st = RAD_OK;
         if (issued) sched_.promote_next();
         else        b = sched_.step(&step_st);
+        if (b && rad::diag::TraceRing::instance().enabled()) {
+            const uint64_t t1 = rad_mono_ns();
+            rad::diag::TraceRing::instance().record(
+                0, "sched.step", t_step0, (uint32_t)((t1 - t_step0) / 1000u), 'X',
+                (uint64_t)b->n_tok);
+        }
         if (step_st < 0) return fail_loop(step_st);
         if (memory_fence_status() < 0) return fail_loop(memory_fence_status());
         if (!b) {
@@ -2249,7 +2268,31 @@ int Engine::step_loop() {
             res.first_row = so.first_row.data();
         }
         res.path = so.path.empty() ? nullptr : so.path.data();
+        const uint64_t t_commit0 = rad_mono_ns();
         st = sched_.commit(res);
+        if (rad::diag::TraceRing::instance().enabled()) {
+            const uint64_t t_commit1 = rad_mono_ns();
+            rad::diag::TraceRing::instance().record(
+                1, "sched.commit", t_commit0, (uint32_t)((t_commit1 - t_commit0) / 1000u), 'X',
+                (uint64_t)res.n_seq);
+            rad::diag::TraceRing::instance().record(
+                0, b->phase == RAD_PHASE_DECODE ? "step.decode" : "step.prefill",
+                t_step0, (uint32_t)((t_commit1 - t_step0) / 1000u), 'X', (uint64_t)b->n_tok);
+        }
+        {
+            static rad::diag::GapWarnings gap_warn;
+            const uint64_t t_now = rad_mono_ns();
+            const double total_ms = (double)(t_now - t_step0) * 1e-6;
+            if (b->phase == RAD_PHASE_DECODE && total_ms >= gap_warn.threshold_ms) {
+                rad::diag::GapBreakdown gb{};
+                gb.total_ms = total_ms;
+                gb.window_gpu_ms = (double)(t_commit0 - t_step0) * 1e-6;
+                gb.emit_ms = (double)(t_now - t_commit0) * 1e-6;
+                const auto cause = rad::diag::classify_decode_gap(gb);
+                if (gap_warn.should_emit(0, cause, t_now, total_ms))
+                    RAD_WARN("%s", rad::diag::GapWarnings::format_xgap(0, cause, gb).c_str());
+            }
+        }
         if (t_on) phase_mark(PH_COMMIT);
         if (st < 0) { RAD_ERR("commit: %s", rad_strerror(st)); return fail_loop(st); }
         /* With the ids read ahead of the drafter's passes, the commit streamed the tokens while
@@ -4316,6 +4359,10 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
     } else {
         RAD_TRY(sched_.init(ranks_[0]->program, cfg_, kv_iface_.get(), pc_iface_.get(), rio, &geo_));
         sched_.set_cvec_cast(&cvec_cast_);
+        if (vocab_view_) {
+            sched_.set_vocab(vocab_view_.get());
+            for (auto& rk : ranks_) rk->prefix.set_vocab(vocab_view_.get());
+        }
     }
     /* The smallest step the prefill stager overlaps. A chunk held back for other work
      * (--busy-prefill-chunk) stays at or above it; below it every routed layer reads its pooled

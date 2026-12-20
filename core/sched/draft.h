@@ -62,6 +62,8 @@
  */
 #pragma once
 #include "rad_core.h"
+#include "spec_p1_controller.h"
+#include "spec_planner.h"
 #include "step_cost.h"
 
 namespace rad {
@@ -281,6 +283,23 @@ public:
         return (d >= 0 && d <= RAD_SCHED_MAX_SPEC) ? by_depth_[d] : 0;
     }
 
+    /* Zero-probe speculative wake-up from ordinary-round target p_top1 (spec_p1_controller.h).
+     * When paused at D=0, observing high ordinary-round p_top1 shifts acceptance log-odds and
+     * signals instant wake-up without spending blind probe cycles. */
+    bool observe_ordinary_p1(float p_top1) {
+        p1_tracker_.observe_ordinary_round(p_top1);
+        const bool wake = p1_tracker_.predict_conditional_survival(0) >= 0.65f;
+        if (wake && zero_) {
+            zero_ = false;
+            zero_held_ = 0;
+            since_probe_ = 0;
+            backoff_k_ = 0;
+        }
+        return wake;
+    }
+    const spec::SpecP1Tracker& p1_tracker() const { return p1_tracker_; }
+    spec::ThermalCostLearner& thermal_cost() { return thermal_cost_; }
+
     /* One verify's outcome: `drafted` proposed, a prefix of `accepted` taken. Metrics only. */
     void observe(int drafted, int accepted);
 
@@ -364,6 +383,9 @@ private:
     void    start(DraftAdapt& s) const;
     /* The deepest draft whose chance of being emitted is at least kDraftMinChance. */
     int     stop_of(const float* a) const;
+
+    spec::SpecP1Tracker      p1_tracker_;
+    spec::ThermalCostLearner thermal_cost_;
 };
 
 }  /* namespace rad */

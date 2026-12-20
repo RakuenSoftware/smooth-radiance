@@ -1,6 +1,7 @@
 /* cputail_state.h -- the CPU tail's host state, held by the Ctx (Ctx::ct_). See cputail.h. */
 #pragma once
 #include "cputail.h"
+#include "cputail_balance.h"
 
 #include <algorithm>
 #include <atomic>
@@ -304,6 +305,9 @@ struct CtState {
     uint64_t last_log_ns = 0;
     bool     dynamic_split = false;
     CtSplitController split;
+    CtHybridTuner     hybrid_tuner;
+    uint64_t          last_expert_hint = 0;
+    size_t            last_expert_hint_bytes = 0;
 };
 
 /* One worker of the pool (cputail.cpp): `id` 0 waits for the mailbox and lays out the layer, all

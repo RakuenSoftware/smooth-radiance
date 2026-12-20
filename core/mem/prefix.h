@@ -46,6 +46,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <deque>
 #include <list>
 #include <map>
 #include <memory>
@@ -55,6 +56,8 @@
 #include <vector>
 
 namespace rad {
+
+class VocabView;
 
 class IdleTiers;
 
@@ -567,6 +570,11 @@ public:
     void set_eviction_policy(EvictionPolicy p) { eviction_ = p; }
     EvictionPolicy eviction_policy() const { return eviction_; }
 
+    /* Optional vocabulary view for byte-level prefix respelling (prefix_respell.h). */
+    void set_vocab(const VocabView* v) { vocab_ = v; }
+    bool respell_prompt(std::vector<int32_t>* tokens, const std::vector<MMContentKey>& mm,
+                        int64_t max_ctx) const;
+
     /* Basalt-style value score: ((1 + hits) / (1 + idle_hours)) * tokens / MiB.
      * Lower score = evicted first. */
     static double eviction_score(uint32_t hits, uint64_t idle_ns, int64_t tokens, int64_t bytes) {
@@ -773,6 +781,8 @@ private:
     mutable uint64_t clock_ = 0;
     std::unique_ptr<CheckpointPolicy> policy_;
     int64_t drafter_floor_ = 0;
+    const VocabView* vocab_ = nullptr;
+    std::deque<std::vector<int32_t>> recent_chains_;
     mutable Stats stats_;
     std::string report_;
 };

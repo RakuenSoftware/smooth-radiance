@@ -3,6 +3,7 @@
  */
 #include <vector>
 #include "ctx.h"
+#include "diag/trace_ring.h"
 #include "kvstream/bind.h"
 #include "kvstream/stage.h"
 #include "xp_state.h"
@@ -1645,8 +1646,15 @@ int Ctx::run_step(const RadBatch* b) {
     prof_n_      = 0;
     kvstream_enter(this, b);
     {
+        const uint64_t t_pass0 = rad::diag::TraceRing::instance().enabled() ? rad_mono_ns() : 0;
         const int rc = run_pass(b);
         if (rc < 0 && step_status_ >= 0) step_status_ = rc;
+        if (t_pass0 != 0) {
+            const uint64_t t_pass1 = rad_mono_ns();
+            rad::diag::TraceRing::instance().record(
+                2, "ctx.run_pass", t_pass0, (uint32_t)((t_pass1 - t_pass0) / 1000u), 'X',
+                (uint64_t)b->n_tok);
+        }
     }
 
     /* Join lane 1 back into lane 0 before the step ends when lane 1 has unjoined work or when the
