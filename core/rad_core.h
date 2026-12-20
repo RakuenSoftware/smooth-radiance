@@ -1361,6 +1361,12 @@ struct Config {
     /* --route-prior LAMBDA / --route-tail-skip R: opt-in lossy MoE routing under heavy spill. */
     double  route_prior = 0.0;
     int64_t route_tail_skip = 0;
+    double  route_tail_skip_thr = 0.08;
+    bool    route_tail_skip_renorm = false;
+    /* --prefill-itl-target-ms N: busy-aware ITL cap on prefill chunk size while decode runs (0=off). */
+    int64_t prefill_itl_target_ms = 0;
+    /* --exchange-rotate: zero-memcpy host staging buffer rotation for expert swaps. */
+    bool    exchange_rotate = false;
     /* --script-filter off|auto|ban-cjk|ban-latin: zero-cost-unhit script leakage guard. */
     std::string script_filter = "off";
     /* Thinking guardrails: separate thinking temperature (-1 = request temp), max fenced code

@@ -2,8 +2,11 @@
 #pragma once
 #include "cputail.h"
 
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <string>
 #include <thread>
@@ -11,8 +14,13 @@
 
 namespace rad {
 
-/* Online dynamic PCIe-vs-CPU expert split controller (Basalt-style bus_share_[regime]
- * with periodic 1-in-32 re-probing).
+/* Online dynamic PCIe-vs-CPU expert split controller:
+ *   1. Closed-form bandwidth balance (Strata PcieAuto, pcie_share_rule.hpp):
+ *        bus_share = clamp(round_0.05(link / (link + k(R) * R)), 0.10, ceiling)
+ *      where `link` is PCIe H2D bandwidth (GB/s), `R` is observed CPU-tail bandwidth (GB/s),
+ *      and `k(R)` ramps linearly from 0.8 (compute-bound pool <= 12 GB/s) to 1.85 (DRAM-contention
+ *      pool >= 30 GB/s). Avoids the CPU-only latency bias of pure hill-climbing.
+ *   2. Legacy 1-in-32 hill-climber (`observe(regime, layer_us)`), kept for direct step-time tests.
  *
  * `bus_share_[r]` in [0.0, 1.0] is the fraction of host-resident experts kept on the GPU
  * (transferred over PCIe, highest token multiplicity first) rather than offloaded to the
@@ -24,6 +32,9 @@ public:
     static constexpr int kProbePeriod = 32;
     static constexpr int kProbeWindow = 4;
     static constexpr float kStep = 0.10f;
+    static constexpr double kPcieCeilingDefault = 0.95;
+    static constexpr double kPcieFastLinkMinGbps = 20.0;
+    static constexpr double kPcieFastLinkRatio   = 0.75;
 
     CtSplitController() { reset(); }
 
@@ -37,9 +48,43 @@ public:
         }
     }
 
+    void configure_bw(double link_gbps, double ceiling = kPcieCeilingDefault,
+                      bool k_rule = true, bool fast_link = false) {
+        link_gbps_ = link_gbps > 0.0 ? link_gbps : 24.0;
+        ceiling_   = std::clamp(ceiling, 0.10, 1.0);
+        k_rule_    = k_rule;
+        fast_link_ = fast_link;
+    }
+
+    /* Strata PcieAuto pool-rate contention factor k(R): 1.85 at R >= 30 GB/s (RAM-BW contention
+     * with PCIe uploads), falling linearly to 0.8 at R <= 12 GB/s (compute-bound pool). */
+    static double pcie_pool_k(double pool_gbps, bool k_rule = true) {
+        if (!k_rule || pool_gbps >= 30.0) return 1.85;
+        if (pool_gbps <= 12.0) return 0.8;
+        return 0.8 + (pool_gbps - 12.0) / 18.0 * (1.85 - 0.8);
+    }
+
+    /* Closed-form PCIe share in [0.10, ceiling], rounded to 0.05 (or 1.0 under fast_link). */
+    static double pcie_share_for(double link_gbps, double pool_gbps,
+                                 double ceiling = kPcieCeilingDefault,
+                                 bool k_rule = true, bool fast_link = false) {
+        if (link_gbps <= 0.0) return 0.10;
+        if (fast_link && link_gbps >= kPcieFastLinkMinGbps &&
+            (pool_gbps <= 0.0 || link_gbps >= kPcieFastLinkRatio * pool_gbps))
+            return 1.0;
+        const double denom = link_gbps + pcie_pool_k(pool_gbps, k_rule) * std::max(0.0, pool_gbps);
+        const double raw = denom > 0.0 ? (link_gbps / denom) : 0.10;
+        return std::min(ceiling, std::max(0.10, std::round(raw * 20.0) / 20.0));
+    }
+
     float bus_share(int regime) const {
         if (regime < 0 || regime >= kRegimes) return 0.0f;
         return reg_[regime].share;
+    }
+
+    double pool_gbps(int regime) const {
+        if (regime < 0 || regime >= kRegimes) return 0.0;
+        return reg_[regime].ema_gbps;
     }
 
     uint32_t share_q16(int regime) const {
@@ -49,7 +94,22 @@ public:
         return (uint32_t)(s * 65536.0f + 0.5f);
     }
 
-    /* Observe one completed layer's wall time (microseconds) in `regime`.
+    /* Observe one completed layer's expert payload bytes and wall time (microseconds) in `regime`,
+     * updating the closed-form PcieAuto bus_share. Returns the updated Q16 bus_share. */
+    uint32_t observe_bw(int regime, uint64_t layer_bytes, double layer_us) {
+        if (regime < 0 || regime >= kRegimes || layer_bytes == 0 || layer_us <= 0.0)
+            return share_q16(regime);
+        Regime& g = reg_[regime];
+        /* bytes / (us * 1e3) == GB/s (decimal 10^9 B/s, matching Strata's PCIe probe). */
+        const double inst_gbps = (double)layer_bytes / (layer_us * 1e3);
+        if (!(inst_gbps > 0.0) || !std::isfinite(inst_gbps)) return share_q16(regime);
+        g.ema_gbps = (g.ema_gbps <= 0.0) ? inst_gbps : (0.85 * g.ema_gbps + 0.15 * inst_gbps);
+        ++g.obs;
+        g.share = (float)pcie_share_for(link_gbps_, g.ema_gbps, ceiling_, k_rule_, fast_link_);
+        return share_q16(regime);
+    }
+
+    /* Observe one completed layer's wall time (microseconds) in `regime` (hill-climber mode).
      * Returns the updated Q16 bus_share for `regime`. */
     uint32_t observe(int regime, double layer_us) {
         if (regime < 0 || regime >= kRegimes || layer_us <= 0.0) return 0u;
@@ -102,6 +162,7 @@ private:
         float    share = 0.0f;
         float    saved_share = 0.0f;
         double   ema_us = 0.0;
+        double   ema_gbps = 0.0;
         double   base_us = 0.0;
         double   probe_sum_us = 0.0;
         uint64_t obs = 0;
@@ -109,8 +170,36 @@ private:
         int      probe_n = 0;
         bool     probing = false;
     };
+    double link_gbps_ = 24.0;
+    double ceiling_   = kPcieCeilingDefault;
+    bool   k_rule_    = true;
+    bool   fast_link_ = false;
     Regime reg_[kRegimes];
 };
+
+/* Parse Linux cgroup v2 `cpu.max` ("<quota> <period>" or "max <period>") into effective whole
+ * CPUs (rounded down), or 0 when unlimited / unparseable. */
+inline int ct_parse_cgroup_cpu_max(const char* text) {
+    if (!text) return 0;
+    while (*text == ' ' || *text == '\t') ++text;
+    if (text[0] == 'm' && text[1] == 'a' && text[2] == 'x') return 0;
+    char* end1 = nullptr;
+    const long long quota = std::strtoll(text, &end1, 10);
+    if (!end1 || end1 == text || quota <= 0) return 0;
+    char* end2 = nullptr;
+    const long long period = std::strtoll(end1, &end2, 10);
+    if (!end2 || end2 == end1 || period <= 0) return 0;
+    const long long cpus = quota / period;
+    return cpus > 0 ? (int)std::min<long long>(cpus, 1024) : 1;
+}
+
+/* Clamp a default worker count to the container's CPU quota minus 1 (leaving 1 core for the
+ * main/AQL thread so spinning MWAITX workers never starve host dispatch, Strata 0.2.26). */
+inline int ct_clamp_threads_for_quota(int dflt_thr, int quota_cpus) {
+    if (quota_cpus <= 0) return std::max(1, dflt_thr);
+    const int cap = std::max(1, quota_cpus - 1);
+    return std::max(1, std::min(dflt_thr, cap));
+}
 
 /* A routed layer as the tail knows it: its class widths and whether its map is bound. */
 struct CtLayer {

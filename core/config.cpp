@@ -953,6 +953,22 @@ const std::vector<ConfigOpt>& config_opts() {
                 "opt-in lossy MoE routing: drop off-GPU experts ranked >= N\n"
                 "                                    (0 is off)",
                 &Config::route_tail_skip, 0, 64, "0 (off)"),
+        opt_prob("--route-tail-skip-thr", "W",
+                "weight threshold for --route-tail-skip: drop cold tail experts\n"
+                "                                    only when router weight <= W (default 0.08)",
+                &Config::route_tail_skip_thr, "a probability in [0, 1]"),
+        opt_bool("--route-tail-skip-renorm", "MODE",
+                "renormalize surviving router weights after --route-tail-skip\n"
+                "                                    (off or on, default off)",
+                &Config::route_tail_skip_renorm, "on", "off"),
+        opt_int_z("--prefill-itl-target-ms", "MS",
+                "busy-aware ITL cap: limit prefill chunks to ~MS ms while decode\n"
+                "                                    sequences are active (0 is off)",
+                &Config::prefill_itl_target_ms, 0, 10000, "0 (off)"),
+        opt_bool("--exchange-rotate", "MODE",
+                "zero-memcpy host exchange buffer rotation during expert swaps\n"
+                "                                    (off or on, default off)",
+                &Config::exchange_rotate, "on", "off"),
         opt_str_enum("--script-filter", "MODE",
                 "zero-cost-unhit script leakage guard: off (default), auto,\n"
                 "                                    ban-cjk, or ban-latin",

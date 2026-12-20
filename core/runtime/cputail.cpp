@@ -1112,20 +1112,22 @@ void ct_worker(CtState& x, int id) {
             ++x.n_layers;
             x.n_jobs_tot += (uint64_t)x.n_jobs;
             x.n_rows_tot += (uint64_t)x.n_tail;
+            uint64_t layer_bytes = 0;
             for (int j = 0; j < x.n_jobs; ++j) {
                 const int64_t fc = x.wq[x.jobs[j].cls & 1];
                 if (x.kind == kCtKindMxFp4Relu2)
-                    x.bytes_tot += (uint64_t)(2 * fc * n_embd) * 17 / 32;
+                    layer_bytes += (uint64_t)(2 * fc * n_embd) * 17 / 32;
                 else if (x.kind == kCtKindMxFp8Relu2)
-                    x.bytes_tot += (uint64_t)(2 * fc * n_embd) * 33 / 32;
+                    layer_bytes += (uint64_t)(2 * fc * n_embd) * 33 / 32;
                 else
-                    x.bytes_tot += (uint64_t)(2 * fc * n_embd + (int64_t)n_embd * fc) * 33 / 32;
+                    layer_bytes += (uint64_t)(2 * fc * n_embd + (int64_t)n_embd * fc) * 33 / 32;
             }
+            x.bytes_tot += layer_bytes;
             const double layer_us = (double)(t1 - t0) * 1e-3;
             x.busy_us += layer_us;
             if (x.dynamic_split && x.done) {
                 const int reg = ct_regime_for_rows(x.rows);
-                const uint32_t q16 = x.split.observe(reg, layer_us);
+                const uint32_t q16 = x.split.observe_bw(reg, layer_bytes, layer_us);
                 __atomic_store_n(&x.done[1 + reg], q16, __ATOMIC_RELAXED);
             }
             if (t1 - x.last_log_ns > 20000000000ull) {
@@ -1166,14 +1168,33 @@ void Ctx::ct_open(const uint64_t* lo, const uint64_t* hi, int n) {
     auto x = std::make_unique<CtState>();
     x->rank = rank_;
     const long ncpu_on = sysconf(_SC_NPROCESSORS_ONLN);
-    const int dflt_thr = (ncpu_on >= 64) ? 16 : (ncpu_on >= 32) ? 14 : 7;
+    int dflt_thr = (ncpu_on >= 64) ? 16 : (ncpu_on >= 32) ? 14 : 7;
+    /* Clamp default worker count to Linux cgroup v2 CPU quota (leaving 1 core for the main/AQL
+     * thread so spinning MWAITX workers never starve host dispatch under container quotas). */
+    {
+        int quota_cpus = 0;
+        if (FILE* f = std::fopen("/sys/fs/cgroup/cpu.max", "r")) {
+            char cbuf[128] = {};
+            const size_t got = std::fread(cbuf, 1, sizeof(cbuf) - 1, f);
+            cbuf[got] = '\0';
+            std::fclose(f);
+            quota_cpus = ct_parse_cgroup_cpu_max(cbuf);
+        }
+        if (quota_cpus > 0) dflt_thr = ct_clamp_threads_for_quota(dflt_thr, quota_cpus);
+    }
     x->nthr = std::clamp(env_int("RADIANCE_CPU_TAIL_THREADS", dflt_thr), 1, 32);
     x->cap = std::clamp(env_int("RADIANCE_CPU_TAIL_MAX", kCtMaxJobs), 0, kCtMaxJobs);
     const bool user_fixed_cap = std::getenv("RADIANCE_CPU_TAIL_MAX") != nullptr;
-    /* Default dynamic_split off: CtSplitController currently observes CPU-only layer_us rather
-     * than full GPU+CPU step wall time, which biases it to shed work to PCIe. Opt-in via
-     * RADIANCE_CPU_TAIL_DYNAMIC=1. */
+    /* Closed-form bandwidth split (Strata PcieAuto): opt-in via RADIANCE_CPU_TAIL_DYNAMIC=1. */
     x->dynamic_split = env_int("RADIANCE_CPU_TAIL_DYNAMIC", 0) != 0;
+    if (x->dynamic_split) {
+        const char* elink = std::getenv("RADIANCE_CPU_TAIL_LINK_GBPS");
+        const char* emax  = std::getenv("RADIANCE_CPU_TAIL_SHARE_MAX");
+        const double link_gbps = (elink && *elink) ? std::atof(elink) : 24.0;
+        const double share_max = (emax && *emax) ? std::atof(emax) : CtSplitController::kPcieCeilingDefault;
+        const bool fast_link   = env_int("RADIANCE_CPU_TAIL_FAST_LINK", 0) != 0;
+        x->split.configure_bw(link_gbps, share_max, true, fast_link);
+    }
     (void)user_fixed_cap;
     x->check = env_int("RADIANCE_CPU_TAIL_CHECK", 0) != 0;
     x->idle_ns = (uint64_t)std::max(1, env_int("RADIANCE_CPU_TAIL_IDLE_MS", 50)) * 1000000ull;
