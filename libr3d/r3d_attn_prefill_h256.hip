@@ -259,7 +259,9 @@ void r3dh_attn_prefill_kernel(const HaloArgs a)
     constexpr int VREGS   = (NTR + NWARPS - 1) / NWARPS;        // uint4 of raw V per thread
     constexpr float PSHIFT = D::SHIFT;
     constexpr float PGROW  = PV8 ? 8.0f : D::GROW;   // e4m3 max is 448 = 2^8.8
-    static_assert(!KWIDE || KPASS == 1, "the wide K fetch is one straight-line pass");
+    // The wide K fetch is one straight-line pass at 24 warps (KITEMS == NTHR). The narrow form
+    // (r3dh_prefill_narrow_nw) takes two, under the loops' i < KITEMS guard.
+    static_assert(!KWIDE || KPASS <= 2, "the wide K fetch takes at most two passes");
     static_assert(!K6 || I8 || KWIDE, "k6_v4 K is staged sixteen dims a thread");
 
     __shared__ __align__(16) uint16_t sK[TILE * KSTR];
