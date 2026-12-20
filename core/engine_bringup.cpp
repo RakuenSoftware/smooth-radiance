@@ -23,6 +23,7 @@
 #include "build/rad_build.h"
 #include "device/device.h"
 #include "device/split_gpu_guard.h"
+#include "device/topo.h"
 #include "device/aql.h"
 #include "device/directio.h"
 #include "device/kfd_guard.h"
@@ -3300,6 +3301,21 @@ int Engine::start() {
                 return RAD_E_DEVICE;
             }
         devs = cfg_.devices;
+    } else if (cfg_.tp >= 2 && devs.size() > 2) {
+        /* Order auto-selected multi-GPU cards by P2P + PCIe switch + NUMA locality so adjacent
+         * TP ranks share the fastest interconnect. */
+        const size_t nd = devs.size();
+        std::vector<std::string> paths(nd);
+        std::vector<int> numas(nd, -1);
+        std::vector<std::vector<int>> p2p(nd, std::vector<int>(nd, 0));
+        for (size_t i = 0; i < nd; ++i) {
+            const std::string bdf = dev_pci_address(devs[i]);
+            paths[i] = rad::topo::gpu_pcie_path(bdf);
+            numas[i] = rad::topo::gpu_numa_node(bdf);
+            for (size_t j = 0; j < nd; ++j)
+                if (i != j && dev_peer_access(devs[i], devs[j]) == 1) p2p[i][j] = 1;
+        }
+        devs = rad::topo::order_cards_by_topology(devs, paths, numas, p2p);
     }
     if ((int)devs.size() < cfg_.tp) {
         RAD_ERR("--tp %d needs %d devices of one GPU family; %zu are usable [%s]",

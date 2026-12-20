@@ -606,12 +606,16 @@ int     halo_rad_hc_write       (const RadArgs*, RadStream);
 
 /* -- all-reduce (halo_ar_entry.hip) -- */
 int  halo_rad_ar_init(const RadParam*, int, int rank, int world, void** out);
+int  halo_rad_ar_win_init(const RadParam*, int, int rank, int world, void** out);
 void halo_rad_ar_fini(void*);
 /* The same three inits with every rank's exchange buffers in pinned host memory, for the host
  * twins of the collective rows (halo_rows.cpp); launches and fini are shared. */
 int  halo_rad_ar_host_init(const RadParam*, int, int rank, int world, void** out);
+int  halo_rad_ar_win_host_init(const RadParam*, int, int rank, int world, void** out);
 int  halo_rad_ar_ln_host_init(const RadParam*, int, int rank, int world, void** out);
+int  halo_rad_ar_ln_win_host_init(const RadParam*, int, int rank, int world, void** out);
 int  halo_rad_ar_hc_wide_host_init(const RadParam*, int, int rank, int world, void** out);
+int  halo_rad_ar_hc_wide_win_host_init(const RadParam*, int, int rank, int world, void** out);
 int  halo_rad_ar_oneshot_2rank_exact(const RadArgs*, RadStream);
 int  halo_rad_ar_gather_2rank       (const RadArgs*, RadStream);
 /* The gather at a wide group's handshake (halo_ar_gather_Nrank.hip launches it). */
@@ -629,13 +633,18 @@ int  halo_rad_ar_twoshot_3rank_ti8  (const RadArgs*, RadStream);
 int  halo_rad_ar_twoshot_4rank_ti8  (const RadArgs*, RadStream);
 /* The fused all-reduce + norm shares the IPC set, so it shares init/fini. */
 int  halo_rad_ar_ln_init(const RadParam*, int, int rank, int world, void** out);
+int  halo_rad_ar_ln_win_init(const RadParam*, int, int rank, int world, void** out);
 int  halo_rad_ar_ln_had_quant_i8(const RadArgs*, RadStream);
 int  halo_rad_ar_rmsnorm_quant_fp8(const RadArgs*, RadStream);
 int  halo_rad_ar_rmsnorm_had_quant_i8g(const RadArgs*, RadStream);
+int  halo_rad_ar_rmsnorm_had_quant_i8g_4rank(const RadArgs*, RadStream);
+int  halo_rad_ar_gather_rmsnorm_had_quant_i8g(const RadArgs*, RadStream);
+int64_t halo_rad_ar_gather_rmsnorm_had_quant_i8g_scratch(const RadArgs*);
 int  halo_rad_ar_hc_write(const RadArgs*, RadStream);
 /* ar_hc_write at four ranks, exact wire only, on an instance of the wide family keyed by its own
  * M bound. */
 int  halo_rad_ar_hc_wide_init(const RadParam*, int, int rank, int world, void** out);
+int  halo_rad_ar_hc_wide_win_init(const RadParam*, int, int rank, int world, void** out);
 int  halo_rad_ar_hc_write_4rank(const RadArgs*, RadStream);
 int  halo_rad_ar_gather_hc_write(const RadArgs*, RadStream);
 int64_t halo_rad_ar_gather_hc_write_scratch(const RadArgs*);

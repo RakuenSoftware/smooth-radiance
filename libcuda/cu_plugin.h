@@ -79,6 +79,11 @@ int  cu_rad_ar_rmsnorm_quant_fp8(const RadArgs*, RadStream);
 int  cu_rad_ar_rmsnorm_post_quant_fp8(const RadArgs*, RadStream);
 int  cu_rad_ar_rmsnorm_had_quant_i8g(const RadArgs*, RadStream);
 int  cu_rad_ar_rmsnorm_quant_i8g(const RadArgs*, RadStream);
+int  cu_rad_ar_hc_write(const RadArgs*, RadStream);
+int  cu_rad_ar_gather_hc_write(const RadArgs*, RadStream);
+int  cu_rad_ar_gather_rmsnorm_had_quant_i8g(const RadArgs*, RadStream);
+int  cu_rad_ar_mhc_post(const RadArgs*, RadStream);
+int64_t cu_rad_ar_gather_inv_scratch(const RadArgs*);
 
 /* --- GGML INT8 Tensor Core Prefill (cu_ggml_mma.cu, cu_ggml_layout.cpp) --- */
 #ifdef CU_HAVE_GGML

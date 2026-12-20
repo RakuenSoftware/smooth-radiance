@@ -243,3 +243,47 @@ extern "C" int rad_cuda_gate_wait(volatile uint32_t* flag, void* stream) {
     cuda_gate_wait_kernel<<<dim3(1), dim3(32), 0, reinterpret_cast<cudaStream_t>(stream)>>>(flag);
     return cudaPeekAtLastError() == cudaSuccess ? 0 : -1;
 }
+
+namespace {
+__global__ __launch_bounds__(32) void cuda_link_gate_add_kernel(unsigned long long* gate,
+                                                                unsigned long long delta) {
+    if (threadIdx.x == 0) {
+        __threadfence_system();
+        atomicAdd_system(gate, delta);
+    }
+}
+
+__global__ __launch_bounds__(32) void cuda_link_yield_wait_kernel(const volatile uint64_t* gate) {
+    if (threadIdx.x == 0) {
+        /* Wait while the card's link hold word is odd (a collective owns the PCIe/NVLink).
+         * Bounded spin avoids permanent hang if a peer faults. */
+        for (unsigned iter = 0; iter < 10000000u; ++iter) {
+            uint64_t v = 0ull;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+            asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(v) : "l"(gate) : "memory");
+            if ((v & 1ull) == 0ull) break;
+            __nanosleep(128);
+#else
+            v = *gate;
+            if ((v & 1ull) == 0ull) {
+                __threadfence_system();
+                break;
+            }
+#endif
+        }
+    }
+    __syncthreads();
+}
+}  // namespace
+
+extern "C" int rad_cuda_link_gate_add(uint64_t* gate, int64_t delta, void* stream) {
+    cuda_link_gate_add_kernel<<<dim3(1), dim3(32), 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+        reinterpret_cast<unsigned long long*>(gate), (unsigned long long)delta);
+    return cudaPeekAtLastError() == cudaSuccess ? 0 : -1;
+}
+
+extern "C" int rad_cuda_link_yield_wait(const volatile uint64_t* gate, void* stream) {
+    cuda_link_yield_wait_kernel<<<dim3(1), dim3(32), 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+        gate);
+    return cudaPeekAtLastError() == cudaSuccess ? 0 : -1;
+}

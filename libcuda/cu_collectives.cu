@@ -153,6 +153,21 @@ __device__ __forceinline__ void block_handshake(const CuPeerTable& pt, int rank,
     __syncthreads();
 }
 
+/* Early link-gate release: the last block in the grid to finish its final handshake decrements
+ * the card's link_gate word so yielding DMA copies resume while local VRAM reduction/epilogue runs. */
+__device__ __forceinline__ void link_landed(uint64_t* gate, uint32_t* gate_ctr, uint32_t nb) {
+    if (!gate || !gate_ctr) return;
+    if (threadIdx.x == 0) {
+        const uint32_t done = atomicAdd(gate_ctr, 1u) + 1u;
+        if (done == nb) {
+            *gate_ctr = 0u;
+            __threadfence_system();
+            atomicAdd_system(reinterpret_cast<unsigned long long*>(gate),
+                             (unsigned long long)-1ll);
+        }
+    }
+}
+
 /* ================================================================== element helpers */
 
 template <int DTYPE>
@@ -217,7 +232,8 @@ template <int DTYPE>
 __global__ __launch_bounds__(kArThreads) void cu_ar_oneshot_exact_kernel(
     const uint8_t* __restrict__ in_bytes, uint8_t* __restrict__ out_bytes,
     CuPeerTable pt, uint32_t* __restrict__ seq_ctrs,
-    int64_t numel, int64_t slot16, int rank, int world) {
+    int64_t numel, int64_t slot16, int rank, int world,
+    uint64_t* gate, uint32_t* gate_ctr) {
     constexpr int kElemBytes = (DTYPE == 2) ? 4 : 2;
     constexpr int kPerWord   = 16 / kElemBytes;
     const int64_t full_words = numel / kPerWord;
@@ -256,6 +272,7 @@ __global__ __launch_bounds__(kArThreads) void cu_ar_oneshot_exact_kernel(
     }
 
     block_handshake(pt, rank, world, b, flag_val);
+    link_landed(gate, gate_ctr, (uint32_t)nb);
 
     /* Reduce in strictly ascending rank order 0 .. world-1. */
     const int4* src[kMaxRanks];
@@ -312,7 +329,8 @@ template <int DTYPE>
 __global__ __launch_bounds__(kArThreads) void cu_ar_twoshot_exact_kernel(
     const int4* __restrict__ in4, int4* __restrict__ out4,
     CuPeerTable pt, uint32_t* __restrict__ seq_ctrs,
-    int64_t n16, int64_t slot16, int rank, int world) {
+    int64_t n16, int64_t slot16, int rank, int world,
+    uint64_t* gate, uint32_t* gate_ctr) {
     const int b = (int)blockIdx.x, nb = (int)gridDim.x;
     const int tid = (int)threadIdx.x, nt = (int)blockDim.x;
 
@@ -372,6 +390,7 @@ __global__ __launch_bounds__(kArThreads) void cu_ar_twoshot_exact_kernel(
     }
 
     block_handshake(pt, rank, world, b, f2);
+    link_landed(gate, gate_ctr, (uint32_t)nb);
 
     /* Assemble peers' reduced shards from our region B. */
     for (int step = 1; step < world; ++step) {
@@ -396,7 +415,8 @@ __global__ __launch_bounds__(kArThreads) void cu_ar_twoshot_exact_kernel(
 __global__ __launch_bounds__(kArThreads) void cu_ar_oneshot_ti8_bf16_kernel(
     const uint16_t* __restrict__ in_bf16, uint16_t* __restrict__ out_bf16,
     CuPeerTable pt, uint32_t* __restrict__ seq_ctrs,
-    int64_t numel, int64_t slot16, int rank, int world) {
+    int64_t numel, int64_t slot16, int rank, int world,
+    uint64_t* gate, uint32_t* gate_ctr) {
     /* Each group is 32 BF16 values -> 2 int4 words of int8 codes + 2 bytes of fp16 scale.
      * In a slot of `slot16` 16-byte words:
      *   codes region:  [0, n_grp * 2) int4 words (32 bytes per group)
@@ -459,6 +479,7 @@ __global__ __launch_bounds__(kArThreads) void cu_ar_oneshot_ti8_bf16_kernel(
     }
 
     block_handshake(pt, rank, world, b, flag_val);
+    link_landed(gate, gate_ctr, (uint32_t)nb);
 
     /* Decompress and sum in strictly ascending rank order (using our own quantized decode so
      * every rank produces bit-identical output!). */
@@ -487,13 +508,178 @@ __global__ __launch_bounds__(kArThreads) void cu_ar_oneshot_ti8_bf16_kernel(
     }
 }
 
+/* Two-shot compressed ti8 all-reduce (world_size >= 3):
+ * Phase 1: compress each peer's shard (32-elem groups -> 32 int8 codes + 1 f16 scale) and push to
+ *          owner's region A -> handshake 2*s-1.
+ * Phase 2: owner decompresses & reduces its shard in ascending rank order FP32, re-compresses into
+ *          ti8 and 1-hop direct-gathers to every peer's region B while writing its own decoded
+ *          bf16 locally -> handshake 2*s -> peers decompress from region B.
+ * Total link bytes/rank: 2*(W-1)/W * N / 1.88 (up to 2.5x PCIe bandwidth savings on 4-8 GPUs) and
+ * 100% bit-identical across all ranks! */
+__device__ __forceinline__ void ti8_encode_push_group(
+    float x, int lane, int64_t dst_g, int64_t scale_off16,
+    int4* dst_slot, uint16_t* out_sc_h, int* out_qi) {
+    const float amax = wave_max(fabsf(x));
+    const float sc = amax > 0.0f ? (amax * (1.0f / 127.0f)) : 0.0f;
+    const uint16_t sc_h = f32_to_f16(sc);
+    const float sc_q = f16_to_f32(sc_h);
+    const float inv = sc_q > 0.0f ? (1.0f / sc_q) : 0.0f;
+    const int qi = (int)rintf(fminf(fmaxf(x * inv, -127.0f), 127.0f));
+    if (out_sc_h) *out_sc_h = sc_h;
+    if (out_qi)   *out_qi   = qi;
+
+    const uint8_t qb = (uint8_t)(int8_t)qi;
+    const uint32_t b0 = __shfl_sync(0xffffffffu, (uint32_t)qb, (lane & 7) * 4 + 0);
+    const uint32_t b1 = __shfl_sync(0xffffffffu, (uint32_t)qb, (lane & 7) * 4 + 1);
+    const uint32_t b2 = __shfl_sync(0xffffffffu, (uint32_t)qb, (lane & 7) * 4 + 2);
+    const uint32_t b3 = __shfl_sync(0xffffffffu, (uint32_t)qb, (lane & 7) * 4 + 3);
+    const uint32_t pk = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+    const uint32_t w0 = __shfl_sync(0xffffffffu, pk, 0);
+    const uint32_t w1 = __shfl_sync(0xffffffffu, pk, 1);
+    const uint32_t w2 = __shfl_sync(0xffffffffu, pk, 2);
+    const uint32_t w3 = __shfl_sync(0xffffffffu, pk, 3);
+    const uint32_t w4 = __shfl_sync(0xffffffffu, pk, 4);
+    const uint32_t w5 = __shfl_sync(0xffffffffu, pk, 5);
+    const uint32_t w6 = __shfl_sync(0xffffffffu, pk, 6);
+    const uint32_t w7 = __shfl_sync(0xffffffffu, pk, 7);
+    if (lane == 0 && dst_slot) {
+        st_wt_i4(dst_slot + dst_g * 2 + 0, make_int4((int)w0, (int)w1, (int)w2, (int)w3));
+        st_wt_i4(dst_slot + dst_g * 2 + 1, make_int4((int)w4, (int)w5, (int)w6, (int)w7));
+        reinterpret_cast<uint16_t*>(dst_slot + scale_off16)[dst_g] = sc_h;
+    }
+}
+
+__device__ __forceinline__ float ti8_decode_elem(const int4* slot, int64_t g,
+                                                 int64_t scale_off16, int lane) {
+    const int4 c = ld_cv_i4(slot + g * 2 + (lane >> 4));
+    const uint32_t u[4] = { (uint32_t)c.x, (uint32_t)c.y, (uint32_t)c.z, (uint32_t)c.w };
+    const int sub = lane & 15;
+    const int8_t qi = (int8_t)((u[sub >> 2] >> ((sub & 3) * 8)) & 0xffu);
+    const float sc_q = f16_to_f32(reinterpret_cast<const uint16_t*>(slot + scale_off16)[g]);
+    return (float)qi * sc_q;
+}
+
+__global__ __launch_bounds__(kArThreads) void cu_ar_twoshot_ti8_bf16_kernel(
+    const uint16_t* __restrict__ in_bf16, uint16_t* __restrict__ out_bf16,
+    CuPeerTable pt, uint32_t* __restrict__ seq_ctrs,
+    int64_t numel, int64_t slot16, int rank, int world,
+    uint64_t* gate, uint32_t* gate_ctr) {
+    const int64_t n_grp = numel >> 5;
+    const int64_t q = n_grp / world;
+    const int64_t rem = n_grp % world;
+    auto sh_off = [&](int r) -> int64_t { return (int64_t)r * q + ((r < rem) ? (int64_t)r : rem); };
+    auto sh_len = [&](int r) -> int64_t { return q + ((r < rem) ? 1 : 0); };
+    const int64_t sh_max = q + (rem > 0 ? 1 : 0);
+    /* Each half-slot (region A or B) stores sh_max*2 int4 code words + ceil(sh_max*2/16) scale words. */
+    const int64_t scale_off16 = sh_max * 2;
+    const int64_t reg_stride16 = scale_off16 + ((sh_max * 2 + 15) >> 4);
+
+    const int b = (int)blockIdx.x, nb = (int)gridDim.x;
+    const int tid = (int)threadIdx.x, nt = (int)blockDim.x;
+    const int lane = tid & 31, warp = tid >> 5, nwarps = nt >> 5;
+
+    __shared__ uint32_t s_seq, s_parity;
+    seq_take(seq_ctrs, b, 1u, s_seq, s_parity);
+    const uint32_t f1 = 2u * s_seq - 1u;
+    const uint32_t f2 = 2u * s_seq;
+    const int64_t base_me = ((int64_t)s_parity * world + rank) * slot16;
+
+    const int64_t g_per_blk = (sh_max + nb - 1) / nb;
+    const int64_t g0 = (int64_t)b * g_per_blk;
+    const int64_t g1 = (g0 + g_per_blk < sh_max) ? (g0 + g_per_blk) : sh_max;
+
+    /* Phase 1: push compressed shard `owner` into owner's region A. */
+    for (int step = 1; step < world; ++step) {
+        const int owner = (rank + step) % world;
+        const int64_t o_off = sh_off(owner);
+        const int64_t o_len = sh_len(owner);
+        const int64_t lim = (g1 < o_len) ? g1 : o_len;
+        int4* dst = pt.scratch[owner] + base_me;
+        for (int64_t g = g0 + warp; g < lim; g += nwarps) {
+            const float x = bf16_to_f32(in_bf16[(o_off + g) * 32 + lane]);
+            ti8_encode_push_group(x, lane, g, scale_off16, dst, nullptr, nullptr);
+        }
+    }
+
+    block_handshake(pt, rank, world, b, f1);
+
+    /* Phase 2: reduce own shard in ascending rank order, re-encode ti8 & 1-hop direct-gather to region B. */
+    const int64_t my_off = sh_off(rank);
+    const int64_t my_len = sh_len(rank);
+    const int64_t my_lim = (g1 < my_len) ? g1 : my_len;
+    for (int64_t g = g0 + warp; g < my_lim; g += nwarps) {
+        float acc = 0.0f;
+        for (int r = 0; r < world; ++r) {
+            if (r == rank) {
+                const float x = bf16_to_f32(in_bf16[(my_off + g) * 32 + lane]);
+                uint16_t sc_h = 0;
+                int qi = 0;
+                ti8_encode_push_group(x, lane, 0, 0, nullptr, &sc_h, &qi);
+                acc += (float)qi * f16_to_f32(sc_h);
+            } else {
+                const int4* rs = pt.scratch[rank] + ((int64_t)s_parity * world + r) * slot16;
+                acc += ti8_decode_elem(rs, g, scale_off16, lane);
+            }
+        }
+        /* Re-quantize reduced sum identically for all ranks (including self!) so outputs match bit-for-bit. */
+        uint16_t rsc_h = 0;
+        int rqi = 0;
+        ti8_encode_push_group(acc, lane, 0, 0, nullptr, &rsc_h, &rqi);
+        out_bf16[(my_off + g) * 32 + lane] = f32_to_bf16((float)rqi * f16_to_f32(rsc_h));
+
+        const uint8_t qb = (uint8_t)(int8_t)rqi;
+        const uint32_t b0 = __shfl_sync(0xffffffffu, (uint32_t)qb, (lane & 7) * 4 + 0);
+        const uint32_t b1 = __shfl_sync(0xffffffffu, (uint32_t)qb, (lane & 7) * 4 + 1);
+        const uint32_t b2 = __shfl_sync(0xffffffffu, (uint32_t)qb, (lane & 7) * 4 + 2);
+        const uint32_t b3 = __shfl_sync(0xffffffffu, (uint32_t)qb, (lane & 7) * 4 + 3);
+        const uint32_t pk = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+        const uint32_t w0 = __shfl_sync(0xffffffffu, pk, 0);
+        const uint32_t w1 = __shfl_sync(0xffffffffu, pk, 1);
+        const uint32_t w2 = __shfl_sync(0xffffffffu, pk, 2);
+        const uint32_t w3 = __shfl_sync(0xffffffffu, pk, 3);
+        const uint32_t w4 = __shfl_sync(0xffffffffu, pk, 4);
+        const uint32_t w5 = __shfl_sync(0xffffffffu, pk, 5);
+        const uint32_t w6 = __shfl_sync(0xffffffffu, pk, 6);
+        const uint32_t w7 = __shfl_sync(0xffffffffu, pk, 7);
+        if (lane == 0) {
+            const int4 c0 = make_int4((int)w0, (int)w1, (int)w2, (int)w3);
+            const int4 c1 = make_int4((int)w4, (int)w5, (int)w6, (int)w7);
+            for (int step = 1; step < world; ++step) {
+                const int dst = (rank + step) % world;
+                int4* ds = pt.scratch[dst] + base_me + reg_stride16;
+                st_wt_i4(ds + g * 2 + 0, c0);
+                st_wt_i4(ds + g * 2 + 1, c1);
+                reinterpret_cast<uint16_t*>(ds + scale_off16)[g] = rsc_h;
+            }
+        }
+    }
+
+    block_handshake(pt, rank, world, b, f2);
+    link_landed(gate, gate_ctr, (uint32_t)nb);
+
+    /* Assemble peers' reduced shards from region B. */
+    for (int step = 1; step < world; ++step) {
+        const int owner = (rank + step) % world;
+        const int64_t o_off = sh_off(owner);
+        const int64_t o_len = sh_len(owner);
+        const int64_t lim = (g1 < o_len) ? g1 : o_len;
+        const int4* reg_b =
+            pt.scratch[rank] + ((int64_t)s_parity * world + owner) * slot16 + reg_stride16;
+        for (int64_t g = g0 + warp; g < lim; g += nwarps) {
+            out_bf16[(o_off + g) * 32 + lane] =
+                f32_to_bf16(ti8_decode_elem(reg_b, g, scale_off16, lane));
+        }
+    }
+}
+
 /* ================================================================== 4. All-gather (flat & row-interleaved) */
 
 __global__ __launch_bounds__(kArThreads) void cu_all_gather_kernel(
     const uint8_t* __restrict__ in_bytes, uint8_t* __restrict__ out_bytes,
     CuPeerTable pt, uint32_t* __restrict__ seq_ctrs,
     int64_t nbytes, int64_t flat_rank_stride, int64_t row_bytes,
-    int64_t slot16, int rank, int world) {
+    int64_t slot16, int rank, int world,
+    uint64_t* gate, uint32_t* gate_ctr) {
     const int64_t full_words  = nbytes >> 4;
     const int64_t total_words = (nbytes + 15) >> 4;
     const int b = (int)blockIdx.x, nb = (int)gridDim.x;
@@ -529,6 +715,7 @@ __global__ __launch_bounds__(kArThreads) void cu_all_gather_kernel(
     }
 
     block_handshake(pt, rank, world, b, flag_val);
+    link_landed(gate, gate_ctr, (uint32_t)nb);
 
     if (row_bytes <= 0) {
         /* Flat contiguous placement: rank r at byte offset r * flat_rank_stride. */
@@ -890,6 +1077,343 @@ __global__ __launch_bounds__(kNormThreads) void cu_ar_rmsnorm_fused_kernel(
     }
 }
 
+/* ================================================================== 6. Fused MoE-Gather + AR + HC/mHC/RMSNorm */
+
+__global__ __launch_bounds__(256) void cu_moe_build_inv_kernel(
+    const int32_t* __restrict__ sorted_tok, int32_t* __restrict__ inv, int T) {
+    for (int s = (int)blockIdx.x * (int)blockDim.x + (int)threadIdx.x; s < T;
+         s += (int)gridDim.x * (int)blockDim.x) {
+        const int32_t flat = sorted_tok[s];
+        if (flat >= 0 && flat < T) inv[flat] = s;
+    }
+}
+
+/* Fused exact AR of `y` [M, n] + gated multi-stream residual write h[s] += inj[s] * y (optional
+ * MoE gather prologue when `y_expert != nullptr`). */
+__global__ __launch_bounds__(kArThreads) void cu_ar_hc_write_kernel(
+    const uint16_t* __restrict__ y_expert, const void* __restrict__ ew, bool ew_f32,
+    const int32_t* __restrict__ inv,
+    const uint16_t* __restrict__ shared, const uint16_t* __restrict__ shared_gate,
+    int ye_ld, int ew_ld, int sh_ld, int sg_ld, int top_k, bool act_sig,
+    uint16_t* __restrict__ y, const uint16_t* __restrict__ inj, uint16_t* __restrict__ h,
+    CuPeerTable pt, uint32_t* __restrict__ seq_ctrs,
+    int M, int n, int hc, int irow, int hrow,
+    int64_t slot16, int rank, int world) {
+    const int b   = (int)blockIdx.x;
+    const int nb  = (int)gridDim.x;
+    const int tid = (int)threadIdx.x;
+    const int nt  = (int)blockDim.x;
+    const int64_t row_w16 = n >> 3;
+    __shared__ uint32_t s_seq, s_parity;
+
+    for (int row = b; row < M; row += nb) {
+        seq_take(seq_ctrs, b, 1u, s_seq, s_parity);
+        const uint32_t flag_val = 2u * s_seq;
+        const int64_t blk_off   = (int64_t)b * row_w16;
+        const int64_t base_me   = ((int64_t)s_parity * world + rank) * slot16 + blk_off;
+
+        uint16_t* yr = y + (int64_t)row * n;
+        int4* yr4 = reinterpret_cast<int4*>(yr);
+
+        /* Step 1: optional MoE gather -> local y[row] + push to all peers. */
+        if (y_expert) {
+            const float sg_val = (shared && shared_gate)
+                ? ([&] {
+                    const float g = bf16_to_f32(shared_gate[(int64_t)row * sg_ld]);
+                    return act_sig ? (1.0f / (1.0f + expf(-g))) : g;
+                }())
+                : 0.0f;
+            const uint16_t* sh_row = shared ? (shared + (int64_t)row * sh_ld) : nullptr;
+            for (int64_t k = tid; k < row_w16; k += nt) {
+                float acc[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+                const int col0 = (int)(k * 8);
+                for (int slot = 0; slot < top_k; ++slot) {
+                    const int s_idx = inv[(int64_t)row * top_k + slot];
+                    if (s_idx < 0) continue;
+                    const float wv = ew_f32
+                        ? reinterpret_cast<const float*>(ew)[(int64_t)row * ew_ld + slot]
+                        : bf16_to_f32(reinterpret_cast<const uint16_t*>(ew)[(int64_t)row * ew_ld + slot]);
+                    const uint16_t* er = y_expert + (int64_t)s_idx * ye_ld + col0;
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) acc[j] += wv * bf16_to_f32(er[j]);
+                }
+                if (sh_row) {
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        const float sp = bf16_to_f32(f32_to_bf16(sg_val * bf16_to_f32(sh_row[col0 + j])));
+                        acc[j] += sp;
+                    }
+                }
+                uint16_t hh[8];
+#pragma unroll
+                for (int j = 0; j < 8; ++j) hh[j] = f32_to_bf16(acc[j]);
+                int4 v;
+                std::memcpy(&v, hh, 16);
+                yr4[k] = v;
+                for (int step = 1; step < world; ++step) {
+                    const int dst = (rank + step) % world;
+                    st_wt_i4(pt.scratch[dst] + base_me + k, v);
+                }
+            }
+        } else {
+            for (int64_t k = tid; k < row_w16; k += nt) {
+                const int4 v = yr4[k];
+                for (int step = 1; step < world; ++step) {
+                    const int dst = (rank + step) % world;
+                    st_wt_i4(pt.scratch[dst] + base_me + k, v);
+                }
+            }
+        }
+
+        block_handshake(pt, rank, world, b, flag_val);
+
+        const int4* src[kMaxRanks];
+        for (int r = 0; r < world; ++r) {
+            src[r] = (r == rank) ? yr4
+                                 : (pt.scratch[rank] + ((int64_t)s_parity * world + r) * slot16 + blk_off);
+        }
+
+        const uint16_t* ir = inj + (int64_t)row * irow;
+        uint16_t* hr = h + (int64_t)row * hrow;
+        float iv[8];
+        for (int s = 0; s < hc; ++s) iv[s] = bf16_to_f32(ir[s]);
+
+        for (int64_t k = tid; k < row_w16; k += nt) {
+            const int4 sum4 = vsum_i4<0>(src, rank, world, k, k);
+            yr4[k] = sum4;
+            uint16_t yh[8];
+            std::memcpy(yh, &sum4, 16);
+            const int col0 = (int)(k * 8);
+            for (int s = 0; s < hc; ++s) {
+                uint16_t* hs = hr + (int64_t)s * n + col0;
+                uint16_t hcur[8];
+                const int4 h4 = *reinterpret_cast<const int4*>(hs);
+                std::memcpy(hcur, &h4, 16);
+#pragma unroll
+                for (int j = 0; j < 8; ++j)
+                    hcur[j] = f32_to_bf16(bf16_to_f32(hcur[j]) + iv[s] * bf16_to_f32(yh[j]));
+                int4 ho;
+                std::memcpy(&ho, hcur, 16);
+                *reinterpret_cast<int4*>(hs) = ho;
+            }
+        }
+    }
+}
+
+/* Fused MoE gather + exact AR + RMSNorm + FWHT128 + group-128/256 int8 quant. */
+template <int SUB>
+__global__ __launch_bounds__(kNormThreads) void cu_ar_gather_rmsnorm_had_i8g_kernel(
+    const uint16_t* __restrict__ y_expert, const void* __restrict__ ew, bool ew_f32,
+    const int32_t* __restrict__ inv, int ye_ld, int ew_ld, int top_k,
+    const void* __restrict__ w, bool wf32,
+    int8_t* __restrict__ q_out, float* __restrict__ s_out,
+    uint16_t* __restrict__ out_bf16, uint16_t* __restrict__ x_out,
+    CuPeerTable pt, uint32_t* __restrict__ seq_ctrs,
+    int M, int n, float eps, float wadd, int qp, int sp, int yp, int xp,
+    int64_t slot16, int rank, int world) {
+    constexpr int kNW = kNormThreads / 32;
+    __shared__ float    red[kNW];
+    __shared__ uint32_t s_seq, s_parity;
+
+    const int b    = (int)blockIdx.x;
+    const int nb   = (int)gridDim.x;
+    const int tid  = (int)threadIdx.x;
+    const int nt   = (int)blockDim.x;
+    const int lane = tid & 31;
+    const int wave = tid >> 5;
+    const int64_t row_w16 = n >> 3;
+    const int nkb = n / (128 * SUB);
+
+    for (int row = b; row < M; row += nb) {
+        seq_take(seq_ctrs, b, 1u, s_seq, s_parity);
+        const uint32_t flag_val = 2u * s_seq;
+        const int64_t blk_off   = (int64_t)b * row_w16;
+        const int64_t base_me   = ((int64_t)s_parity * world + rank) * slot16 + blk_off;
+
+        /* Gather into our own scratch slot (parity, rank) AND push to all peers! */
+        int4* my_local = pt.scratch[rank] + base_me;
+        for (int64_t k = tid; k < row_w16; k += nt) {
+            float acc[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+            const int col0 = (int)(k * 8);
+            for (int slot = 0; slot < top_k; ++slot) {
+                const int s_idx = inv[(int64_t)row * top_k + slot];
+                if (s_idx < 0) continue;
+                const float wv = ew_f32
+                    ? reinterpret_cast<const float*>(ew)[(int64_t)row * ew_ld + slot]
+                    : bf16_to_f32(reinterpret_cast<const uint16_t*>(ew)[(int64_t)row * ew_ld + slot]);
+                const uint16_t* er = y_expert + (int64_t)s_idx * ye_ld + col0;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) acc[j] += wv * bf16_to_f32(er[j]);
+            }
+            uint16_t hh[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) hh[j] = f32_to_bf16(acc[j]);
+            int4 v;
+            std::memcpy(&v, hh, 16);
+            my_local[k] = v;
+            for (int step = 1; step < world; ++step) {
+                const int dst = (rank + step) % world;
+                st_wt_i4(pt.scratch[dst] + base_me + k, v);
+            }
+        }
+
+        block_handshake(pt, rank, world, b, flag_val);
+
+        const int4* src[kMaxRanks];
+        for (int r = 0; r < world; ++r) {
+            src[r] = pt.scratch[rank] + ((int64_t)s_parity * world + r) * slot16 + blk_off;
+        }
+
+        /* Reduce into our own scratch slot (my_local), accumulate ss, and optionally store x_out. */
+        float ss = 0.0f;
+        uint16_t* xr_out = x_out ? (x_out + (int64_t)row * xp) : nullptr;
+        for (int64_t k = tid; k < row_w16; k += nt) {
+            const int4 sum4 = vsum_i4<0>(src, rank, world, k, k);
+            my_local[k] = sum4;
+            if (xr_out) reinterpret_cast<int4*>(xr_out)[k] = sum4;
+            uint16_t hh[8];
+            std::memcpy(hh, &sum4, 16);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const float fv = bf16_to_f32(hh[j]);
+                ss += fv * fv;
+            }
+        }
+
+        ss = wave_sum(ss);
+        if (lane == 0) red[wave] = ss;
+        __syncthreads();
+        if (wave == 0) {
+            float t = lane < kNW ? red[lane] : 0.0f;
+            t = wave_sum(t);
+            if (lane == 0) red[0] = rsqrtf(t / (float)n + eps);
+        }
+        __syncthreads();
+        const float inv_rms = red[0];
+
+        const uint16_t* nr = reinterpret_cast<const uint16_t*>(my_local);
+        uint16_t* yr = out_bf16 ? (out_bf16 + (int64_t)row * yp) : nullptr;
+        int8_t*   qr = q_out + (int64_t)row * qp;
+        float*    sr = s_out + (int64_t)row * sp;
+
+        for (int g = wave; g < nkb; g += kNW) {
+            float v[SUB][4];
+            int col_arr[SUB];
+            float m = 0.0f;
+#pragma unroll
+            for (int sb = 0; sb < SUB; ++sb) {
+                const int col = (g * SUB + sb) * 128 + lane * 4;
+                col_arr[sb] = col;
+                uint16_t oh[4];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float nv = bf16_to_f32(nr[col + j]) * inv_rms *
+                                     load_weight_f(w, wf32, col + j, wadd);
+                    oh[j]    = f32_to_bf16(nv);
+                    v[sb][j] = bf16_to_f32(oh[j]);
+                }
+                if (yr) {
+                    *reinterpret_cast<uint32_t*>(yr + col)     = (uint32_t)oh[0] | ((uint32_t)oh[1] << 16);
+                    *reinterpret_cast<uint32_t*>(yr + col + 2) = (uint32_t)oh[2] | ((uint32_t)oh[3] << 16);
+                }
+                fwht128_lane4(v[sb], lane);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) m = fmaxf(m, fabsf(v[sb][j]));
+            }
+            m = wave_max(m);
+            const float sc  = m > 0.0f ? m * (1.0f / 127.0f) : 1.0f;
+            const float inv_s = 1.0f / sc;
+            if (lane == 0) sr[g] = sc;
+#pragma unroll
+            for (int sb = 0; sb < SUB; ++sb) {
+                uint32_t pk = 0u;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const int c = (int)rintf(fminf(fmaxf(v[sb][j] * inv_s, -127.0f), 127.0f));
+                    pk |= (uint32_t)(c & 0xff) << (8 * j);
+                }
+                *reinterpret_cast<uint32_t*>(qr + col_arr[sb]) = pk;
+            }
+        }
+    }
+}
+
+/* Fused exact AR of `x` [M, n] + mhc_post into `out` [M, hc*n] (matches libref/ref_mhc.cpp:247). */
+__global__ __launch_bounds__(kArThreads) void cu_ar_mhc_post_kernel(
+    uint16_t* __restrict__ x, const uint16_t* __restrict__ h,
+    const float* __restrict__ post, const float* __restrict__ comb,
+    uint16_t* __restrict__ out,
+    CuPeerTable pt, uint32_t* __restrict__ seq_ctrs,
+    int M, int n, int hc, int hrow, int orow, int prow, int crow,
+    int64_t slot16, int rank, int world) {
+    const int b   = (int)blockIdx.x;
+    const int nb  = (int)gridDim.x;
+    const int tid = (int)threadIdx.x;
+    const int nt  = (int)blockDim.x;
+    const int64_t row_w16 = n >> 3;
+    __shared__ uint32_t s_seq, s_parity;
+
+    for (int row = b; row < M; row += nb) {
+        seq_take(seq_ctrs, b, 1u, s_seq, s_parity);
+        const uint32_t flag_val = 2u * s_seq;
+        const int64_t blk_off   = (int64_t)b * row_w16;
+        const int64_t base_me   = ((int64_t)s_parity * world + rank) * slot16 + blk_off;
+
+        uint16_t* xr = x + (int64_t)row * n;
+        int4* xr4 = reinterpret_cast<int4*>(xr);
+        for (int64_t k = tid; k < row_w16; k += nt) {
+            const int4 v = xr4[k];
+            for (int step = 1; step < world; ++step) {
+                const int dst = (rank + step) % world;
+                st_wt_i4(pt.scratch[dst] + base_me + k, v);
+            }
+        }
+
+        block_handshake(pt, rank, world, b, flag_val);
+
+        const int4* src[kMaxRanks];
+        for (int r = 0; r < world; ++r) {
+            src[r] = (r == rank) ? xr4
+                                 : (pt.scratch[rank] + ((int64_t)s_parity * world + r) * slot16 + blk_off);
+        }
+
+        const uint16_t* hr = h + (int64_t)row * hrow;
+        uint16_t* or_ = out + (int64_t)row * orow;
+        const float* pr = post + (int64_t)row * prow;
+        const float* cr = comb + (int64_t)row * crow;
+
+        for (int64_t k = tid; k < row_w16; k += nt) {
+            const int4 sum4 = vsum_i4<0>(src, rank, world, k, k);
+            xr4[k] = sum4;
+            uint16_t xh[8];
+            std::memcpy(xh, &sum4, 16);
+            const int col0 = (int)(k * 8);
+            float hv[8][8];
+            for (int j = 0; j < hc; ++j) {
+                uint16_t tmp[8];
+                const int4 h4 = *reinterpret_cast<const int4*>(hr + (int64_t)j * n + col0);
+                std::memcpy(tmp, &h4, 16);
+#pragma unroll
+                for (int e = 0; e < 8; ++e) hv[j][e] = bf16_to_f32(tmp[e]);
+            }
+            for (int s = 0; s < hc; ++s) {
+                const float ps = pr[s];
+                uint16_t oh[8];
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    float v = 0.0f;
+                    for (int j = 0; j < hc; ++j) v += cr[j * hc + s] * hv[j][e];
+                    v += ps * bf16_to_f32(xh[e]);
+                    oh[e] = f32_to_bf16(v);
+                }
+                int4 o4;
+                std::memcpy(&o4, oh, 16);
+                *reinterpret_cast<int4*>(or_ + (int64_t)s * n + col0) = o4;
+            }
+        }
+    }
+}
+
 /* ================================================================== host rendezvous & lifecycle */
 
 struct CuRendezvous {
@@ -977,6 +1501,7 @@ struct CuArInst {
     void*        my_scratch  = nullptr;
     uint32_t*    my_flags    = nullptr;
     uint32_t*    my_seq      = nullptr;
+    uint32_t*    my_gate_ctr = nullptr;
     CuPeerTable  peers{};
     CuNcclComm*  nccl        = nullptr;
     std::vector<rad::split_gpu::DirectGatherTransfer> gather_ring;
@@ -1036,7 +1561,7 @@ int cu_ar_build(const RadParam* p, int n_p, int rank, int world, int host_mode, 
     const int64_t slot16     = slot_bytes >> 4;
     const size_t  scratch_sz = (size_t)2 * (size_t)world * (size_t)slot_bytes;
     const size_t  flags_sz   = (size_t)kMaxBlocks * (size_t)kMaxRanks * sizeof(uint32_t);
-    const size_t  seq_sz     = (size_t)kMaxBlocks * sizeof(uint32_t);
+    const size_t  seq_sz     = (size_t)(kMaxBlocks + 4) * sizeof(uint32_t);
 
     auto inst = std::make_unique<CuArInst>();
     inst->rank       = rank;
@@ -1089,6 +1614,7 @@ int cu_ar_build(const RadParam* p, int n_p, int rank, int world, int host_mode, 
         cleanup();
         return RAD_E_NOMEM;
     }
+    inst->my_gate_ctr = inst->my_seq + kMaxBlocks;
 
     /* Exchange buffer pointers and device ordinals across all ranks in this tp_group. */
     void*     my_s_dev = inst->my_scratch;
@@ -1235,6 +1761,8 @@ extern "C" int cu_rad_all_reduce(const RadArgs* a, RadStream s) {
     const int64_t min_b = rad_param_geti(a->p, a->n_p, "min_bytes", 65536);
     const int hops      = (int)rad_param_geti(a->p, a->n_p, "hops", 0);
     const int overlap   = (int)rad_param_geti(a->p, a->n_p, "overlap", 0);
+    const int64_t lg    = rad_param_geti(a->p, a->n_p, "link_gate", 0);
+    uint64_t* const early_gate = (!inst->host && lg != 0) ? reinterpret_cast<uint64_t*>((uintptr_t)lg) : nullptr;
     const cudaStream_t stream = reinterpret_cast<cudaStream_t>(s);
 
     const int64_t total_bytes = numel * inst->esize;
@@ -1247,21 +1775,42 @@ extern "C" int cu_rad_all_reduce(const RadArgs* a, RadStream s) {
     const int elems_per_16 = 16 / inst->esize;
     const bool aligned_io = (((uintptr_t)X.data & 15u) == 0u) && (((uintptr_t)Y->data & 15u) == 0u);
 
-    /* Compressed ti8 wire (exact=0, bf16, numel%32==0, bytes >= min_bytes). */
+    /* Compressed ti8 wire (exact=0, bf16, numel%32==0, bytes >= min_bytes).
+     * Uses two-shot reduce-scatter + 1-hop direct-gather for world >= 3 and large messages! */
     const bool use_ti8 = (!exact && inst->dtype == 0 && (numel & 31) == 0 && total_bytes >= min_b);
     if (use_ti8) {
-        /* 32 elems need 34 bytes of slot space -> max groups per window from slot_bytes. */
+        const bool ti8_twoshot = (inst->world >= 3) && ((numel >> 5) >= inst->world) &&
+                                 (hops == 2 || (hops != 1 && numel >= 65536));
+        if (ti8_twoshot) {
+            /* Each slot holds 2 regions of (ceil(n_grp/W) * (32 + 2) + 16) bytes. */
+            const int64_t max_sh_grp = std::max<int64_t>(1, ((inst->slot16 / 2) * 16 - 16) / 34);
+            const int64_t max_el_win = max_sh_grp * inst->world * 32;
+            for (int64_t off = 0; off < numel; off += max_el_win) {
+                const int64_t chunk = std::min<int64_t>(max_el_win, numel - off);
+                const bool last = (off + chunk >= numel);
+                const int nb = choose_blocks(((chunk * 2 + 15) >> 4) / inst->world, overlap);
+                cu_ar_twoshot_ti8_bf16_kernel<<<nb, kArThreads, 0, stream>>>(
+                    reinterpret_cast<const uint16_t*>(X.data) + off,
+                    reinterpret_cast<uint16_t*>(Y->data) + off,
+                    inst->peers, inst->my_seq, chunk, inst->slot16, inst->rank, inst->world,
+                    last ? early_gate : nullptr, last ? inst->my_gate_ctr : nullptr);
+            }
+            return early_gate ? RAD_LINK_ENDED : RAD_OK;
+        }
+        /* One-shot ti8 for W == 2 or smaller messages. */
         const int64_t max_grp_win = (inst->slot16 * 16) / 34;
         const int64_t max_el_win  = (max_grp_win > 0 ? max_grp_win : 1) * 32;
         for (int64_t off = 0; off < numel; off += max_el_win) {
             const int64_t chunk = std::min<int64_t>(max_el_win, numel - off);
+            const bool last = (off + chunk >= numel);
             const int nb = choose_blocks((chunk * 2 + 15) >> 4, overlap);
             cu_ar_oneshot_ti8_bf16_kernel<<<nb, kArThreads, 0, stream>>>(
                 reinterpret_cast<const uint16_t*>(X.data) + off,
                 reinterpret_cast<uint16_t*>(Y->data) + off,
-                inst->peers, inst->my_seq, chunk, inst->slot16, inst->rank, inst->world);
+                inst->peers, inst->my_seq, chunk, inst->slot16, inst->rank, inst->world,
+                last ? early_gate : nullptr, last ? inst->my_gate_ctr : nullptr);
         }
-        return RAD_OK;
+        return early_gate ? RAD_LINK_ENDED : RAD_OK;
     }
 
     /* Two-shot reduce-scatter + 1-hop direct-gather for world >= 3 and large aligned messages. */
@@ -1270,55 +1819,63 @@ extern "C" int cu_rad_all_reduce(const RadArgs* a, RadStream s) {
     const bool want_twoshot = can_twoshot && (hops == 2 || (hops != 1 && numel > kTwoShotMinElems));
 
     if (want_twoshot) {
-        /* Two-shot uses 2 * ceil(n16 / world) words per slot -> max words per window. */
         const int64_t max_w16_win = std::max<int64_t>((inst->slot16 / 2) * inst->world,
                                                       (int64_t)inst->world);
         const int64_t max_el_win  = max_w16_win * elems_per_16;
         for (int64_t off = 0; off < numel; off += max_el_win) {
             const int64_t chunk = std::min<int64_t>(max_el_win, numel - off);
+            const bool last = (off + chunk >= numel);
             const int64_t n16   = chunk / elems_per_16;
             const int nb = choose_blocks((n16 + inst->world - 1) / inst->world, overlap);
             const int4* in4 = reinterpret_cast<const int4*>(
                 reinterpret_cast<const uint8_t*>(X.data) + off * inst->esize);
             int4* out4 = reinterpret_cast<int4*>(
                 reinterpret_cast<uint8_t*>(Y->data) + off * inst->esize);
+            uint64_t* gptr = last ? early_gate : nullptr;
+            uint32_t* gctr = last ? inst->my_gate_ctr : nullptr;
             if (inst->dtype == 0) {
                 cu_ar_twoshot_exact_kernel<0><<<nb, kArThreads, 0, stream>>>(
                     in4, out4, inst->peers, inst->my_seq, n16, inst->slot16,
-                    inst->rank, inst->world);
+                    inst->rank, inst->world, gptr, gctr);
             } else if (inst->dtype == 1) {
                 cu_ar_twoshot_exact_kernel<1><<<nb, kArThreads, 0, stream>>>(
                     in4, out4, inst->peers, inst->my_seq, n16, inst->slot16,
-                    inst->rank, inst->world);
+                    inst->rank, inst->world, gptr, gctr);
             } else {
                 cu_ar_twoshot_exact_kernel<2><<<nb, kArThreads, 0, stream>>>(
                     in4, out4, inst->peers, inst->my_seq, n16, inst->slot16,
-                    inst->rank, inst->world);
+                    inst->rank, inst->world, gptr, gctr);
             }
         }
-        return RAD_OK;
+        return early_gate ? RAD_LINK_ENDED : RAD_OK;
     }
 
     /* One-shot exact (windowed automatically if numel exceeds slot capacity). */
     const int64_t max_el_win = inst->slot16 * elems_per_16;
     for (int64_t off = 0; off < numel; off += max_el_win) {
         const int64_t chunk = std::min<int64_t>(max_el_win, numel - off);
+        const bool last = (off + chunk >= numel);
         const int64_t w16   = (chunk * inst->esize + 15) >> 4;
         const int nb = choose_blocks(w16, overlap);
         const uint8_t* inp = reinterpret_cast<const uint8_t*>(X.data) + off * inst->esize;
         uint8_t*       out = reinterpret_cast<uint8_t*>(Y->data) + off * inst->esize;
+        uint64_t* gptr = last ? early_gate : nullptr;
+        uint32_t* gctr = last ? inst->my_gate_ctr : nullptr;
         if (inst->dtype == 0) {
             cu_ar_oneshot_exact_kernel<0><<<nb, kArThreads, 0, stream>>>(
-                inp, out, inst->peers, inst->my_seq, chunk, inst->slot16, inst->rank, inst->world);
+                inp, out, inst->peers, inst->my_seq, chunk, inst->slot16,
+                inst->rank, inst->world, gptr, gctr);
         } else if (inst->dtype == 1) {
             cu_ar_oneshot_exact_kernel<1><<<nb, kArThreads, 0, stream>>>(
-                inp, out, inst->peers, inst->my_seq, chunk, inst->slot16, inst->rank, inst->world);
+                inp, out, inst->peers, inst->my_seq, chunk, inst->slot16,
+                inst->rank, inst->world, gptr, gctr);
         } else {
             cu_ar_oneshot_exact_kernel<2><<<nb, kArThreads, 0, stream>>>(
-                inp, out, inst->peers, inst->my_seq, chunk, inst->slot16, inst->rank, inst->world);
+                inp, out, inst->peers, inst->my_seq, chunk, inst->slot16,
+                inst->rank, inst->world, gptr, gctr);
         }
     }
-    return RAD_OK;
+    return early_gate ? RAD_LINK_ENDED : RAD_OK;
 }
 
 extern "C" int cu_rad_all_gather(const RadArgs* a, RadStream s) {
@@ -1329,12 +1886,14 @@ extern "C" int cu_rad_all_gather(const RadArgs* a, RadStream s) {
     const int64_t numel = rad_param_geti(a->p, a->n_p, "numel", 0);
     if (numel <= 0) return RAD_OK;
     const int64_t row = rad_param_geti(a->p, a->n_p, "row", 0);
+    const int64_t lg  = rad_param_geti(a->p, a->n_p, "link_gate", 0);
+    uint64_t* const early_gate = (!inst->host && lg != 0) ? reinterpret_cast<uint64_t*>((uintptr_t)lg) : nullptr;
     const int64_t nbytes = numel * inst->esize;
     const int64_t row_bytes = row > 0 ? (row * inst->esize) : 0;
     const cudaStream_t stream = reinterpret_cast<cudaStream_t>(s);
 
     /* Bit-identical NCCL fast-path for huge flat contiguous all_gather when installed. */
-    if (row_bytes == 0 && inst->nccl && (size_t)nbytes >= kNcclMinBytes) {
+    if (row_bytes == 0 && !early_gate && inst->nccl && (size_t)nbytes >= kNcclMinBytes) {
         if (cu_nccl_all_gather_bytes(inst->nccl, a->t[0].data, a->t[1].data, (size_t)nbytes,
                                      stream) == 0)
             return RAD_OK;
@@ -1343,14 +1902,16 @@ extern "C" int cu_rad_all_gather(const RadArgs* a, RadStream s) {
     if (row_bytes == 0) {
         for (int64_t off = 0; off < nbytes; off += inst->slot_bytes) {
             const int64_t chunk = std::min<int64_t>(inst->slot_bytes, nbytes - off);
+            const bool last = (off + chunk >= nbytes);
             const int nb = choose_blocks((chunk + 15) >> 4, 0);
             cu_all_gather_kernel<<<nb, kArThreads, 0, stream>>>(
                 reinterpret_cast<const uint8_t*>(a->t[0].data) + off,
                 reinterpret_cast<uint8_t*>(a->t[1].data) + off,
                 inst->peers, inst->my_seq, chunk, nbytes, 0, inst->slot16,
-                inst->rank, inst->world);
+                inst->rank, inst->world,
+                last ? early_gate : nullptr, last ? inst->my_gate_ctr : nullptr);
         }
-        return RAD_OK;
+        return early_gate ? RAD_LINK_ENDED : RAD_OK;
     }
 
     /* Row-interleaved gather: window on whole rows so output offsets align cleanly. */
@@ -1359,14 +1920,16 @@ extern "C" int cu_rad_all_gather(const RadArgs* a, RadStream s) {
     const int64_t rows_per_win = std::max<int64_t>(1, inst->slot_bytes / row_bytes);
     for (int64_t r0 = 0; r0 < total_rows; r0 += rows_per_win) {
         const int64_t rc = std::min<int64_t>(rows_per_win, total_rows - r0);
+        const bool last = (r0 + rc >= total_rows);
         const int64_t cb = rc * row_bytes;
         const int nb = choose_blocks((cb + 15) >> 4, 0);
         cu_all_gather_kernel<<<nb, kArThreads, 0, stream>>>(
             reinterpret_cast<const uint8_t*>(a->t[0].data) + r0 * row_bytes,
             reinterpret_cast<uint8_t*>(a->t[1].data) + r0 * (int64_t)inst->world * row_bytes,
-            inst->peers, inst->my_seq, cb, 0, row_bytes, inst->slot16, inst->rank, inst->world);
+            inst->peers, inst->my_seq, cb, 0, row_bytes, inst->slot16, inst->rank, inst->world,
+            last ? early_gate : nullptr, last ? inst->my_gate_ctr : nullptr);
     }
-    return RAD_OK;
+    return early_gate ? RAD_LINK_ENDED : RAD_OK;
 }
 
 namespace {
@@ -1486,4 +2049,207 @@ extern "C" int cu_rad_ar_rmsnorm_quant_i8g(const RadArgs* a, RadStream s) {
     const RadTensor* scalar = a->n_t >= 8 ? &a->t[7] : nullptr;
     return launch_ar_rmsnorm_common<4>(a, s, &a->t[0], &a->t[1], &a->t[2], w_post, scalar,
                                        ob, &a->t[3], &a->t[4]);
+}
+
+/* ---- Fused MoE-Gather + AR + HC / RMSNorm+FWHT128 / mHC launches ---- */
+
+extern "C" int64_t cu_rad_ar_gather_inv_scratch(const RadArgs* a) {
+    if (!a) return 0;
+    const int64_t M     = rad_param_geti(a->p, a->n_p, "M", 0);
+    const int64_t top_k = rad_param_geti(a->p, a->n_p, "top_k", 0);
+    if (M <= 0 || top_k <= 0) return 0;
+    const int64_t raw = M * top_k * (int64_t)sizeof(int32_t);
+    return (raw + 255) & ~255ll;
+}
+
+extern "C" int cu_rad_ar_hc_write(const RadArgs* a, RadStream s) {
+    const auto* inst = reinterpret_cast<const CuArInst*>(a ? a->instance : nullptr);
+    if (!inst) return RAD_E_STATE;
+    if (!a || a->n_t < 3 || !a->t[0].data || !a->t[1].data || !a->t[2].data) return RAD_E_INVAL;
+    const RadTensor &Y = a->t[0], &Inj = a->t[1], &H = a->t[2];
+    if (Y.dtype != RAD_BF16 || Inj.dtype != RAD_BF16 || H.dtype != RAD_BF16) return RAD_E_DTYPE;
+    const int64_t M  = rad_param_geti(a->p, a->n_p, "M", Y.rank >= 2 ? Y.shape[0] : 1);
+    const int64_t n  = rad_param_geti(a->p, a->n_p, "n", Y.rank >= 2 ? Y.shape[1] : Y.shape[0]);
+    const int64_t hc = rad_param_geti(a->p, a->n_p, "hc", 2);
+    if (M <= 0) return RAD_OK;
+    if (n <= 0 || (n & 7) != 0 || hc < 2 || hc > 8) return RAD_E_SHAPE;
+    const int64_t row_w16 = n >> 3;
+    const int nb_cap = (int)std::min<int64_t>(inst->slot16 / row_w16, kMaxBlocks);
+    if (nb_cap < 1) return RAD_E_SCRATCH;
+    const int nb = (int)std::min<int64_t>(M, nb_cap);
+    const int irow = (Inj.rank >= 2 && Inj.stride[0] > 0) ? (int)Inj.stride[0] : (int)hc;
+    const int hrow = (H.rank >= 2 && H.stride[0] > 0) ? (int)H.stride[0] : (int)(hc * n);
+    cu_ar_hc_write_kernel<<<nb, kArThreads, 0, reinterpret_cast<cudaStream_t>(s)>>>(
+        nullptr, nullptr, false, nullptr, nullptr, nullptr, 0, 0, 0, 0, 0, false,
+        reinterpret_cast<uint16_t*>(Y.data), reinterpret_cast<const uint16_t*>(Inj.data),
+        reinterpret_cast<uint16_t*>(H.data), inst->peers, inst->my_seq,
+        (int)M, (int)n, (int)hc, irow, hrow, inst->slot16, inst->rank, inst->world);
+    return RAD_OK;
+}
+
+extern "C" int cu_rad_ar_gather_hc_write(const RadArgs* a, RadStream s) {
+    const auto* inst = reinterpret_cast<const CuArInst*>(a ? a->instance : nullptr);
+    if (!inst) return RAD_E_STATE;
+    if (!a || a->n_t < 8) return RAD_E_INVAL;
+    const RadTensor &YE = a->t[0], &EW = a->t[1], &SO = a->t[2];
+    const RadTensor &SH = a->t[3], &SG = a->t[4];
+    const RadTensor &Y  = a->t[5], &Inj = a->t[6], &H = a->t[7];
+    if (!YE.data || !EW.data || !SO.data || !Y.data || !Inj.data || !H.data) return RAD_E_INVAL;
+    if (YE.dtype != RAD_BF16 || Y.dtype != RAD_BF16 || Inj.dtype != RAD_BF16 || H.dtype != RAD_BF16)
+        return RAD_E_DTYPE;
+    if ((EW.dtype != RAD_BF16 && EW.dtype != RAD_F32) || SO.dtype != RAD_I32) return RAD_E_DTYPE;
+
+    const int64_t M     = rad_param_geti(a->p, a->n_p, "M", Y.rank >= 2 ? Y.shape[0] : 1);
+    const int64_t n     = rad_param_geti(a->p, a->n_p, "n", Y.rank >= 2 ? Y.shape[1] : Y.shape[0]);
+    const int64_t hc    = rad_param_geti(a->p, a->n_p, "hc", 2);
+    const int64_t top_k = rad_param_geti(a->p, a->n_p, "top_k", 1);
+    if (M <= 0) return RAD_OK;
+    if (n <= 0 || (n & 7) != 0 || hc < 2 || hc > 8 || top_k < 1 || top_k > 64) return RAD_E_SHAPE;
+
+    const int64_t T = M * top_k;
+    const int64_t inv_bytes = (T * (int64_t)sizeof(int32_t) + 255) & ~255ll;
+    if (!a->scratch || a->scratch_bytes < inv_bytes) return RAD_E_SCRATCH;
+
+    const int64_t row_w16 = n >> 3;
+    const int nb_cap = (int)std::min<int64_t>(inst->slot16 / row_w16, kMaxBlocks);
+    if (nb_cap < 1) return RAD_E_SCRATCH;
+    const int nb = (int)std::min<int64_t>(M, nb_cap);
+
+    const cudaStream_t stream = reinterpret_cast<cudaStream_t>(s);
+    auto* inv = reinterpret_cast<int32_t*>(a->scratch);
+    if (cudaMemsetAsync(inv, 0xff, (size_t)T * sizeof(int32_t), stream) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return RAD_E_DEVICE;
+    }
+    const unsigned igrid = (unsigned)((T + 255) / 256);
+    cu_moe_build_inv_kernel<<<igrid > 0 ? igrid : 1u, 256, 0, stream>>>(
+        reinterpret_cast<const int32_t*>(SO.data), inv, (int)T);
+
+    const char* act = rad_param_gets(a->p, a->n_p, "act", "none");
+    const bool act_sig = act && std::strcmp(act, "sigmoid") == 0;
+    const int ye_ld = (YE.rank >= 2 && YE.stride[0] > 0) ? (int)YE.stride[0] : (int)n;
+    const int ew_ld = (EW.rank >= 2 && EW.stride[0] > 0) ? (int)EW.stride[0] : (int)top_k;
+    const int sh_ld = (SH.data && SH.rank >= 2 && SH.stride[0] > 0) ? (int)SH.stride[0] : (int)n;
+    const int sg_ld = (SG.data && SG.rank >= 2 && SG.stride[0] > 0) ? (int)SG.stride[0] : 1;
+    const int irow  = (Inj.rank >= 2 && Inj.stride[0] > 0) ? (int)Inj.stride[0] : (int)hc;
+    const int hrow  = (H.rank >= 2 && H.stride[0] > 0) ? (int)H.stride[0] : (int)(hc * n);
+
+    cu_ar_hc_write_kernel<<<nb, kArThreads, 0, stream>>>(
+        reinterpret_cast<const uint16_t*>(YE.data), EW.data, EW.dtype == RAD_F32, inv,
+        SH.data ? reinterpret_cast<const uint16_t*>(SH.data) : nullptr,
+        SG.data ? reinterpret_cast<const uint16_t*>(SG.data) : nullptr,
+        ye_ld, ew_ld, sh_ld, sg_ld, (int)top_k, act_sig,
+        reinterpret_cast<uint16_t*>(Y.data), reinterpret_cast<const uint16_t*>(Inj.data),
+        reinterpret_cast<uint16_t*>(H.data), inst->peers, inst->my_seq,
+        (int)M, (int)n, (int)hc, irow, hrow, inst->slot16, inst->rank, inst->world);
+    return RAD_OK;
+}
+
+extern "C" int cu_rad_ar_gather_rmsnorm_had_quant_i8g(const RadArgs* a, RadStream s) {
+    const auto* inst = reinterpret_cast<const CuArInst*>(a ? a->instance : nullptr);
+    if (!inst) return RAD_E_STATE;
+    if (!a || a->n_t < 6) return RAD_E_INVAL;
+    const RadTensor &YE = a->t[0], &EW = a->t[1], &SO = a->t[2];
+    const RadTensor &W  = a->t[3], &Q  = a->t[4], &SC = a->t[5];
+    const RadTensor* OB = a->n_t >= 7 ? &a->t[6] : nullptr;
+    const RadTensor* XO = a->n_t >= 8 ? &a->t[7] : nullptr;
+    if (!YE.data || !EW.data || !SO.data || !W.data || !Q.data || !SC.data) return RAD_E_INVAL;
+    if (YE.dtype != RAD_BF16 || (W.dtype != RAD_BF16 && W.dtype != RAD_F32) ||
+        (EW.dtype != RAD_BF16 && EW.dtype != RAD_F32) || SO.dtype != RAD_I32)
+        return RAD_E_DTYPE;
+
+    const int64_t M     = rad_param_geti(a->p, a->n_p, "M", Q.rank >= 2 ? Q.shape[0] : 1);
+    const int64_t n     = rad_param_geti(a->p, a->n_p, "n", Q.rank >= 2 ? Q.shape[1] : Q.shape[0]);
+    const int64_t top_k = rad_param_geti(a->p, a->n_p, "top_k", 1);
+    const int64_t group = rad_param_geti(a->p, a->n_p, "group", 128);
+    const int inv_given = (int)rad_param_geti(a->p, a->n_p, "inv_given", 0);
+    if (M <= 0) return RAD_OK;
+    if (n <= 0 || (group != 128 && group != 256) || (n % group) != 0 || top_k < 1 || top_k > 64)
+        return RAD_E_SHAPE;
+
+    const int64_t row_w16 = n >> 3;
+    const int nb_cap = (int)std::min<int64_t>(inst->slot16 / row_w16, kMaxBlocks);
+    if (nb_cap < 1) return RAD_E_SCRATCH;
+    const int overlap = (int)rad_param_geti(a->p, a->n_p, "overlap", 0);
+    const int nb = (int)std::min<int64_t>(M, std::min<int>(nb_cap, overlap ? kOverlapBlk : kMaxBlocks));
+
+    const cudaStream_t stream = reinterpret_cast<cudaStream_t>(s);
+    const int32_t* inv = nullptr;
+    if (inv_given) {
+        inv = reinterpret_cast<const int32_t*>(SO.data);
+    } else {
+        const int64_t T = M * top_k;
+        const int64_t inv_bytes = (T * (int64_t)sizeof(int32_t) + 255) & ~255ll;
+        if (!a->scratch || a->scratch_bytes < inv_bytes) return RAD_E_SCRATCH;
+        auto* inv_w = reinterpret_cast<int32_t*>(a->scratch);
+        if (cudaMemsetAsync(inv_w, 0xff, (size_t)T * sizeof(int32_t), stream) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return RAD_E_DEVICE;
+        }
+        const unsigned igrid = (unsigned)((T + 255) / 256);
+        cu_moe_build_inv_kernel<<<igrid > 0 ? igrid : 1u, 256, 0, stream>>>(
+            reinterpret_cast<const int32_t*>(SO.data), inv_w, (int)T);
+        inv = inv_w;
+    }
+
+    const float eps  = (float)rad_param_getf(a->p, a->n_p, "eps", 1e-6);
+    const float wadd = (float)rad_param_getf(a->p, a->n_p, "wadd", 0.0);
+    const int ye_ld = (YE.rank >= 2 && YE.stride[0] > 0) ? (int)YE.stride[0] : (int)n;
+    const int ew_ld = (EW.rank >= 2 && EW.stride[0] > 0) ? (int)EW.stride[0] : (int)top_k;
+    const int qp = (Q.rank >= 2 && Q.stride[0] > 0) ? (int)Q.stride[0] : (int)n;
+    const int sp = (SC.rank >= 2 && SC.stride[0] > 0) ? (int)SC.stride[0] : (int)(n / group);
+    const int yp = (OB && OB->data && OB->rank >= 2 && OB->stride[0] > 0) ? (int)OB->stride[0] : (int)n;
+    const int xp = (XO && XO->data && XO->rank >= 2 && XO->stride[0] > 0) ? (int)XO->stride[0] : (int)n;
+
+    if (group == 256) {
+        cu_ar_gather_rmsnorm_had_i8g_kernel<2><<<nb, kNormThreads, 0, stream>>>(
+            reinterpret_cast<const uint16_t*>(YE.data), EW.data, EW.dtype == RAD_F32,
+            inv, ye_ld, ew_ld, (int)top_k, W.data, W.dtype == RAD_F32,
+            reinterpret_cast<int8_t*>(Q.data), reinterpret_cast<float*>(SC.data),
+            (OB && OB->data) ? reinterpret_cast<uint16_t*>(OB->data) : nullptr,
+            (XO && XO->data) ? reinterpret_cast<uint16_t*>(XO->data) : nullptr,
+            inst->peers, inst->my_seq, (int)M, (int)n, eps, wadd, qp, sp, yp, xp,
+            inst->slot16, inst->rank, inst->world);
+    } else {
+        cu_ar_gather_rmsnorm_had_i8g_kernel<1><<<nb, kNormThreads, 0, stream>>>(
+            reinterpret_cast<const uint16_t*>(YE.data), EW.data, EW.dtype == RAD_F32,
+            inv, ye_ld, ew_ld, (int)top_k, W.data, W.dtype == RAD_F32,
+            reinterpret_cast<int8_t*>(Q.data), reinterpret_cast<float*>(SC.data),
+            (OB && OB->data) ? reinterpret_cast<uint16_t*>(OB->data) : nullptr,
+            (XO && XO->data) ? reinterpret_cast<uint16_t*>(XO->data) : nullptr,
+            inst->peers, inst->my_seq, (int)M, (int)n, eps, wadd, qp, sp, yp, xp,
+            inst->slot16, inst->rank, inst->world);
+    }
+    return RAD_OK;
+}
+
+extern "C" int cu_rad_ar_mhc_post(const RadArgs* a, RadStream s) {
+    const auto* inst = reinterpret_cast<const CuArInst*>(a ? a->instance : nullptr);
+    if (!inst) return RAD_E_STATE;
+    if (!a || a->n_t < 5) return RAD_E_INVAL;
+    const RadTensor &X = a->t[0], &H = a->t[1], &P = a->t[2], &C = a->t[3], &O = a->t[4];
+    if (!X.data || !H.data || !P.data || !C.data || !O.data) return RAD_E_INVAL;
+    if (X.dtype != RAD_BF16 || H.dtype != RAD_BF16 || O.dtype != RAD_BF16 ||
+        P.dtype != RAD_F32 || C.dtype != RAD_F32)
+        return RAD_E_DTYPE;
+    const int64_t M  = rad_param_geti(a->p, a->n_p, "M", X.rank >= 2 ? X.shape[0] : 1);
+    const int64_t n  = rad_param_geti(a->p, a->n_p, "n", X.rank >= 2 ? X.shape[1] : X.shape[0]);
+    const int64_t hc = rad_param_geti(a->p, a->n_p, "hc", 2);
+    if (M <= 0) return RAD_OK;
+    if (n <= 0 || (n & 7) != 0 || hc < 2 || hc > 8) return RAD_E_SHAPE;
+    const int64_t row_w16 = n >> 3;
+    const int nb_cap = (int)std::min<int64_t>(inst->slot16 / row_w16, kMaxBlocks);
+    if (nb_cap < 1) return RAD_E_SCRATCH;
+    const int nb = (int)std::min<int64_t>(M, nb_cap);
+    const int hrow = (H.rank >= 2 && H.stride[0] > 0) ? (int)H.stride[0] : (int)(hc * n);
+    const int orow = (O.rank >= 2 && O.stride[0] > 0) ? (int)O.stride[0] : (int)(hc * n);
+    const int prow = (P.rank >= 2 && P.stride[0] > 0) ? (int)P.stride[0] : (int)hc;
+    const int crow = (C.rank >= 2 && C.stride[0] > 0) ? (int)C.stride[0] : (int)(hc * hc);
+    cu_ar_mhc_post_kernel<<<nb, kArThreads, 0, reinterpret_cast<cudaStream_t>(s)>>>(
+        reinterpret_cast<uint16_t*>(X.data), reinterpret_cast<const uint16_t*>(H.data),
+        reinterpret_cast<const float*>(P.data), reinterpret_cast<const float*>(C.data),
+        reinterpret_cast<uint16_t*>(O.data), inst->peers, inst->my_seq,
+        (int)M, (int)n, (int)hc, hrow, orow, prow, crow,
+        inst->slot16, inst->rank, inst->world);
+    return RAD_OK;
 }

@@ -181,6 +181,31 @@ static const RadConstraint cCuArRmsNormQuantI8g[] = {
     C_GE("world_size", 2), C_LE("world_size", 8), C_GE("M", 1),
     C_GE("n", 128), C_DIV("n", 128), C_IN("dtype", "bf16"), C_EQ(RAD_FACT_P2P, 1),
 };
+static const RadConstraint cCuArHcWrite[] = {
+    C_GE("world_size", 2), C_LE("world_size", 8), C_GE("M", 1),
+    C_GE("n", 8), C_DIV("n", 8), C_GE("hc", 2), C_LE("hc", 8),
+    C_IN("dtype", "bf16"), C_EQ(RAD_FACT_P2P, 1),
+};
+static const RadConstraint cCuArGatherHcWrite[] = {
+    C_GE("world_size", 2), C_LE("world_size", 8), C_GE("M", 1),
+    C_GE("n", 8), C_DIV("n", 8), C_GE("hc", 2), C_LE("hc", 8),
+    C_GE("top_k", 1), C_LE("top_k", 64), C_IN("dtype", "bf16"), C_EQ(RAD_FACT_P2P, 1),
+};
+static const RadConstraint cCuArGatherRmsNormHad128[] = {
+    C_GE("world_size", 2), C_LE("world_size", 8), C_GE("M", 1),
+    C_GE("n", 128), C_DIV("n", 128), C_EQ("group", 128),
+    C_GE("top_k", 1), C_LE("top_k", 64), C_IN("dtype", "bf16"), C_EQ(RAD_FACT_P2P, 1),
+};
+static const RadConstraint cCuArGatherRmsNormHad256[] = {
+    C_GE("world_size", 2), C_LE("world_size", 8), C_GE("M", 1),
+    C_GE("n", 256), C_DIV("n", 256), C_EQ("group", 256),
+    C_GE("top_k", 1), C_LE("top_k", 64), C_IN("dtype", "bf16"), C_EQ(RAD_FACT_P2P, 1),
+};
+static const RadConstraint cCuArMhcPost[] = {
+    C_GE("world_size", 2), C_LE("world_size", 8), C_GE("M", 1),
+    C_GE("n", 8), C_DIV("n", 8), C_GE("hc", 2), C_LE("hc", 8),
+    C_IN("dtype", "bf16"), C_EQ(RAD_FACT_P2P, 1),
+};
 
 #ifdef CU_HAVE_GGML
 #define CU_GG_T256 "q2_K q3_K q4_K q5_K q6_K iq4_xs iq2_xxs iq2_xs iq2_s iq3_xxs iq3_s iq1_s iq1_m"
@@ -504,6 +529,39 @@ static const RadKernelInfo kKernels[] = {
       "bf16 x inout -> i8 q + f32 scale (+ optional bf16 out)",
       RAD_DOMAIN_DEVICE, CU_PRIO, ROW(cCuArRmsNormQuantI8g), NOTUNE,
       cu_ar_ln_init, cu_ar_fini, cu_rad_ar_rmsnorm_quant_i8g, nullptr, nullptr, nullptr, nullptr },
+    { "cu_ar_hc_write", "ar_hc_write", "ar",
+      "CUDA fused exact P2P all-reduce + gated multi-stream residual write h[s] += inj[s] * y",
+      "world_size 2..8, n%8==0, hc 2..8, dtype=bf16, peer-accessible, CUDA-graph safe",
+      "bf16 y inout, inj, h inout",
+      RAD_DOMAIN_DEVICE, CU_PRIO, ROW(cCuArHcWrite), NOTUNE,
+      cu_ar_ln_init, cu_ar_fini, cu_rad_ar_hc_write, nullptr, nullptr, nullptr, nullptr },
+    { "cu_ar_gather_hc_write", "ar_gather_hc_write", "ar",
+      "CUDA fused MoE gather + exact P2P all-reduce + gated multi-stream residual write",
+      "world_size 2..8, n%8==0, hc 2..8, top_k 1..64, dtype=bf16, peer-accessible, CUDA-graph safe",
+      "bf16 y_expert + routing -> bf16 y inout, h inout",
+      RAD_DOMAIN_DEVICE, CU_PRIO, ROW(cCuArGatherHcWrite), NOTUNE,
+      cu_ar_ln_init, cu_ar_fini, cu_rad_ar_gather_hc_write, cu_rad_ar_gather_inv_scratch,
+      nullptr, nullptr, nullptr },
+    { "cu_ar_gather_rmsnorm_had_quant_i8g_128", "ar_gather_rmsnorm_had_quant_i8g", "ar",
+      "CUDA fused MoE gather + exact P2P all-reduce + RMSNorm + FWHT128 + i8 g128 quant",
+      "world_size 2..8, group=128, n%128==0, top_k 1..64, dtype=bf16, peer-accessible, CUDA-graph safe",
+      "bf16 y_expert + routing -> i8 q + f32 scale (+ optional out_bf16, x_out)",
+      RAD_DOMAIN_DEVICE, CU_PRIO, ROW(cCuArGatherRmsNormHad128), NOTUNE,
+      cu_ar_ln_init, cu_ar_fini, cu_rad_ar_gather_rmsnorm_had_quant_i8g,
+      cu_rad_ar_gather_inv_scratch, nullptr, nullptr, nullptr },
+    { "cu_ar_gather_rmsnorm_had_quant_i8g_256", "ar_gather_rmsnorm_had_quant_i8g", "ar",
+      "CUDA fused MoE gather + exact P2P all-reduce + RMSNorm + FWHT128 + i8 g256 quant (IQ8R)",
+      "world_size 2..8, group=256, n%256==0, top_k 1..64, dtype=bf16, peer-accessible, CUDA-graph safe",
+      "bf16 y_expert + routing -> i8 q + f32 scale (+ optional out_bf16, x_out)",
+      RAD_DOMAIN_DEVICE, CU_PRIO, ROW(cCuArGatherRmsNormHad256), NOTUNE,
+      cu_ar_ln_init, cu_ar_fini, cu_rad_ar_gather_rmsnorm_had_quant_i8g,
+      cu_rad_ar_gather_inv_scratch, nullptr, nullptr, nullptr },
+    { "cu_ar_mhc_post", "ar_mhc_post", "ar",
+      "CUDA fused exact P2P all-reduce + mHC post multi-stream residual combine",
+      "world_size 2..8, n%8==0, hc 2..8, dtype=bf16, peer-accessible, CUDA-graph safe",
+      "bf16 x inout, h, f32 post/comb -> bf16 out",
+      RAD_DOMAIN_DEVICE, CU_PRIO, ROW(cCuArMhcPost), NOTUNE,
+      cu_ar_ln_init, cu_ar_fini, cu_rad_ar_mhc_post, nullptr, nullptr, nullptr, nullptr },
 
 #ifdef CU_HAVE_GGML
     /* GGML native-block INT8 Tensor Core prefill (sm_75+ mma.sync, Pascal __dp4a fallback) */
@@ -664,8 +722,13 @@ extern "C" void rad_plugin_close(void) {
 extern "C" int rad_kernel_collective(int i) {
     const RadKernelInfo* k = rad_kernel_at(i);
     if (!k || !k->init) return 0;
-    return (k->init == cu_ar_init || k->init == cu_ar_host_init ||
-            k->init == cu_ar_ln_init || k->init == cu_ar_ln_host_init) ? 1 : 0;
+    const bool coll = (k->init == cu_ar_init || k->init == cu_ar_host_init ||
+                       k->init == cu_ar_ln_init || k->init == cu_ar_ln_host_init);
+    if (!coll) return 0;
+    /* P2P all_reduce and all_gather kernels early-release the card's link_gate after their final
+     * handshake (RAD_LINK_ENDED); _host twins leave early=0 and return RAD_OK cleanly. */
+    if (k->launch == cu_rad_all_reduce || k->launch == cu_rad_all_gather) return 2;
+    return 1;
 }
 
 extern "C" int rad_kernel_concurrent(int i) {

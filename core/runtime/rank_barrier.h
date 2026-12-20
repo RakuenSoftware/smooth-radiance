@@ -1,10 +1,11 @@
-/* rank_barrier.h -- the release point for the tensor-parallel rank threads.
+// SPDX-License-Identifier: Apache-2.0
+/* rank_barrier.h -- adaptive spin-then-condvar release point for tensor-parallel rank threads.
  *
  * Radiance is one process with one thread per rank, each owning one device (spec §1), so the step
- * batch is shared by pointer rather than serialised to other processes. The barrier only
- * establishes happens-before between the scheduler's release and each rank's first rad_issue, and
- * between the ranks' last issue and the scheduler's next batch build. A condvar round trip costs
- * ~1-2 us; an IPC broadcast of the batch costs tens of microseconds per step.
+ * batch is shared by pointer rather than serialised to other processes. During active multi-GPU
+ * decode, ranks arrive within microseconds of each other; a brief adaptive pause-spin (default 4 us,
+ * configurable via RADIANCE_BARRIER_SPIN_US) avoids 10-15 us OS futex wakeup latency while falling
+ * back cleanly to mutex+condvar sleep (0% CPU) whenever ranks are idle between requests.
  *
  * Generation-based (sense reversal), so a fast rank re-entering for the next step cannot slip
  * through a barrier its slower peers have not left yet.
@@ -20,9 +21,7 @@ namespace rad {
 
 class RankBarrier {
 public:
-    explicit RankBarrier(int n_ranks)
-        : n_(n_ranks < 1 ? 1 : n_ranks), waiting_(0), gen_(0),
-          spin_arrived_(0), spin_gen_(0), aborted_atomic_(false) {}
+    explicit RankBarrier(int n_ranks) : n_(n_ranks < 1 ? 1 : n_ranks) {}
 
     RankBarrier(const RankBarrier&) = delete;
     RankBarrier& operator=(const RankBarrier&) = delete;
@@ -34,20 +33,14 @@ public:
      * an exited rank can no longer complete; the engine must be able to exit (spec §17). */
     void abort();
 
-
 private:
-    std::mutex              m_;
-    std::condition_variable cv_;
-    int                     n_;
-    int                     waiting_;
-    uint64_t                gen_;
-    bool                    aborted_ = false;
-    /* Lock-free spin-before-futex fast path: avoids 4x futex round-trips per TP=2 step when
-     * peer ranks arrive within a few microseconds, falling back to cv_ if a peer is slow. */
-    alignas(64) std::atomic<int>      spin_arrived_;
-    alignas(64) std::atomic<uint64_t> spin_gen_;
-    std::atomic<int>                  parked_{ 0 };
-    std::atomic<bool>                 aborted_atomic_;
+    std::mutex                        m_;
+    std::condition_variable           cv_;
+    int                               n_;
+    alignas(64) std::atomic<int>      arrived_{0};
+    alignas(64) std::atomic<uint64_t> gen_{0};
+    std::atomic<int>                  sleepers_{0};
+    std::atomic<bool>                 aborted_{false};
 };
 
 }  /* namespace rad */
