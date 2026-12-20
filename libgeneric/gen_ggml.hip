@@ -535,12 +535,7 @@ void launch_typed(bool use_gemv, hipStream_t stream,
                   int top_k, int sorted_a,
                   void* y, int64_t y_ld,
                   int M, int N, int K, int n_expert) {
-    constexpr bool kQ8 = (T == RAD_GG_Q4_0 || T == RAD_GG_Q4_1 || T == RAD_GG_Q5_0 ||
-                          T == RAD_GG_Q5_1 || T == RAD_GG_Q8_0 || T == RAD_GG_IQ4_NL ||
-                          T == RAD_GG_Q2_K || T == RAD_GG_Q3_K || T == RAD_GG_Q4_K ||
-                          T == RAD_GG_Q5_K || T == RAD_GG_Q6_K || T == RAD_GG_IQ4_XS ||
-                          T == RAD_GG_IQ2_XXS || T == RAD_GG_IQ2_XS || T == RAD_GG_IQ2_S ||
-                          T == RAD_GG_IQ3_XXS || T == RAD_GG_IQ3_S || T == RAD_GG_IQ1_S);
+    constexpr bool kQ8 = (T != RAD_GG_F32);
     if (use_gemv) {
         const dim3 grid((unsigned)((N + 7) / 8), MOE ? (unsigned)n_expert : 1u, 1u);
         if constexpr (kQ8) {

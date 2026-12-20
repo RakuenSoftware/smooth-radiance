@@ -100,7 +100,7 @@ static const RadConstraint cGateQuantFp8[] = {
     C_IN("dtype", "bf16"), C_EQ("group", CDNA_FP8_BLOCK), C_DIV("n", 128)
 };
 #ifdef CDNA_HAVE_GGML
-#define CDNA_GG_T256 "q2_K q3_K q4_K q5_K q6_K iq4_xs"
+#define CDNA_GG_T256 "q2_K q3_K q4_K q5_K q6_K iq4_xs iq2_xxs iq2_xs iq2_s iq3_xxs iq3_s iq1_s iq1_m"
 #define CDNA_GG_T32  "q4_0 q4_1 q5_0 q5_1 q8_0 iq4_nl"
 static const RadConstraint cCdnaGgMfma256[] = {
     C_GE("M", 17), C_GE("N", 1), C_GE("K", 256), C_DIV("K", 256),

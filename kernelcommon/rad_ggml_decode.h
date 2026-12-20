@@ -112,11 +112,15 @@ RAD_GG_HD int rad_ggml_block_bytes(int ty) {
 }
 
 RAD_GG_HD bool rad_ggml_uses_q8_1(int ty) {
+    return ty >= RAD_GG_Q4_0 && ty <= RAD_GG_IQ1_M;
+}
+
+/* True when all 32 elements of a slab share one scale (d0 == d1) and one offset (m0 == m1). */
+RAD_GG_HD constexpr bool rad_ggml_uniform_scale32(int ty) {
     return ty == RAD_GG_Q4_0 || ty == RAD_GG_Q4_1 || ty == RAD_GG_Q5_0 || ty == RAD_GG_Q5_1 ||
-           ty == RAD_GG_Q8_0 || ty == RAD_GG_IQ4_NL || ty == RAD_GG_Q2_K || ty == RAD_GG_Q3_K ||
-           ty == RAD_GG_Q4_K || ty == RAD_GG_Q5_K || ty == RAD_GG_Q6_K || ty == RAD_GG_IQ4_XS ||
-           ty == RAD_GG_IQ2_XXS || ty == RAD_GG_IQ2_XS || ty == RAD_GG_IQ2_S ||
-           ty == RAD_GG_IQ3_XXS || ty == RAD_GG_IQ3_S || ty == RAD_GG_IQ1_S;
+           ty == RAD_GG_Q8_0 || ty == RAD_GG_IQ4_NL || ty == RAD_GG_Q4_K || ty == RAD_GG_Q5_K ||
+           ty == RAD_GG_IQ4_XS || ty == RAD_GG_IQ2_XXS || ty == RAD_GG_IQ3_XXS ||
+           ty == RAD_GG_IQ3_S || ty == RAD_GG_IQ1_S || ty == RAD_GG_F32;
 }
 
 /* Portable exact IEEE-754 half -> float (matches lq::ggml::f16_to_f32 bit for bit). */
@@ -210,11 +214,15 @@ RAD_GG_HD int32_t rad_ggml_sdot4(int32_t a, int32_t b, int32_t c) {
     return __dp4a(a, b, c);
 #elif defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__)
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
-    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__)
+    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__) || \
+    defined(__gfx11_generic__) || defined(__gfx1200__) || defined(__gfx1201__) || \
+    defined(__gfx12_generic__)
     return __builtin_amdgcn_sudot4(true, a, true, b, c, false);
 #elif defined(__gfx906__) || defined(__gfx908__) || defined(__gfx90a__) || defined(__gfx942__) || \
+      defined(__gfx950__) || defined(__gfx9_generic__) || defined(__gfx9_4_generic__) || \
       defined(__gfx1012__) || defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || \
-      defined(__gfx1034__) || defined(__gfx1035__) || defined(__gfx1036__)
+      defined(__gfx1034__) || defined(__gfx1035__) || defined(__gfx1036__) || \
+      defined(__gfx10_3_generic__)
     return __builtin_amdgcn_sdot4(a, b, c, false);
 #else
     const int32_t a0 = (int8_t)(a & 0xFF), a1 = (int8_t)((a >> 8) & 0xFF),
@@ -230,6 +238,27 @@ RAD_GG_HD int32_t rad_ggml_sdot4(int32_t a, int32_t b, int32_t c) {
                   b2 = (int8_t)((b >> 16) & 0xFF), b3 = (int8_t)((b >> 24) & 0xFF);
     return c + a0 * b0 + a1 * b1 + a2 * b2 + a3 * b3;
 #endif
+}
+
+/* Pack 4 unsigned grid bytes (each in [0..63]) with 4 sign bits (1 = negate) into signed int8x4. */
+RAD_GG_HD int32_t rad_ggml_sign_pack4(uint32_t g4, uint32_t s4) {
+    const int v0 = (int)(g4 & 0xFFu);
+    const int v1 = (int)((g4 >> 8) & 0xFFu);
+    const int v2 = (int)((g4 >> 16) & 0xFFu);
+    const int v3 = (int)((g4 >> 24) & 0xFFu);
+    return rad_ggml_pack_i8x4((s4 & 1u) ? -v0 : v0,
+                              (s4 & 2u) ? -v1 : v1,
+                              (s4 & 4u) ? -v2 : v2,
+                              (s4 & 8u) ? -v3 : v3);
+}
+
+/* Pack 4 signed IQ1 grid bytes (each in {-1, 0, +1}) scaled by 8 with offset d8 in {-1, +1}
+ * into signed int8x4 (values in {-9, -7, -1, +1, +7, +9}). */
+RAD_GG_HD int32_t rad_ggml_iq1_pack4(uint32_t g4, int d8) {
+    return rad_ggml_pack_i8x4((int)(int8_t)(g4 & 0xFFu) * 8 + d8,
+                              (int)(int8_t)((g4 >> 8) & 0xFFu) * 8 + d8,
+                              (int)(int8_t)((g4 >> 16) & 0xFFu) * 8 + d8,
+                              (int)(int8_t)((g4 >> 24) & 0xFFu) * 8 + d8);
 }
 
 /* 32-element activation quantized to Q8_1 (44 bytes): 8 packed int8x4 words, scale d, and two
@@ -282,7 +311,7 @@ RAD_GG_HD void rad_ggml_k4_scale_min(int j, const uint8_t* q, uint8_t* d, uint8_
 /* ================================================================== Exact 32-value decoders */
 
 template <int T>
-RAD_GG_HD void rad_ggml_decode32(const uint8_t* row, int unit, float out[32]) {
+RAD_GG_D void rad_ggml_decode32(const uint8_t* row, int unit, float out[32]) {
     using namespace rad_ggml_tbl;
     if constexpr (T == RAD_GG_F32) {
         const float* p = (const float*)(row + (size_t)unit * 128u);
@@ -596,7 +625,7 @@ RAD_GG_HD void rad_ggml_decode32(const uint8_t* row, int unit, float out[32]) {
 /* Integer dot product of the `unit`-th 32-value slab of weight `row` against a Q8_1 activation
  * slab. Uses hardware __dp4a (NVIDIA sm_61+) or __builtin_amdgcn_sdot4 (AMD Vega20/CDNA/RDNA2-4). */
 template <int T>
-RAD_GG_HD float rad_ggml_dot32_q8_1(const uint8_t* row, int unit, const RadGgmlQ8_1& x) {
+RAD_GG_D float rad_ggml_dot32_q8_1(const uint8_t* row, int unit, const RadGgmlQ8_1& x) {
     using namespace rad_ggml_tbl;
     if constexpr (T == RAD_GG_Q8_0) {
         const uint8_t* b = row + (size_t)unit * 34u;
@@ -943,14 +972,56 @@ RAD_GG_HD float rad_ggml_dot32_q8_1(const uint8_t* row, int unit, const RadGgmlQ
             acc = rad_ggml_sdot4((int32_t)(uint32_t)(g >> 32), x.q[2 * l + 1], acc);
         }
         return (dl * x.d) * (float)acc + (dl * delta) * (x.s0 + x.s1);
+    } else if constexpr (T == RAD_GG_IQ1_M) {
+        const int blk = unit >> 3, u = unit & 7;
+        const uint8_t* b = row + (size_t)blk * 56u;
+        const uint16_t s0 = rad_ggml_ld_u16(b + 48);
+        const uint16_t s1 = rad_ggml_ld_u16(b + 50);
+        const uint16_t s2 = rad_ggml_ld_u16(b + 52);
+        const uint16_t s3 = rad_ggml_ld_u16(b + 54);
+        const uint16_t d_u16 = (uint16_t)((s0 >> 12) | ((s1 >> 8) & 0x00F0u) |
+                                          ((s2 >> 4) & 0x0F00u) | (s3 & 0xF000u));
+        const float d = rad_ggml_f16_to_f32(d_u16);
+        const uint16_t scw = (u >> 1) == 0 ? s0 : (u >> 1) == 1 ? s1 : (u >> 1) == 2 ? s2 : s3;
+        const float dl1 = d * (float)(2 * ((scw >> (6 * (u & 1) + 0)) & 7u) + 1u) * 0.125f;
+        const float dl2 = d * (float)(2 * ((scw >> (6 * (u & 1) + 3)) & 7u) + 1u) * 0.125f;
+        const uint8_t* qs = b + 4 * u;
+        const uint8_t h0 = b[32 + 2 * u + 0];
+        const uint8_t h1 = b[32 + 2 * u + 1];
+        const uint32_t idxs[4] = {
+            (uint32_t)qs[0] | (((uint32_t)h0 << 8) & 0x700u),
+            (uint32_t)qs[1] | (((uint32_t)h0 << 4) & 0x700u),
+            (uint32_t)qs[2] | (((uint32_t)h1 << 8) & 0x700u),
+            (uint32_t)qs[3] | (((uint32_t)h1 << 4) & 0x700u),
+        };
+        const int d8s[4] = {
+            (h0 & 0x08u) ? -1 : 1,
+            (h0 & 0x80u) ? -1 : 1,
+            (h1 & 0x08u) ? -1 : 1,
+            (h1 & 0x80u) ? -1 : 1,
+        };
+        int32_t acc0 = 0, acc1 = 0;
+        for (int l = 0; l < 4; ++l) {
+            const uint64_t g = rad_ggml_iq1s_grid[idxs[l]];
+            const int32_t w0 = rad_ggml_iq1_pack4((uint32_t)g, d8s[l]);
+            const int32_t w1 = rad_ggml_iq1_pack4((uint32_t)(g >> 32), d8s[l]);
+            if (l < 2) {
+                acc0 = rad_ggml_sdot4(w0, x.q[2 * l + 0], acc0);
+                acc0 = rad_ggml_sdot4(w1, x.q[2 * l + 1], acc0);
+            } else {
+                acc1 = rad_ggml_sdot4(w0, x.q[2 * l + 0], acc1);
+                acc1 = rad_ggml_sdot4(w1, x.q[2 * l + 1], acc1);
+            }
+        }
+        return x.d * (dl1 * (float)acc0 + dl2 * (float)acc1);
     } else {
-        /* Fallback for IQ1_M (4 per-8-elem deltas) / F32 (should call dot32_f32 instead). */
+        /* Fallback for F32 logical operand (uses dot32_f32). */
         return 0.0f;
     }
 }
 
 template <int T>
-RAD_GG_HD float rad_ggml_dot32_f32(const uint8_t* row, int unit, const float x[32]) {
+RAD_GG_D float rad_ggml_dot32_f32(const uint8_t* row, int unit, const float x[32]) {
     float w[32];
     rad_ggml_decode32<T>(row, unit, w);
     float acc = 0.0f;
@@ -958,8 +1029,8 @@ RAD_GG_HD float rad_ggml_dot32_f32(const uint8_t* row, int unit, const float x[3
     return acc;
 }
 
-/* Unpacked 32-value integer-code weight slab for tiled sdot4/dp4a, RDNA3 wmma_i8, and CDNA
- * mfma_i8 kernels:
+/* Unpacked 32-value integer-code weight slab for tiled sdot4/dp4a, RDNA3 wmma_i8, CDNA mfma_i8,
+ * and NVIDIA CUDA mma.sync kernels:
  *   value j in [0..15]  = d0 * int8(q[j]) + m0
  *   value j in [16..31] = d1 * int8(q[j]) + m1
  */
@@ -970,7 +1041,7 @@ struct RadGgmlW32Q8 {
 };
 
 template <int T>
-RAD_GG_HD void rad_ggml_unpack_w32_q8(const uint8_t* row, int unit, RadGgmlW32Q8* out) {
+RAD_GG_D void rad_ggml_unpack_w32_q8(const uint8_t* row, int unit, RadGgmlW32Q8* out) {
     using namespace rad_ggml_tbl;
     if constexpr (T == RAD_GG_Q8_0) {
         const uint8_t* b = row + (size_t)unit * 34u;
@@ -1268,6 +1339,40 @@ RAD_GG_HD void rad_ggml_unpack_w32_q8(const uint8_t* row, int unit, RadGgmlW32Q8
         }
         out->d0 = out->d1 = dl;
         out->m0 = out->m1 = dl * delta;
+    } else if constexpr (T == RAD_GG_IQ1_M) {
+        const int blk = unit >> 3, u = unit & 7;
+        const uint8_t* b = row + (size_t)blk * 56u;
+        const uint16_t s0 = rad_ggml_ld_u16(b + 48);
+        const uint16_t s1 = rad_ggml_ld_u16(b + 50);
+        const uint16_t s2 = rad_ggml_ld_u16(b + 52);
+        const uint16_t s3 = rad_ggml_ld_u16(b + 54);
+        const uint16_t d_u16 = (uint16_t)((s0 >> 12) | ((s1 >> 8) & 0x00F0u) |
+                                          ((s2 >> 4) & 0x0F00u) | (s3 & 0xF000u));
+        const float d = rad_ggml_f16_to_f32(d_u16);
+        const uint16_t scw = (u >> 1) == 0 ? s0 : (u >> 1) == 1 ? s1 : (u >> 1) == 2 ? s2 : s3;
+        const uint8_t* qs = b + 4 * u;
+        const uint8_t h0 = b[32 + 2 * u + 0];
+        const uint8_t h1 = b[32 + 2 * u + 1];
+        const uint32_t idxs[4] = {
+            (uint32_t)qs[0] | (((uint32_t)h0 << 8) & 0x700u),
+            (uint32_t)qs[1] | (((uint32_t)h0 << 4) & 0x700u),
+            (uint32_t)qs[2] | (((uint32_t)h1 << 8) & 0x700u),
+            (uint32_t)qs[3] | (((uint32_t)h1 << 4) & 0x700u),
+        };
+        const int d8s[4] = {
+            (h0 & 0x08u) ? -1 : 1,
+            (h0 & 0x80u) ? -1 : 1,
+            (h1 & 0x08u) ? -1 : 1,
+            (h1 & 0x80u) ? -1 : 1,
+        };
+        for (int l = 0; l < 4; ++l) {
+            const uint64_t g = rad_ggml_iq1s_grid[idxs[l]];
+            out->q[2 * l + 0] = rad_ggml_iq1_pack4((uint32_t)g, d8s[l]);
+            out->q[2 * l + 1] = rad_ggml_iq1_pack4((uint32_t)(g >> 32), d8s[l]);
+        }
+        out->d0 = d * (float)(2 * ((scw >> (6 * (u & 1) + 0)) & 7u) + 1u) * 0.125f;
+        out->d1 = d * (float)(2 * ((scw >> (6 * (u & 1) + 3)) & 7u) + 1u) * 0.125f;
+        out->m0 = out->m1 = 0.0f;
     } else if constexpr (T == RAD_GG_F32) {
         const float* fp = (const float*)(row + (size_t)unit * 128u);
         RadGgmlQ8_1 qf;

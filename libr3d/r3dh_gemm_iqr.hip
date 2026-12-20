@@ -80,14 +80,12 @@ __device__ __forceinline__ uint32_t red16_row(uint32_t lane) {
  * byte in every byte lane sums the value's bytes and multiplies in one instruction). */
 /* The GEMV's register budget (the `vgpr` tune axis): amdgpu_num_vgpr takes a literal, so the
  * budget travels as a waves-per-EU minimum (the attribute accepts a template-dependent value).
- * gfx11 has 1536 VGPRs a SIMD at granule 8: 12 waves is <= 128 VGPR, 8 waves <= 192. The default
- * is a one-wave floor, i.e. unconstrained: it reproduces the pre-axis object exactly (a floor of
- * 8 waves, the 192-VGPR budget, moves the down-proj GEMV from 115 to 120 VGPR and reschedules
- * it, measured on gfx1100 -- the allocator reads the floor as a target, not just a cap). */
+ * 1536-VGPR parts (gfx1100/1101/1151): 12 waves <= 128 VGPR, 8 waves <= 192 VGPR.
+ * 1024-VGPR parts (gfx1102/1103/1150/gfx11-generic): 8 waves <= 128 VGPR, 5 waves <= 192 VGPR. */
 #define R3DH_IQR_DEF_WAVES 1
 
 template <class F, uint32_t MT, uint32_t KW, uint32_t VG, class CH>
-__global__ __launch_bounds__(KW * kWave) __attribute__((amdgpu_waves_per_eu(VG == 128u ? 12 : (VG == 192u ? 8 : R3DH_IQR_DEF_WAVES))))
+__global__ __launch_bounds__(KW * kWave) __attribute__((amdgpu_waves_per_eu(VG == 128u ? R3DH_WAVES_1536_VAL(12, 8) : (VG == 192u ? R3DH_WAVES_1536_VAL(8, 5) : R3DH_IQR_DEF_WAVES))))
 void iqr_gemv_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restrict__ XS,
                      uint16_t* __restrict__ Y, uint32_t N, uint32_t x_ld, uint32_t xs_ld) {
     using D = Dec<F, true>;

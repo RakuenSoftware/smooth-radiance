@@ -967,10 +967,51 @@ void r3dh_attn_prefill_merge(const float* __restrict__ part, uint16_t* __restric
     for (int i = 0; i < DPL; ++i) dst[i] = f32_to_bf16(o[i] * inv);
 }
 
-// The launch every prefill geometry shares: the attention kernel over q tiles x KV heads x
-// (sequences x splits), then the merge when it split. Returns 0 or -100 - hipError_t.
+#include <atomic>
+
+// Narrow-form prefill fallback for 1024-VGPR RDNA3 SKUs (gfx1102, gfx1103, gfx1150, gfx11-generic),
+// ported from libhalo/halo_attn_prefill_h256_gqa6.hip: at 24 warps/block (6 waves/SIMD) a 1024-VGPR
+// file gives only 160 VGPRs/wave and spills 464-844 B/lane at head_dim=256. Stepping down to the
+// largest warp count <= 16 that keeps BLOCK_Q whole gives <= 4 waves/SIMD (up to 256 VGPRs/wave)
+// while leaving 1536-VGPR parts (gfx1100/1101/1151) untouched on the 24-warp wide form.
+#define R3DH_PREFILL_SPILL_MIN 384
+#define R3DH_PREFILL_MAX_DEV 64
+
+template <int NWARPS, int GQA>
+constexpr int r3dh_prefill_narrow_nw() {
+    for (int nw = 16; nw > 0; --nw)
+        if ((nw * 16) % GQA == 0) return nw < NWARPS ? nw : 0;
+    return 0;
+}
+
+static inline bool r3dh_prefill_use_narrow(const void* wide, const void* narrow, int nwarps,
+                                           bool one_byte, std::atomic<signed char>* memo) {
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= R3DH_PREFILL_MAX_DEV) {
+        (void)hipGetLastError();
+        return false;
+    }
+    signed char v = memo[dev].load(std::memory_order_relaxed);
+    if (v == 0) {
+        hipFuncAttributes w{}, n{};
+        bool take = false;
+        if (hipFuncGetAttributes(&w, wide) == hipSuccess &&
+            hipFuncGetAttributes(&n, narrow) == hipSuccess) {
+            take = w.numRegs * ((nwarps + 3) / 4) <= 1024 && w.localSizeBytes > n.localSizeBytes &&
+                   (w.localSizeBytes >= R3DH_PREFILL_SPILL_MIN || one_byte);
+        } else {
+            (void)hipGetLastError();
+        }
+        v = take ? 2 : 1;
+        memo[dev].store(v, std::memory_order_relaxed);
+    }
+    return v == 2;
+}
+
+// One form's launch: the attention kernel over q tiles x KV heads x (sequences x splits), then
+// the merge when it split. Returns 0 or -100 - hipError_t.
 template <int NWARPS, int TILE, int HEAD_DIM, int GQA, int BS, int KVP, int OPT, int WIN = 0>
-static int r3dh_prefill_launch(const HaloArgs* a, hipStream_t s) {
+static int r3dh_prefill_launch_nw(const HaloArgs* a, hipStream_t s) {
     constexpr int BQ = (NWARPS * 16) / GQA;
     HaloArgs r = *a;
     if (!(r.splits > 1 && r.scratch)) r.splits = 1;
@@ -988,6 +1029,22 @@ static int r3dh_prefill_launch(const HaloArgs* a, hipStream_t s) {
         if (e != hipSuccess) return -100 - (int)e;
     }
     return 0;
+}
+
+// The launch every prefill geometry shares: picks the narrow form on 1024-VGPR targets that spill,
+// otherwise runs the wide form.
+template <int NWARPS, int TILE, int HEAD_DIM, int GQA, int BS, int KVP, int OPT, int WIN = 0>
+static int r3dh_prefill_launch(const HaloArgs* a, hipStream_t s) {
+    constexpr int NWN = r3dh_prefill_narrow_nw<NWARPS, GQA>();
+    if constexpr (NWN > 0) {
+        static std::atomic<signed char> memo[R3DH_PREFILL_MAX_DEV]{};
+        const auto wide   = &r3dh_attn_prefill_kernel<NWARPS, TILE, HEAD_DIM, GQA, BS, KVP, OPT, WIN>;
+        const auto narrow = &r3dh_attn_prefill_kernel<NWN, TILE, HEAD_DIM, GQA, BS, KVP, OPT, WIN>;
+        if (r3dh_prefill_use_narrow(reinterpret_cast<const void*>(wide),
+                                    reinterpret_cast<const void*>(narrow), NWARPS, KVP == 0, memo))
+            return r3dh_prefill_launch_nw<NWN, TILE, HEAD_DIM, GQA, BS, KVP, OPT, WIN>(a, s);
+    }
+    return r3dh_prefill_launch_nw<NWARPS, TILE, HEAD_DIM, GQA, BS, KVP, OPT, WIN>(a, s);
 }
 
 /* ---- gqa 6: libhalo/halo_attn_paged_h256_gqa6.hip geometry, launch, i8 scratch and entries ---- */

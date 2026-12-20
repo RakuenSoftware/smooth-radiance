@@ -57,6 +57,18 @@ __device__ __forceinline__ int r3dh_q_seq(const int* cu_q, int num_seqs, int q_l
 // whose speed rests on a register budget states it here. `n` may depend on template arguments.
 #define R3DH_WAVES(n) __attribute__((amdgpu_waves_per_eu((n), (n))))
 
+// RDNA3 / RDNA3.5 chips split into 1536 VGPRs/SIMD (gfx1100, gfx1101, gfx1151) and 1024 VGPRs/SIMD
+// (gfx1102, gfx1103, gfx1150, and gfx11-generic). Kernels whose occupancy floor targets ~240 VGPRs
+// (6 waves/SIMD on 1536) or 128/192 VGPRs must step down on 1024-VGPR targets so LLVM does not
+// spill into scratch on 7600/780M/890M/gfx11-generic.
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1151__)
+#  define R3DH_VGPR_1536 1
+#else
+#  define R3DH_VGPR_1536 0
+#endif
+#define R3DH_WAVES_1536_VAL(hi, lo) (R3DH_VGPR_1536 ? (hi) : (lo))
+#define R3DH_WAVES_1536(hi, lo)     R3DH_WAVES(R3DH_WAVES_1536_VAL(hi, lo))
+
 typedef short    v8s __attribute__((ext_vector_type(8)));
 typedef float    v8f __attribute__((ext_vector_type(8)));
 typedef float    v2f __attribute__((ext_vector_type(2)));   // what cvt_pk_f32_fp8 actually returns

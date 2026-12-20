@@ -438,6 +438,7 @@ int r3d_gg_dispatch(int ty, hipStream_t stream,
         R3D_GG_CASE(RAD_GG_IQ3_XXS)
         R3D_GG_CASE(RAD_GG_IQ3_S)
         R3D_GG_CASE(RAD_GG_IQ1_S)
+        R3D_GG_CASE(RAD_GG_IQ1_M)
         R3D_GG_CASE(RAD_GG_F32)
         default: return RAD_E_UNSUPPORTED;
     }
