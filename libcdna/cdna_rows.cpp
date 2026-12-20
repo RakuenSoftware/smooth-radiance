@@ -99,6 +99,38 @@ static const RadConstraint cQuantI8g256[] = {
 static const RadConstraint cGateQuantFp8[] = {
     C_IN("dtype", "bf16"), C_EQ("group", CDNA_FP8_BLOCK), C_DIV("n", 128)
 };
+#ifdef CDNA_HAVE_GGML
+#define CDNA_GG_T256 "q2_K q3_K q4_K q5_K q6_K iq4_xs"
+#define CDNA_GG_T32  "q4_0 q4_1 q5_0 q5_1 q8_0 iq4_nl"
+static const RadConstraint cCdnaGgMfma256[] = {
+    C_GE("M", 17), C_GE("N", 1), C_GE("K", 256), C_DIV("K", 256),
+    C_IN("type", CDNA_GG_T256), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cCdnaGgMfma32[] = {
+    C_GE("M", 17), C_GE("N", 1), C_GE("K", 32), C_DIV("K", 32),
+    C_IN("type", CDNA_GG_T32), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cCdnaGgLogitsMfma256[] = {
+    C_GE("M", 17), C_GE("n_vocab", 1), C_GE("n_embd", 256), C_DIV("n_embd", 256),
+    C_IN("type", CDNA_GG_T256), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cCdnaGgLogitsMfma32[] = {
+    C_GE("M", 17), C_GE("n_vocab", 1), C_GE("n_embd", 32), C_DIV("n_embd", 32),
+    C_IN("type", CDNA_GG_T32), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cCdnaGgMoeMfma256[] = {
+    C_GE("M", 17), C_GE("N", 1), C_GE("K", 256), C_DIV("K", 256),
+    C_GE("n_expert", 1), C_LE("n_expert", 4096), C_GE("top_k", 1), C_IN("a_order", "token sorted"),
+    C_IN("type", CDNA_GG_T256), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cCdnaGgMoeMfma32[] = {
+    C_GE("M", 17), C_GE("N", 1), C_GE("K", 32), C_DIV("K", 32),
+    C_GE("n_expert", 1), C_LE("n_expert", 4096), C_GE("top_k", 1), C_IN("a_order", "token sorted"),
+    C_IN("type", CDNA_GG_T32), C_IN("dtype", "bf16"),
+};
+#undef CDNA_GG_T256
+#undef CDNA_GG_T32
+#endif
 static const RadConstraint cRmsQuantFp8[] = {
     C_IN("dtype", "bf16"), C_EQ("group", CDNA_FP8_BLOCK), C_DIV("n", 4)
 };
@@ -898,6 +930,50 @@ static const RadKernelInfo kKernels[] = {
       RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cMoeIqr), NOTUNE,
       nullptr, nullptr, cdna_rad_moe_gemm_iqr_mod4, cdna_rad_moe_gemm_iqr_scratch,
       cdna_layout_moe_iqr_mod4, cdna_relayout_moe_iqr_mod4, nullptr, cdna_unrelayout_moe_iqr_mod4 },
+#ifdef CDNA_HAVE_GGML
+    { "cdna_gemm_nt_ggml_qk256_mfma", "gemm_nt_ggml", "gemm",
+      "CDNA1 mfma_i8 64x64 prefill GEMM over 256-value integer-code GGUF block formats",
+      "M >= 17, any N, K a multiple of 256",
+      "bf16 a and y; q2_K, q3_K, q4_K, q5_K, q6_K, iq4_xs blocks (Q8_1 mfma_i8)",
+      RAD_DOMAIN_DEVICE, 60, ROW(cCdnaGgMfma256), NOTUNE, nullptr, nullptr,
+      cdna_rad_gemm_nt_ggml_mfma, nullptr,
+      cdna_ggml_layout, cdna_ggml_relayout, cdna_shape_gemm_nt_ggml, cdna_ggml_unrelayout },
+    { "cdna_gemm_nt_ggml_qk32_mfma", "gemm_nt_ggml", "gemm",
+      "CDNA1 mfma_i8 64x64 prefill GEMM over 32-value integer-code GGUF block formats",
+      "M >= 17, any N, K a multiple of 32",
+      "bf16 a and y; q4_0, q4_1, q5_0, q5_1, q8_0, iq4_nl blocks (Q8_1 mfma_i8)",
+      RAD_DOMAIN_DEVICE, 60, ROW(cCdnaGgMfma32), NOTUNE, nullptr, nullptr,
+      cdna_rad_gemm_nt_ggml_mfma, nullptr,
+      cdna_ggml_layout, cdna_ggml_relayout, cdna_shape_gemm_nt_ggml, cdna_ggml_unrelayout },
+    { "cdna_logits_gemm_ggml_qk256_mfma", "logits_gemm_ggml", "vocab",
+      "CDNA1 mfma_i8 64x64 prefill logits GEMM over 256-value integer-code GGUF block formats",
+      "M >= 17, any n_vocab, n_embd a multiple of 256",
+      "bf16 x, f32 logits; q2_K, q3_K, q4_K, q5_K, q6_K, iq4_xs blocks",
+      RAD_DOMAIN_DEVICE, 60, ROW(cCdnaGgLogitsMfma256), NOTUNE, nullptr, nullptr,
+      cdna_rad_logits_gemm_ggml_mfma, nullptr,
+      cdna_ggml_layout, cdna_ggml_relayout, cdna_shape_logits_gemm_ggml, cdna_ggml_unrelayout },
+    { "cdna_logits_gemm_ggml_qk32_mfma", "logits_gemm_ggml", "vocab",
+      "CDNA1 mfma_i8 64x64 prefill logits GEMM over 32-value integer-code GGUF block formats",
+      "M >= 17, any n_vocab, n_embd a multiple of 32",
+      "bf16 x, f32 logits; q4_0, q4_1, q5_0, q5_1, q8_0, iq4_nl blocks",
+      RAD_DOMAIN_DEVICE, 60, ROW(cCdnaGgLogitsMfma32), NOTUNE, nullptr, nullptr,
+      cdna_rad_logits_gemm_ggml_mfma, nullptr,
+      cdna_ggml_layout, cdna_ggml_relayout, cdna_shape_logits_gemm_ggml, cdna_ggml_unrelayout },
+    { "cdna_moe_gemm_ggml_qk256_mfma", "moe_gemm_ggml", "moe",
+      "CDNA1 mfma_i8 64x64 prefill MoE GEMM over 256-value integer-code GGUF block formats",
+      "M >= 17, any N, K a multiple of 256, up to 4096 experts",
+      "bf16 a and y; q2_K, q3_K, q4_K, q5_K, q6_K, iq4_xs experts, i32 routing",
+      RAD_DOMAIN_DEVICE, 60, ROW(cCdnaGgMoeMfma256), NOTUNE, nullptr, nullptr,
+      cdna_rad_moe_gemm_ggml_mfma, nullptr,
+      cdna_ggml_layout, cdna_ggml_relayout, cdna_shape_moe_gemm_ggml, cdna_ggml_unrelayout },
+    { "cdna_moe_gemm_ggml_qk32_mfma", "moe_gemm_ggml", "moe",
+      "CDNA1 mfma_i8 64x64 prefill MoE GEMM over 32-value integer-code GGUF block formats",
+      "M >= 17, any N, K a multiple of 32, up to 4096 experts",
+      "bf16 a and y; q4_0, q4_1, q5_0, q5_1, q8_0, iq4_nl experts, i32 routing",
+      RAD_DOMAIN_DEVICE, 60, ROW(cCdnaGgMoeMfma32), NOTUNE, nullptr, nullptr,
+      cdna_rad_moe_gemm_ggml_mfma, nullptr,
+      cdna_ggml_layout, cdna_ggml_relayout, cdna_shape_moe_gemm_ggml, cdna_ggml_unrelayout },
+#endif
 };
 
 #undef CDNA_ATTN_ROWS

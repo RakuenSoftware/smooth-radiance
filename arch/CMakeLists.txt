@@ -22,20 +22,28 @@ if(NOT EXISTS ${RAD_ARCH_INCLUDE_ROOT}/arch)
 endif()
 target_include_directories(rad_abi INTERFACE $<BUILD_INTERFACE:${RAD_ARCH_INCLUDE_ROOT}>)
 
-# Helper for arch plugins that optionally compile libquant's GGML block definitions in-tree
-# (deepseek41, nemotronh). Out of tree, the plugin builds cleanly without GGML block support.
+# Build libquant's GGML block definitions ONCE as a PIC object library so every in-tree
+# architecture plugin can detect and declare all 19 GGUF block formats without duplicating compiles.
+set(_RAD_ARCH_GGML_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../libquant)
+set(_RAD_ARCH_HAVE_GGML OFF)
+if(EXISTS ${_RAD_ARCH_GGML_DIR}/lq_ggml_planes.cpp)
+  add_library(rad_arch_ggml OBJECT
+    ${_RAD_ARCH_GGML_DIR}/lq_ggml_planes.cpp
+    ${_RAD_ARCH_GGML_DIR}/lq_ggml_tables.cpp)
+  set_target_properties(rad_arch_ggml PROPERTIES POSITION_INDEPENDENT_CODE ON)
+  target_include_directories(rad_arch_ggml PRIVATE ${_RAD_ARCH_GGML_DIR})
+  target_link_libraries(rad_arch_ggml PRIVATE radiance::abi)
+  set(_RAD_ARCH_HAVE_GGML ON)
+endif()
+
+# Helper for arch plugins that optionally compile libquant's GGML block definitions in-tree.
+# Out of tree, the plugin builds cleanly without GGML block support.
 function(rad_add_arch_ggml_plugin name src)
-  set(_srcs ${src})
-  set(_ggml ${CMAKE_CURRENT_SOURCE_DIR}/../../libquant)
-  set(_have OFF)
-  if(EXISTS ${_ggml}/lq_ggml_planes.cpp)
-    list(APPEND _srcs ${_ggml}/lq_ggml_planes.cpp ${_ggml}/lq_ggml_tables.cpp)
-    set(_have ON)
-  endif()
-  rad_add_plugin(${name} architectures SOURCES ${_srcs})
-  if(_have)
+  rad_add_plugin(${name} architectures SOURCES ${src})
+  if(_RAD_ARCH_HAVE_GGML)
+    target_sources(${name} PRIVATE $<TARGET_OBJECTS:rad_arch_ggml>)
     target_compile_definitions(${name} PRIVATE RAD_ARCH_HAVE_GGML=1)
-    target_include_directories(${name} PRIVATE ${_ggml})
+    target_include_directories(${name} PRIVATE ${_RAD_ARCH_GGML_DIR})
   endif()
 endfunction()
 
@@ -51,6 +59,14 @@ foreach(d ${RAD_ARCH_DIRS})
   if(EXISTS ${d}/CMakeLists.txt)
     # Each plugin's own build rules, the same ones it uses out of tree.
     add_subdirectory(${a})
+    if(_RAD_ARCH_HAVE_GGML AND TARGET ${a})
+      get_target_property(_defs ${a} COMPILE_DEFINITIONS)
+      if(NOT _defs OR NOT _defs MATCHES "RAD_ARCH_HAVE_GGML")
+        target_sources(${a} PRIVATE $<TARGET_OBJECTS:rad_arch_ggml>)
+        target_compile_definitions(${a} PRIVATE RAD_ARCH_HAVE_GGML=1)
+        target_include_directories(${a} PRIVATE ${_RAD_ARCH_GGML_DIR})
+      endif()
+    endif()
   else()
     # Reported at configure time rather than skipped silently: either a plugin is missing its build
     # file or the directory does not belong here.

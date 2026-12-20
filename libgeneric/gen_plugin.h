@@ -492,6 +492,22 @@ int gen_rad_rmsnorm_quant_i8g(const RadArgs* a, RadStream s);
 int gen_rad_fsq_tanh_round(const RadArgs* a, RadStream s);
 int gen_rad_cfg_zero_euler(const RadArgs* a, RadStream s);
 
+/* --- gen_ggml.hip / gen_ggml_layout.cpp (all 19 GGUF block formats) --- */
+int gen_rad_gemm_nt_ggml_gemv(const RadArgs* a, RadStream s);
+int gen_rad_gemm_nt_ggml_tiled(const RadArgs* a, RadStream s);
+int gen_rad_moe_gemm_ggml_gemv(const RadArgs* a, RadStream s);
+int gen_rad_moe_gemm_ggml_tiled(const RadArgs* a, RadStream s);
+int gen_rad_logits_gemm_ggml_gemv(const RadArgs* a, RadStream s);
+int gen_rad_logits_gemm_ggml_tiled(const RadArgs* a, RadStream s);
+int gen_rad_embed_lookup_ggml(const RadArgs* a, RadStream s);
+int gen_ggml_layout(const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, RadLayout*);
+int gen_ggml_relayout(const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, void*, int64_t);
+int gen_ggml_unrelayout(const RadParam*, int, int, const RadEncoding*, const int*, const void*, int64_t, const RadTensor*, int);
+int gen_shape_gemm_nt_ggml(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int gen_shape_moe_gemm_ggml(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int gen_shape_logits_gemm_ggml(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int gen_shape_embed_lookup_ggml(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+
 #ifdef __cplusplus
 }
 #endif

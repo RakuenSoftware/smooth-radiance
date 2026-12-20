@@ -10,6 +10,8 @@
  * The error bounds carry margin and catch a wrong plane layout, which decodes to noise.
  */
 #include "quant_fixture.h"
+#include "lq_ggml_dequant.h"
+#include "lq_ggml_planes.h"
 #include "lq_ggml_port.h"
 
 #include <cstdint>
@@ -410,6 +412,19 @@ TEST(quantize_refuses_rows_outside_the_weight) {
     CHECK_EQ(q->quantize(o.data(), o.n(), &qw, src.data(), 2, 3, pp), RAD_E_SHAPE);
     CHECK_EQ(q->quantize(o.data(), o.n(), &qw, src.data(), -1, 1, pp), RAD_E_SHAPE);
     CHECK_EQ(q->quantize(o.data(), o.n(), &qw, src.data(), 0, 4, pp), RAD_OK);
+}
+
+TEST(all_nineteen_types_have_pack_and_dequant_hooks) {
+    NEED_LIBQUANT();
+    int count = 0;
+    for (uint32_t t = 0; t < 64; ++t) {
+        const lq::ggml::PlaneKind* k = lq::ggml::plane_kind(t);
+        if (!k) continue;
+        ++count;
+        CHECK(lq::ggml::pack_of(t) != nullptr);
+        CHECK(lq::ggml::dequant_of(t) != nullptr);
+    }
+    CHECK_EQ(count, 19);
 }
 
 RAD_TEST_MAIN()

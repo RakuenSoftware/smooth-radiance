@@ -268,6 +268,20 @@ int cdna_shape_gemm_nt_q_fp8        (const RadParam*, int, int, RadOpdDesc*);
 int cdna_shape_gemm_nt_q_i8a8       (const RadParam*, int, int, RadOpdDesc*);
 int cdna_shape_attn_paged           (const RadParam*, int, int, RadOpdDesc*);
 
+/* cdna_ggml_mfma.hip / cdna_ggml_layout.cpp */
+int cdna_rad_gemm_nt_ggml_mfma      (const RadArgs*, RadStream);
+int cdna_rad_logits_gemm_ggml_mfma  (const RadArgs*, RadStream);
+int cdna_rad_moe_gemm_ggml_mfma     (const RadArgs*, RadStream);
+int cdna_ggml_layout                (const RadParam*, int, int, const RadEncoding*, const int*,
+                                     const RadTensor*, int, RadLayout*);
+int cdna_ggml_relayout              (const RadParam*, int, int, const RadEncoding*, const int*,
+                                     const RadTensor*, int, void*, int64_t);
+int cdna_ggml_unrelayout            (const RadParam*, int, int, const RadEncoding*, const int*,
+                                     const void*, int64_t, const RadTensor*, int);
+int cdna_shape_gemm_nt_ggml         (const RadParam*, int, int, RadOpdDesc*);
+int cdna_shape_logits_gemm_ggml     (const RadParam*, int, int, RadOpdDesc*);
+int cdna_shape_moe_gemm_ggml        (const RadParam*, int, int, RadOpdDesc*);
+
 #ifdef __cplusplus
 }
 #endif

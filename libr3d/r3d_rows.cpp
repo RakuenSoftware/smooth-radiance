@@ -1698,6 +1698,38 @@ static const RadConstraint cHaloGemmNt[] = {
 static const RadConstraint cHaloGemmNt64[] = {
     C_LE("M", 65536), C_DIV("K", 16), C_IN("dtype", "bf16"),
 };
+#ifdef R3D_HAVE_GGML
+#define R3D_GG_T256 "q2_K q3_K q4_K q5_K q6_K iq4_xs"
+#define R3D_GG_T32  "q4_0 q4_1 q5_0 q5_1 q8_0 iq4_nl"
+static const RadConstraint cR3dGgWmma256[] = {
+    C_GE("M", 17), C_GE("N", 1), C_GE("K", 256), C_DIV("K", 256),
+    C_IN("type", R3D_GG_T256), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cR3dGgWmma32[] = {
+    C_GE("M", 17), C_GE("N", 1), C_GE("K", 32), C_DIV("K", 32),
+    C_IN("type", R3D_GG_T32), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cR3dGgLogitsWmma256[] = {
+    C_GE("M", 17), C_GE("n_vocab", 1), C_GE("n_embd", 256), C_DIV("n_embd", 256),
+    C_IN("type", R3D_GG_T256), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cR3dGgLogitsWmma32[] = {
+    C_GE("M", 17), C_GE("n_vocab", 1), C_GE("n_embd", 32), C_DIV("n_embd", 32),
+    C_IN("type", R3D_GG_T32), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cR3dGgMoeWmma256[] = {
+    C_GE("M", 17), C_GE("N", 1), C_GE("K", 256), C_DIV("K", 256),
+    C_GE("n_expert", 1), C_LE("n_expert", 4096), C_GE("top_k", 1), C_IN("a_order", "token sorted"),
+    C_IN("type", R3D_GG_T256), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cR3dGgMoeWmma32[] = {
+    C_GE("M", 17), C_GE("N", 1), C_GE("K", 32), C_DIV("K", 32),
+    C_GE("n_expert", 1), C_LE("n_expert", 4096), C_GE("top_k", 1), C_IN("a_order", "token sorted"),
+    C_IN("type", R3D_GG_T32), C_IN("dtype", "bf16"),
+};
+#undef R3D_GG_T256
+#undef R3D_GG_T32
+#endif
 /* M > 64 is the prefill band, where the skinny row's per-wave fragment loads re-read the
  * activation once per N tile. N >= 128 because a 64- or 128-wide tile over a narrower N computes
  * mostly clamped rows; those shapes (the GDN a|b at 48, the shared-expert gate at 1) stay skinny. */
@@ -3886,6 +3918,45 @@ ROW_DEV_NOTUNE("moe_mxfp8_relu2_fp8", "moe_gemm_q_relu2_fp8", "moe",
     "N multiple 32, K multiple 128, group 128, parts 1, out_group 32, n_expert 2..512, a_order token, dtype mxfp8a8, a_group 32 or 128",
     "E4M3 and E8M0 weights, E4M3 activations and f32 scales; E4M3 codes [T, N] and f32 scales [T, N/32] out",
     R3D_PRIO_ONLY, cMoeMx8Relu2Fp8, r3d_rad_moe_mxfp8_relu2_fp8),
+
+#ifdef R3D_HAVE_GGML
+ROW_DEV_NOTUNE("r3d_gemm_nt_ggml_qk256_wmma", "gemm_nt_ggml", "gemm",
+    "RDNA3 wmma_i8 64x64 prefill GEMM over 256-value integer-code GGUF block formats",
+    "M >= 17, any N, K a multiple of 256",
+    "bf16 a and y; q2_K, q3_K, q4_K, q5_K, q6_K, iq4_xs blocks (Q8_1 wmma_i8)",
+    60, cR3dGgWmma256, r3d_rad_gemm_nt_ggml_wmma, nullptr,
+    r3d_ggml_layout, r3d_ggml_relayout, r3d_shape_gemm_nt_ggml, r3d_ggml_unrelayout),
+ROW_DEV_NOTUNE("r3d_gemm_nt_ggml_qk32_wmma", "gemm_nt_ggml", "gemm",
+    "RDNA3 wmma_i8 64x64 prefill GEMM over 32-value integer-code GGUF block formats",
+    "M >= 17, any N, K a multiple of 32",
+    "bf16 a and y; q4_0, q4_1, q5_0, q5_1, q8_0, iq4_nl blocks (Q8_1 wmma_i8)",
+    60, cR3dGgWmma32, r3d_rad_gemm_nt_ggml_wmma, nullptr,
+    r3d_ggml_layout, r3d_ggml_relayout, r3d_shape_gemm_nt_ggml, r3d_ggml_unrelayout),
+ROW_DEV_NOTUNE("r3d_logits_gemm_ggml_qk256_wmma", "logits_gemm_ggml", "vocab",
+    "RDNA3 wmma_i8 64x64 prefill logits GEMM over 256-value integer-code GGUF block formats",
+    "M >= 17, any n_vocab, n_embd a multiple of 256",
+    "bf16 x, f32 logits; q2_K, q3_K, q4_K, q5_K, q6_K, iq4_xs blocks",
+    60, cR3dGgLogitsWmma256, r3d_rad_logits_gemm_ggml_wmma, nullptr,
+    r3d_ggml_layout, r3d_ggml_relayout, r3d_shape_logits_gemm_ggml, r3d_ggml_unrelayout),
+ROW_DEV_NOTUNE("r3d_logits_gemm_ggml_qk32_wmma", "logits_gemm_ggml", "vocab",
+    "RDNA3 wmma_i8 64x64 prefill logits GEMM over 32-value integer-code GGUF block formats",
+    "M >= 17, any n_vocab, n_embd a multiple of 32",
+    "bf16 x, f32 logits; q4_0, q4_1, q5_0, q5_1, q8_0, iq4_nl blocks",
+    60, cR3dGgLogitsWmma32, r3d_rad_logits_gemm_ggml_wmma, nullptr,
+    r3d_ggml_layout, r3d_ggml_relayout, r3d_shape_logits_gemm_ggml, r3d_ggml_unrelayout),
+ROW_DEV_NOTUNE("r3d_moe_gemm_ggml_qk256_wmma", "moe_gemm_ggml", "moe",
+    "RDNA3 wmma_i8 64x64 prefill MoE GEMM over 256-value integer-code GGUF block formats",
+    "M >= 17, any N, K a multiple of 256, up to 4096 experts",
+    "bf16 a and y; q2_K, q3_K, q4_K, q5_K, q6_K, iq4_xs experts, i32 routing",
+    60, cR3dGgMoeWmma256, r3d_rad_moe_gemm_ggml_wmma, nullptr,
+    r3d_ggml_layout, r3d_ggml_relayout, r3d_shape_moe_gemm_ggml, r3d_ggml_unrelayout),
+ROW_DEV_NOTUNE("r3d_moe_gemm_ggml_qk32_wmma", "moe_gemm_ggml", "moe",
+    "RDNA3 wmma_i8 64x64 prefill MoE GEMM over 32-value integer-code GGUF block formats",
+    "M >= 17, any N, K a multiple of 32, up to 4096 experts",
+    "bf16 a and y; q4_0, q4_1, q5_0, q5_1, q8_0, iq4_nl experts, i32 routing",
+    60, cR3dGgMoeWmma32, r3d_rad_moe_gemm_ggml_wmma, nullptr,
+    r3d_ggml_layout, r3d_ggml_relayout, r3d_shape_moe_gemm_ggml, r3d_ggml_unrelayout),
+#endif
 };
 #undef ROW_DEV_NOTUNE
 #undef ROW_DEV

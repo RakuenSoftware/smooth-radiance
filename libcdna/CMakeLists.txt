@@ -57,6 +57,17 @@ foreach(u ${CDNA_UNITS})
 endforeach()
 
 set(CDNA_DECLARATION cdna_rows.cpp cdna_shapes.cpp)
+set(CDNA_GGML_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../libquant)
+if(EXISTS ${CDNA_GGML_DIR}/lq_ggml_planes.cpp)
+  list(APPEND CDNA_DECLARATION
+    cdna_ggml_layout.cpp
+    ${CDNA_GGML_DIR}/lq_ggml_planes.cpp
+    ${CDNA_GGML_DIR}/lq_ggml_dequant.cpp
+    ${CDNA_GGML_DIR}/lq_ggml_tables.cpp
+  )
+  list(APPEND CDNA_SRC ${CMAKE_CURRENT_SOURCE_DIR}/cdna_ggml_mfma.hip)
+  set(CDNA_HAVE_GGML_DEF CDNA_HAVE_GGML=1)
+endif()
 
 rad_add_plugin(libcdna kernels
   SOURCES     ${CDNA_DECLARATION}
@@ -64,6 +75,10 @@ rad_add_plugin(libcdna kernels
   GPU_TARGETS ${CDNA_GPU_TARGETS}
   INCLUDES    ${CMAKE_CURRENT_SOURCE_DIR})
 target_include_directories(libcdna PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../kernelcommon)
+if(CDNA_HAVE_GGML_DEF)
+  target_include_directories(libcdna PRIVATE ${CDNA_GGML_DIR})
+  target_compile_definitions(libcdna PRIVATE ${CDNA_HAVE_GGML_DEF})
+endif()
 
 string(REPLACE ";" " " CDNA_BUILD_TARGET "${CDNA_GPU_TARGETS}")
 target_compile_definitions(libcdna PRIVATE CDNA_BUILD_TARGET="${CDNA_BUILD_TARGET}")

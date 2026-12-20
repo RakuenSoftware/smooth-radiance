@@ -1253,6 +1253,8 @@ struct LinearQ {
      * that is set: a rank's run of a step's rows written to a buffer sized for the run. */
     void step(RadCtx* c, const ActQ& a, rad_buf y, int64_t T, int64_t r0 = 0,
               int64_t rows = 0, int64_t y0 = -1, bool codes_ready = false) const;
+    void step_opd(RadCtx* c, const ActQ& a, RadOperand y_opd, int64_t T, int64_t r0 = 0,
+                  int64_t rows = 0, bool codes_ready = false) const;
     /* A span per stacked row part (rad_weight_shard_span_parts), in weight rows; the scale plane
      * gets the same spans in its rows. Call after declare(). With a 1/128 plane every span and
      * total must be whole scale blocks. */
@@ -2181,6 +2183,50 @@ inline void LinearQ::step(RadCtx* c, const ActQ& a, rad_buf y, int64_t T, int64_
     }
     RAD_ISSUE_N(c, op, rows, in_slice(a.q, 1), in_slice(a.s, RAD_SCALE_GROUP),
                 RAD_W(w), RAD_W(ws), brow_slice(y, yr, rows, N), RAD_NONE, RAD_NONE);
+}
+
+inline void LinearQ::step_opd(RadCtx* c, const ActQ& a, RadOperand y_opd, int64_t T, int64_t r0,
+                              int64_t rows, bool codes_ready) const {
+    if (rows <= 0) rows = T - r0;
+    auto in_slice = [&](rad_buf h, int64_t div) -> RadOperand {
+        return a_full_k > K ? bcol_at(h, r0, a_full_k / div, a_col_off / div, K / div, rows)
+                            : brow_slice(h, r0, rows, K / div);
+    };
+    if (row_i8) {
+        RAD_ISSUE_N(c, op_q, rows, brow_slice(a.x, r0, rows, K),
+                    brow_slice(row_q, 0, rows, K), brow_slice(row_scale, 0, rows, 1), RAD_NONE);
+        RAD_ISSUE_N(c, op, rows, brow_slice(row_q, 0, rows, K),
+                    brow_slice(row_scale, 0, rows, 1), RAD_W(w), RAD_W(ws), y_opd, RAD_NONE,
+                    RAD_NONE);
+        return;
+    }
+    if (bf16 || ggml) {
+        RAD_ISSUE_N(c, op, rows, in_slice(a.x, 1), RAD_W(w), y_opd);
+        return;
+    }
+    if (i8) {
+        if (op_q && !codes_ready)
+            RAD_ISSUE_N(c, op_q, rows, brow_slice(a.x, r0, rows, K), brow_slice(a.q8, r0, rows, K),
+                        brow_slice(a.s8, r0, rows, K / a.g8));
+        RAD_ISSUE_N(c, op, rows, in_slice(a.q8, 1), in_slice(a.s8, a.g8),
+                    RAD_W(w), RAD_W(ws), y_opd, RAD_NONE, RAD_NONE);
+        return;
+    }
+    if (w4 && w4_split && rows > w4_split) {
+        RAD_ISSUE_N(c, op_q, rows, brow_slice(a.x, r0, rows, K), brow_slice(a8q, 0, rows, K),
+                    brow_slice(a8s, 0, rows, K / RAD_SCALE_GROUP));
+        RAD_ISSUE_N(c, op2, rows, brow_slice(a8q, 0, rows, K),
+                    brow_slice(a8s, 0, rows, K / RAD_SCALE_GROUP), RAD_W(w), RAD_W(ws), y_opd,
+                    RAD_NONE, RAD_NONE);
+        return;
+    }
+    if (w4) {
+        RAD_ISSUE_N(c, op, rows, brow_slice(a.x, r0, rows, K), RAD_NONE, RAD_W(w), RAD_W(ws),
+                    y_opd, RAD_NONE, RAD_NONE);
+        return;
+    }
+    RAD_ISSUE_N(c, op, rows, in_slice(a.q, 1), in_slice(a.s, RAD_SCALE_GROUP),
+                RAD_W(w), RAD_W(ws), y_opd, RAD_NONE, RAD_NONE);
 }
 
 /* ================================================== an fp8 weight with no op of its own

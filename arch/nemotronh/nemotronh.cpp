@@ -1001,8 +1001,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     RAD_ARCH_TRY(map_copy(b, nm.f("output.weight"), nm.ckpt("language_model.lm_head.weight")));
     RAD_ARCH_TRY(map_copy(b, nm.f("output_norm.weight"),
                           nm.ckpt("language_model.backbone.norm_f.weight")));
-    m.token = decl_w(b, nm.f("token_embd.weight"), RAD_BF16, { g.n_vocab, g.n_embd },
-                     RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
+    const char* tok_ggml = nullptr;
+    m.token = decl_w_ggml_or(b, nm.f("token_embd.weight"), RAD_BF16, { g.n_vocab, g.n_embd },
+                             RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model(), &tok_ggml);
     /* The head as the release holds it: when its planes are a llama.cpp block type (rad_ggml.h) it
      * is declared at the codes' dtype and served by logits_gemm_ggml; m.head_type names the type
      * for the op, and stays null for a plain weight. */
@@ -1013,13 +1014,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                     { g.n_vocab, g.n_embd }, RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
     m.final_gain = decl_w(b, nm.f("output_norm.weight"), RAD_F32, { g.n_embd },
                           RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_model());
-    m.embed = rw(b,
-                 RAD_OP(b, "embed_lookup",
-                        RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n_embd", g.n_embd),
-                                   RAD_INT("n_vocab", g.n_vocab), RAD_STR("dtype", "bf16"),
-                                   RAD_INT("vocab_offset", g.vocab_off)),
-                        RAD_WEIGHTS(m.token)),
-                 {}, { m.x });
+    m.embed = decl_embed_ggml_or(b, g.max_tok, g.n_embd, g.n_vocab, g.vocab_off, "bf16",
+                                 m.token, tok_ggml, m.x);
     /* Exact: each token's embedding comes from one rank and the others add zero. */
     m.embed_ar = reduce(b, g, m.x, true);
     /* Images and video: the tower's rows replace their placeholders' embeddings before that

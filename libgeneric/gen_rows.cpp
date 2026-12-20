@@ -118,6 +118,10 @@ static const RadConstraint cQsaTailStore[] = {
 static const RadConstraint cQsaTailStoreF32[] = {
     C_GE("n", 1), C_GE("ratio", 1), C_GE("seqs", 1), C_IN("dtype", "f32"),
 };
+
+#define GEN_GGML_SPECS
+#include "gen_ggml.inc"
+#undef GEN_GGML_SPECS
 static const RadConstraint cQsaBlockKey[] = {
     C_GE("n", 32), C_LE("n", 256), C_DIV("n", 32), C_GE("ratio", 1),
     C_GE("rotary_dim", 0), C_IN("dtype", "bf16"),
@@ -2430,6 +2434,10 @@ ROW_DEV_NOTUNE("join_add_scale_bf16", "join_add_scale", "norm",
     "n <= 6144, any M, row pitches honoured",
     "bf16 activations, f32 gains, bf16 scalar",
     GEN_PRIO_ONLY, cNormJoin, gen_rad_join_add_scale_bf16),
+
+#define GEN_GGML_ROWS
+#include "gen_ggml.inc"
+#undef GEN_GGML_ROWS
 };
 #undef ROW_DEV_NOTUNE
 #undef ROW_DEV

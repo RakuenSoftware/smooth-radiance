@@ -520,6 +520,8 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out, const std::vector<const GgufFile*>
     const std::string a = out->arch;
     if (a == "hy_v3") out->arch = "hyv3";
     if (a == "bailingmoe3") out->arch = "bailinghybrid";
+    if (a == "gpt-oss") out->arch = "gptoss";
+    if (a == "nemotron_h" || a == "nemotron_h_moe") out->arch = "nemotronh";
     auto gi = [&](const char* suffix, int64_t dflt) -> int64_t {
         int64_t v = 0;
         return g.get_i64(a + "." + suffix, &v) ? v : dflt;
@@ -816,6 +818,48 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out, const std::vector<const GgufFile*>
         g.get_str("bailingmoe3.expert_gating_func", &gating);
         out->kv("score_function", gating);
     }
+    if (a == "llama" || a == "mistral" || a == "nanbeige" || a == "qwen35" || a == "qwen35moe" ||
+        a == "gemma3" || a == "gemma4" || a == "mistrallarge5" || a == "gpt-oss" ||
+        a == "nemotron_h" || a == "nemotron_h_moe" || a == "glm5next") {
+        out->kv("gguf_source", "1");
+        if (!tensor("output.weight")) out->kv("tie_word_embeddings", "1");
+        const int64_t exp_ff = gi("expert_feed_forward_length", 0);
+        if (exp_ff > 0) {
+            if (m.n_ff == 0) m.n_ff = exp_ff;
+            out->kv("moe_intermediate_size", fmt("%lld", (long long)exp_ff));
+        }
+        const int64_t sh_ff = gi("expert_shared_feed_forward_length", 0);
+        if (sh_ff > 0) out->kv("shared_expert_intermediate_size", fmt("%lld", (long long)sh_ff));
+        const int64_t sw = gi("attention.sliding_window", 0);
+        if (sw > 0) out->kv("sliding_window", fmt("%lld", (long long)sw));
+        const int64_t swp = gi("attention.sliding_window_pattern", 0);
+        if (swp > 0) out->kv("sliding_window_pattern", fmt("%lld", (long long)swp));
+        const double fsc = gf("final_logit_softcapping", 0.0);
+        if (fsc > 0.0) out->kv("final_logit_softcapping", fmt("%.17g", fsc));
+        const double asc = gf("attn_logit_softcapping", 0.0);
+        if (asc > 0.0) out->kv("attn_logit_softcapping", fmt("%.17g", asc));
+        const int64_t rdim = gi("rope.dimension_count", 0);
+        if (rdim > 0 && m.head_dim > 0 && rdim < m.head_dim)
+            out->kv("partial_rotary_factor", fmt("%.17g", (double)rdim / (double)m.head_dim));
+        const int64_t f_int = gi("full_attention_interval", 0);
+        if (f_int > 0) out->kv("full_attention_interval", fmt("%lld", (long long)f_int));
+        const int64_t ssm_conv = gi("ssm.conv_kernel", 0);
+        if (ssm_conv > 0) out->kv("linear_conv_kernel_dim", fmt("%lld", (long long)ssm_conv));
+        const int64_t ssm_state = gi("ssm.state_size", 0);
+        if (ssm_state > 0) out->kv("linear_key_head_dim", fmt("%lld", (long long)ssm_state));
+        const int64_t ssm_grp = gi("ssm.group_count", 0);
+        if (ssm_grp > 0) out->kv("linear_num_key_heads", fmt("%lld", (long long)ssm_grp));
+        const int64_t ssm_rank = gi("ssm.time_step_rank", 0);
+        if (ssm_rank > 0) out->kv("linear_num_value_heads", fmt("%lld", (long long)ssm_rank));
+        const int64_t ssm_in = gi("ssm.inner_size", 0);
+        if (ssm_in > 0 && ssm_rank > 0)
+            out->kv("linear_value_head_dim", fmt("%lld", (long long)(ssm_in / ssm_rank)));
+        if (const GgufKV* ds = g.find(a + ".rope.dimension_sections");
+            ds && ds->is_array && ds->i.size() >= 3) {
+            out->kv("mrope_section", fmt("%lld,%lld,%lld", (long long)ds->i[0],
+                                         (long long)ds->i[1], (long long)ds->i[2]));
+        }
+    }
 
     /* Everything else, stringified, for the plugin. Arrays are summarised (small integer arrays
      * spelled out); tokenizer keys are skipped, since the vocab has its own section. */
@@ -966,6 +1010,15 @@ int Checkpoint::open_gguf(const std::string& path) {
     kind_ = Gguf;
     RAD_TRY(add_gguf_tensors(gguf_));
     RAD_TRY(open_gguf_parts(path));
+    for (const SrcTensor& t : tensors_) {
+        if (t.rad_dtype == RAD_DT_INVALID &&
+            (t.ggml == 39u ||
+             (lq::ggml::plane_kind(t.ggml) != nullptr &&
+              lq::ggml::pack_of(t.ggml) != nullptr))) {
+            import_ = Import::Gguf;
+            break;
+        }
+    }
     std::vector<const GgufFile*> parts;
     for (const auto& p : gguf_parts_) parts.push_back(p.get());
     RAD_TRY(meta_from_gguf(gguf_, &meta_, parts));
@@ -5748,19 +5801,41 @@ static int resolve_derived(Checkpoint& ck, const std::vector<const RadNameMap*>&
     return RAD_OK;
 }
 
+static constexpr uint32_t kGgufTypeMxfp4 = 39u;
+
 static bool ggml_plane_encoding(uint32_t ggml_type, RadEncoding* e) {
-    if (ggml_type != lq::ggml::GGML_TYPE_Q8_0 && ggml_type != lq::ggml::GGML_TYPE_Q4_K &&
-        ggml_type != lq::ggml::GGML_TYPE_Q6_K && ggml_type != lq::ggml::GGML_TYPE_IQ2_XXS &&
-        ggml_type != lq::ggml::GGML_TYPE_Q5_1)
-        return false;
+    if (ggml_type == kGgufTypeMxfp4) {
+        rad_enc_clear(e);
+        rad_enc_copy_str(e->scheme, "affine");
+        rad_enc_add_plane(e, "codes", RAD_FP4E2M1, 1, 1);
+        rad_enc_add_plane(e, "scale", RAD_E8M0, 1, 32);
+        return true;
+    }
     const lq::ggml::PlaneKind* pk = lq::ggml::plane_kind(ggml_type);
-    if (!pk) return false;
+    if (!pk || !lq::ggml::pack_of(ggml_type)) return false;
     *e = lq::ggml::encoding_of(pk->type);
     return true;
 }
 
 static void ggml_plane_row(uint32_t ggml_type, const RadEncoding& enc,
                            const uint8_t* blocks, int64_t cols, uint8_t* const* row) {
+    if (ggml_type == kGgufTypeMxfp4) {
+        /* GGUF MXFP4 block (17 B / 32 vals): byte 0 = E8M0 scale, bytes 1..16 = 32 FP4_E2M1 nibbles
+         * (low nibble = val j, high nibble = val j+16). Unpack into Radiance sequential nibbles. */
+        const int64_t nb = cols / 32;
+        for (int64_t i = 0; i < nb; ++i) {
+            const uint8_t* b = blocks + 17 * i;
+            row[1][i] = b[0];
+            uint8_t q[32];
+            for (int j = 0; j < 16; ++j) {
+                q[j] = b[1 + j] & 0x0Fu;
+                q[j + 16] = b[1 + j] >> 4;
+            }
+            for (int k = 0; k < 16; ++k)
+                row[0][16 * i + k] = (uint8_t)((q[2 * k] & 0x0Fu) | ((q[2 * k + 1] & 0x0Fu) << 4));
+        }
+        return;
+    }
     const lq::ggml::PlaneKind* pk = lq::ggml::plane_kind(ggml_type);
     pk->unpack(blocks, cols / pk->block, row);
     void* shared[RAD_ENC_MAX_PLANES] = {};
@@ -8026,6 +8101,57 @@ int ckpt_plane_rows(const CkptWeight& w, int k, int64_t r0, int64_t nr, void* ds
             o += (hi - lo) * scl * eb;
         }
         base += sr;
+    }
+    return RAD_OK;
+}
+
+int ckpt_ggml_block_rows(const CkptWeight& w, int64_t r0, int64_t nr, int64_t col0, int64_t ncols,
+                         void* dst, std::string* why) {
+    auto refuse = [&](int rc, std::string msg) {
+        if (why) *why = std::move(msg);
+        return rc;
+    };
+    if (!w.ggml_blocks || w.pieces.empty())
+        return refuse(RAD_E_UNSUPPORTED, "'" + w.name + "' is not a GGUF block weight");
+    if (r0 < 0 || nr < 0 || r0 + nr > w.rows)
+        return refuse(RAD_E_SHAPE, "'" + w.name + "': row range out of bounds");
+    if (col0 < 0 || ncols <= 0 || col0 + ncols > w.cols)
+        return refuse(RAD_E_SHAPE, "'" + w.name + "': column range out of bounds");
+    const GgufDtype* gdt = gguf_dtype(w.pieces[0]->ggml);
+    if (!gdt || gdt->blck <= 0 || gdt->block_bytes <= 0)
+        return refuse(RAD_E_FORMAT, "'" + w.name + "': unknown GGUF block type");
+    if (w.cols % gdt->blck || col0 % gdt->blck || ncols % gdt->blck)
+        return refuse(RAD_E_SHAPE, "'" + w.name + "': column slice is not aligned to GGUF block");
+
+    const int64_t byte0 = (col0 / gdt->blck) * gdt->block_bytes;
+    const int64_t slice_rb = (ncols / gdt->blck) * gdt->block_bytes;
+    uint8_t* o = (uint8_t*)dst;
+    int64_t base = 0;
+    for (const SrcTensor* piece : w.pieces) {
+        if (piece->ggml != w.pieces[0]->ggml)
+            return refuse(RAD_E_FORMAT, "'" + w.name + "': mixed GGUF block types");
+        const int64_t prows = piece->numel() / w.cols;
+        if (prows <= 0)
+            return refuse(RAD_E_SHAPE, "'" + piece->name + "' has no rows");
+        const int64_t rb = piece->bytes / prows;
+        if (byte0 + slice_rb > rb)
+            return refuse(RAD_E_SHAPE, "'" + piece->name + "': row byte stride mismatch");
+        const int64_t lo = std::max(r0, base);
+        const int64_t hi = std::min(r0 + nr, base + prows);
+        if (hi > lo) {
+            const uint8_t* p = (const uint8_t*)piece->data + (lo - base) * rb;
+            if (byte0 == 0 && slice_rb == rb) {
+                const int64_t n = (hi - lo) * rb;
+                std::memcpy(o, p, (size_t)n);
+                o += n;
+            } else {
+                for (int64_t r = lo; r < hi; ++r, p += rb) {
+                    std::memcpy(o, p + byte0, (size_t)slice_rb);
+                    o += slice_rb;
+                }
+            }
+        }
+        base += prows;
     }
     return RAD_OK;
 }

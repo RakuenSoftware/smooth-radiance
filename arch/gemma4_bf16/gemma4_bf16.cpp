@@ -1533,22 +1533,33 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     }
 
     /* ---- the vocabulary edges. Gemma 4 ties the head to the embedding. */
+    const bool gguf = rad_meta_geti(meta, "gguf_source", 0) != 0;
     const char* pre = "model.language_model.layers";
-    RAD_ARCH_TRY(map_copy(b, nm.f("token_embd.weight"), nm.ckpt("model.language_model.embed_tokens.weight")));
-    RAD_ARCH_TRY(map_copy(b, nm.f("output_norm.weight"), nm.ckpt("model.language_model.norm.weight")));
-    RAD_ARCH_TRY(map_copy_alt(b, nm.f("output.weight"), nm.ckpt("lm_head.weight"), nm.ckpt("model.language_model.embed_tokens.weight")));
-    m.w_tok = decl_w(b, nm.f("token_embd.weight"), RAD_BF16, {g.n_vocab, g.n_embd},
-                     RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
+    RAD_ARCH_TRY(map_copy(b, nm.f("token_embd.weight"),
+                          gguf ? nm.ckpt("token_embd.weight")
+                               : nm.ckpt("model.language_model.embed_tokens.weight")));
+    RAD_ARCH_TRY(map_copy(b, nm.f("output_norm.weight"),
+                          gguf ? nm.ckpt("output_norm.weight")
+                               : nm.ckpt("model.language_model.norm.weight")));
+    RAD_ARCH_TRY(map_copy_alt(b, nm.f("output.weight"),
+                              gguf ? nm.ckpt("output.weight") : nm.ckpt("lm_head.weight"),
+                              gguf ? nm.ckpt("token_embd.weight")
+                                   : nm.ckpt("model.language_model.embed_tokens.weight")));
+    const char* tok_ggml = nullptr;
+    const char* head_ggml = nullptr;
+    m.w_tok = decl_w_ggml_or(b, nm.f("token_embd.weight"), RAD_BF16, {g.n_vocab, g.n_embd},
+                             RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model(), &tok_ggml);
     /* bf16, not f32: the model group is pinned to the mapped tier (token_embd's embed_lookup is
      * host-only), and a widened output_norm could not be served from the mapping. */
     m.w_out = decl_w(b, nm.f("output_norm.weight"), RAD_BF16, {g.n_embd},
                       RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_model());
     /* Declared at its codes' dtype, like the assistant head's lm_head: bf16 as shipped, or int8 /
-     * block fp8 where a recipe (`--quant output.weight=...`) makes it so, selecting the matching
-     * logits_gemm kernel. It is the trunk's largest single read at decode (n_vocab x n_embd per
-     * rank). */
-    m.w_lm  = decl_w(b, nm.f("output.weight"), weight_codes_dtype(b, nm.f("output.weight"), RAD_BF16),
-                     {g.n_vocab, g.n_embd}, RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
+     * block fp8 / GGML where a recipe or GGUF makes it so, selecting the matching logits_gemm
+     * kernel. It is the trunk's largest single read at decode (n_vocab x n_embd per rank). */
+    m.w_lm  = decl_w_ggml_or(b, nm.f("output.weight"),
+                             weight_codes_dtype(b, nm.f("output.weight"), RAD_BF16),
+                             {g.n_vocab, g.n_embd}, RAD_ACCESS_VOCAB, RAD_SHARD_ROW,
+                             grp_model(), &head_ggml);
 
     /* The embedding is scaled by sqrt(n_embd) at the lookup, not in the table (as in llama.cpp's
      * build_inp_embd and HF's ScaledWordEmbedding), so the plain table stays tied to the head.
@@ -1556,13 +1567,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * sqrt(n_embd) rounded to bf16, as the reference multiplies by it (gemma4::embed_scale: 73.5
      * at 5376, not 73.32). The first norm hides the difference but the residual stream does not,
      * and the DFlash drafter was trained on the reference's hidden states. */
-    m.op_embed = rw(b, RAD_OP(b, "embed_lookup",
-                    RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n_embd", g.n_embd),
-                               RAD_INT("n_vocab", g.n_vocab), RAD_STR("dtype", g.dtype),
-                               RAD_INT("vocab_offset", g.vocab_off),
-                               RAD_F64("mult", gemma4::embed_scale(g.n_embd))),
-                    RAD_WEIGHTS(m.w_tok)),
-                   {}, {m.b_x});
+    m.op_embed = decl_embed_ggml_or(b, g.max_tok, g.n_embd, g.n_vocab, g.vocab_off, g.dtype,
+                                    m.w_tok, tok_ggml, m.b_x, gemma4::embed_scale(g.n_embd));
     if (g.world > 1)
         m.op_embed_ar = decl_all_reduce_exact(b, g, m.b_x);
     /* Media rows (an image's or an audio clip's) overwrite their placeholders' embeddings after
@@ -1931,11 +1937,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                       RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows), RAD_INT("n", g.n_embd), RAD_STR("dtype", g.dtype)),
                       RAD_NOWEIGHTS),
                      {m.b_h}, {m.b_hout});
-    m.op_logits = rw(b, RAD_OP(b, "logits_gemm",
-                      RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows), RAD_INT("n_vocab", g.n_vocab),
-                                 RAD_INT("n_embd", g.n_embd), RAD_STR("dtype", g.dtype)),
-                      RAD_WEIGHTS(m.w_lm)),
-                     {m.b_hout}, {m.b_logits});
+    m.op_logits = decl_logits_ggml_or(b, g.max_logit_rows, g.n_vocab, g.n_embd, g.dtype,
+                                      m.w_lm, head_ggml, m.b_hout, m.b_logits);
     m.op_cap = rw(b, RAD_OP(b, "logit_softcap",
                       RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows), RAD_INT("n", g.n_vocab),
                                  RAD_F64("cap", softcap), RAD_STR("dtype", "f32")),

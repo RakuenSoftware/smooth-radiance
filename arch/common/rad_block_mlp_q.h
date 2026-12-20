@@ -46,7 +46,8 @@ struct MlpQ {
     int       layer = 0;
 
     rad_weight w_norm = 0;
-    LinearQ  gate_up{}, down{};
+    LinearQ  gate_up{}, gate{}, up{}, down{};
+    bool     split_gate_up = false;
     NormQuant nq_h{};
     GateQuant gq_ffn{};
     rad_op     op_ar = 0, op_add = 0;
@@ -162,9 +163,18 @@ inline int MlpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, cons
      * previous block's delta from `h` into the stream; unfolded it reads the stream directly. */
     RAD_ARCH_TRY(nq_h.declare(b, g, w_norm, fold ? w.h.x : w.x, w.h, g.n_embd, fold ? w.x : 0,
                               0, ar_in));
-    RAD_ARCH_TRY(gate_up.declare(b, nm, g, nm.f("blk.%d.ffn_gate_up", l),
-                                 2 * g.n_ff, g.n_embd, RAD_SHARD_ROW, grp_layer(l),
-                                 { src.gate, src.up }, w.h, w.gate_up, 0, { g.n_ff, g.n_ff }));
+    split_gate_up = src.gate && src.up &&
+                    ggml_pieces_mixed(b, nm.f("blk.%d.ffn_gate_up", l), { src.gate, src.up });
+    if (split_gate_up) {
+        RAD_ARCH_TRY(gate.declare(b, nm, g, nm.f("blk.%d.ffn_gate", l), g.n_ff, g.n_embd,
+                                  RAD_SHARD_ROW, grp_layer(l), { src.gate }, w.h, w.gate_up));
+        RAD_ARCH_TRY(up.declare(b, nm, g, nm.f("blk.%d.ffn_up", l), g.n_ff, g.n_embd,
+                                RAD_SHARD_ROW, grp_layer(l), { src.up }, w.h, w.gate_up));
+    } else {
+        RAD_ARCH_TRY(gate_up.declare(b, nm, g, nm.f("blk.%d.ffn_gate_up", l),
+                                     2 * g.n_ff, g.n_embd, RAD_SHARD_ROW, grp_layer(l),
+                                     { src.gate, src.up }, w.h, w.gate_up, 0, { g.n_ff, g.n_ff }));
+    }
 
     /* The bf16 silu product is written only if the down projection reads the bf16 plane
      * (LinearQ::reads_x); a block-fp8 down_proj reads only codes and scales, and so does an
@@ -185,7 +195,7 @@ inline int MlpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, cons
      * IQR weight whose input and output are the rotated int8 trunk's fed pairs, to 16 rows. Other
      * gate_up encodings, a clamped (swiglu_limit) product, and a capped SiTU product (bf16 plane
      * only) take the pair. */
-    const bool fold_ok = swiglu_limit <= 0 && !gate_up.f32_scale && !situ;
+    const bool fold_ok = swiglu_limit <= 0 && !gate_up.f32_scale && !situ && !split_gate_up;
     if (fold_ok && !gate_up.bf16 && !gate_up.ggml && !gate_up.w4 && !gate_up.i8 && !gate_up.row_i8)
         op_gated = decl_gated_fold(b, g.max_tok, gate_up.N, gate_up.K, gate_up.w, gate_up.ws,
                                    { w.h.q, w.h.s },
@@ -244,7 +254,13 @@ inline void MlpQ::body(RadCtx* c, int64_t T, int64_t r0, int64_t rows) const {
                     brow_slice(w.ffn.cs(), r0, rows, g.n_ff / RAD_SCALE_GROUP),
                     gq_ffn.want_x ? brow_slice(w.ffn.x, r0, rows, g.n_ff) : RAD_NONE);
     } else {
-        gate_up.step(c, w.h, w.gate_up, T, r0, rows);
+        if (split_gate_up) {
+            gate.step_opd(c, w.h, bcol_at(w.gate_up, r0, 2 * g.n_ff, 0, g.n_ff, rows), T, r0, rows);
+            up.step_opd(c, w.h, bcol_at(w.gate_up, r0, 2 * g.n_ff, g.n_ff, g.n_ff, rows), T, r0,
+                        rows);
+        } else {
+            gate_up.step(c, w.h, w.gate_up, T, r0, rows);
+        }
         gq_ffn.step(c, w.gate_up, T, r0, rows);
     }
     down.step(c, w.ffn, w.h.x, T, r0, rows);

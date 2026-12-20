@@ -161,6 +161,13 @@ inline int AttnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, rad
         return RAD_OK;
     };
 
+    /* Auto-unfuse Q/K/V when a dynamic GGUF checkpoint stores them in different block quant types
+     * (e.g. Q in Q6_K, K/V in Q8_0), provided separate Q/K/V wire buffers are available. */
+    if (!split_qkv && !kv_repl && w.k && w.v &&
+        ggml_pieces_mixed(b, nm.f("blk.%d.attn_qkv", l), { src.q, src.k, src.v })) {
+        split_qkv = true;
+    }
+
     if (split_qkv) {
         RAD_ARCH_TRY(q.declare(b, nm, g, nm.f("blk.%d.attn_q", l), q_dim, g.n_embd,
                                RAD_SHARD_ROW, grp_layer(l), { src.q }, w.h, w.q));

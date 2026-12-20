@@ -64,6 +64,26 @@ static inline uint8_t* ggml_plane_row(const RadEncoding* enc, const RadTensor* p
     return (uint8_t*)planes[i].data + r * rad_enc_row_bytes(pl.dtype, cols);
 }
 
+static inline const char* ggml_layout_tag(const char* name) {
+    static const char* const kTags[][2] = {
+        { "q4_0",    "ggml_q4_0" },    { "q4_1",    "ggml_q4_1" },
+        { "q5_0",    "ggml_q5_0" },    { "q5_1",    "ggml_q5_1" },
+        { "q8_0",    "ggml_q8_0" },    { "iq4_nl",  "ggml_iq4_nl" },
+        { "q2_K",    "ggml_q2_K" },    { "q3_K",    "ggml_q3_K" },
+        { "q4_K",    "ggml_q4_K" },    { "q5_K",    "ggml_q5_K" },
+        { "q6_K",    "ggml_q6_K" },    { "iq4_xs",  "ggml_iq4_xs" },
+        { "iq2_xxs", "ggml_iq2_xxs" }, { "iq2_xs",  "ggml_iq2_xs" },
+        { "iq2_s",   "ggml_iq2_s" },   { "iq3_xxs", "ggml_iq3_xxs" },
+        { "iq3_s",   "ggml_iq3_s" },   { "iq1_s",   "ggml_iq1_s" },
+        { "iq1_m",   "ggml_iq1_m" },
+    };
+    for (const auto& t : kTags)
+        if (!std::strcmp(t[0], name)) return t[1];
+    static thread_local char tag[32];
+    std::snprintf(tag, sizeof tag, "ggml_%s", name);
+    return tag;
+}
+
 static inline int lq_ggml_layout(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
                                  const int* sel, const RadTensor* planes, int n_planes,
                                  RadLayout* out) {
@@ -73,10 +93,8 @@ static inline int lq_ggml_layout(const RadParam* p, int n_p, int operand, const 
     if (rc < 0) return rc;
     const int64_t K = ggml_row_len(p, n_p), rows = planes[0].rank >= 1 ? planes[0].shape[0] : 0;
     if (K <= 0 || K % k->block || rows <= 0) return RAD_E_SHAPE;
-    static thread_local char tag[32];
-    std::snprintf(tag, sizeof tag, "ggml_%s", k->name);
     std::memset(out, 0, sizeof *out);
-    out->tag = tag;
+    out->tag = ggml_layout_tag(k->name);
     out->dtype = RAD_U8;
     out->rank = 2;
     out->shape[0] = rows;

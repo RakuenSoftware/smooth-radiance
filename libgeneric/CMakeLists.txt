@@ -90,14 +90,33 @@ set(GEN_SRC
   ${CMAKE_CURRENT_SOURCE_DIR}/gen_vision_cold.hip
 )
 
+set(GEN_GGML_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../libquant)
+set(GEN_HOST_SRC
+  gen_rows.cpp gen_shapes.cpp gen_fuse.cpp gen_layout.cpp gen_hc_layout.cpp
+  gen_iqr_layout.cpp
+)
+if(EXISTS ${GEN_GGML_DIR}/lq_ggml_planes.cpp)
+  list(APPEND GEN_HOST_SRC
+    gen_ggml_layout.cpp
+    ${GEN_GGML_DIR}/lq_ggml_planes.cpp
+    ${GEN_GGML_DIR}/lq_ggml_dequant.cpp
+    ${GEN_GGML_DIR}/lq_ggml_tables.cpp
+  )
+  list(APPEND GEN_SRC ${CMAKE_CURRENT_SOURCE_DIR}/gen_ggml.hip)
+  set(GEN_HAVE_GGML_DEF GEN_HAVE_GGML=1)
+endif()
+
 rad_add_plugin(libgeneric kernels
-  SOURCES     gen_rows.cpp gen_shapes.cpp gen_fuse.cpp gen_layout.cpp gen_hc_layout.cpp
-              gen_iqr_layout.cpp
+  SOURCES     ${GEN_HOST_SRC}
   HIP_SOURCES ${GEN_SRC}
   GPU_TARGETS ${GEN_GPU_TARGETS}
   INCLUDES    ${CMAKE_CURRENT_SOURCE_DIR})
 
 target_include_directories(libgeneric PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../kernelcommon)
+if(GEN_HAVE_GGML_DEF)
+  target_include_directories(libgeneric PRIVATE ${GEN_GGML_DIR})
+  target_compile_definitions(libgeneric PRIVATE ${GEN_HAVE_GGML_DEF})
+endif()
 
 string(REPLACE ";" " " GEN_BUILD_TARGET "${GEN_GPU_TARGETS}")
 target_compile_definitions(libgeneric PRIVATE GEN_BUILD_TARGET="${GEN_BUILD_TARGET}")

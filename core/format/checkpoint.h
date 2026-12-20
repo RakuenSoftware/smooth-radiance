@@ -523,4 +523,10 @@ int ckpt_rows_f32(const CkptWeight& w, int64_t r0, int64_t nr, float* out, std::
 int ckpt_plane_rows(const CkptWeight& w, int k, int64_t r0, int64_t nr, void* dst,
                     std::string* why);
 
+/* Direct-load fast path for native llama.cpp GGUF block tensors (w.ggml_blocks == true): copies
+ * raw block bytes for logical rows [r0, r0 + nr) and block-aligned columns [col0, col0 + ncols)
+ * straight from the mmapped GGUF pieces into `dst`, skipping plane unpack and repack. */
+int ckpt_ggml_block_rows(const CkptWeight& w, int64_t r0, int64_t nr, int64_t col0, int64_t ncols,
+                         void* dst, std::string* why);
+
 }  /* namespace rad */
