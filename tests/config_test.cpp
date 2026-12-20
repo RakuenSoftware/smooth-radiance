@@ -1468,9 +1468,13 @@ TEST(draft_depth_load_parses_and_needs_the_adaptive_chain) {
     CHECK_EQ(a.draft_depth_load_row_ms, std::string("1.1,0.8,0.7"));
     CHECK_EQ(a.draft_depth_load_jump_ms, std::string("1.3,0,2"));
     CHECK_EQ(parse_fresh({ "--draft-depth", "adaptive", "--draft-depth-load", "on", "--draft-verify", "traversal" }), RAD_OK);
-    /* not without the adaptive chain, and not with the drawn token's own mass as the statistic */
-    CHECK_EQ(parse_fresh({ "--draft-depth-load", "on" }), RAD_E_INVAL);
-    CHECK_EQ(parse_fresh({ "--draft-depth", "fixed", "--draft-depth-load", "on" }), RAD_E_INVAL);
+    /* fixed-depth load throttling is allowed (including load-min 0); adaptive still needs top
+     * statistic and load-min >= 1 */
+    CHECK_EQ(parse_fresh({ "--draft-depth-load", "on" }), RAD_OK);
+    CHECK_EQ(parse_fresh({ "--draft-depth", "fixed", "--draft-depth-load", "on",
+                           "--draft-depth-load-from", "2", "--draft-depth-load-min", "0" }), RAD_OK);
+    CHECK_EQ(parse_fresh({ "--draft-depth", "adaptive", "--draft-depth-load", "on",
+                           "--draft-depth-load-min", "0" }), RAD_E_INVAL);
     CHECK_EQ(parse_fresh({ "--draft-depth", "adaptive", "--draft-depth-load", "on", "--draft-depth-stat", "path" }),
              RAD_E_INVAL);
     /* the knobs alone change nothing and are taken */
@@ -1478,7 +1482,7 @@ TEST(draft_depth_load_parses_and_needs_the_adaptive_chain) {
     CHECK_EQ(parse_fresh({ "--draft-depth-load-from", "8" }), RAD_OK);
     for (const char* bad : { "auto", "1", "" }) CHECK_EQ(parse_fresh({ "--draft-depth-load", bad }), RAD_E_INVAL);
     for (const char* bad : { "0", "65", "x" }) CHECK_EQ(parse_fresh({ "--draft-depth-load-from", bad }), RAD_E_INVAL);
-    for (const char* bad : { "0", "17" }) CHECK_EQ(parse_fresh({ "--draft-depth-load-min", bad }), RAD_E_INVAL);
+    for (const char* bad : { "-1", "17" }) CHECK_EQ(parse_fresh({ "--draft-depth-load-min", bad }), RAD_E_INVAL);
     CHECK_EQ(parse_fresh({ "--draft-depth-load-calib", "auto" }), RAD_E_INVAL);
     for (const char* bad : { "a", "1,", "1;2", "-1", "0", "1,2,3,4,5,6,7,8,9" })
         CHECK_EQ(parse_fresh({ "--draft-depth-load-row-ms", bad }), RAD_E_INVAL);

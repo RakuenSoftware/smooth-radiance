@@ -4645,7 +4645,8 @@ int Scheduler::serial_begin(int* rounds, SerialRow* out, int max) {
     if (*rounds > RAD_SCHED_MAX_SPEC) *rounds = RAD_SCHED_MAX_SPEC;
 
     /* Fixed-depth load throttling (--draft-depth-load on with --draft-depth fixed): when at least
-     * draft_depth_load_from sequences can draft on this step, cap the speculative rounds to
+     * draft_depth_load_from active sessions exist in the scheduler (including concurrent prefill
+     * or queued sessions, not just rows decoding on this step), cap the speculative rounds to
      * draft_depth_load_min (0 disables drafting on the step while still running the 1-layer
      * history pass so the MTP head's KV stays synced for instant resume when concurrency drops). */
     if (may_draft && cfg_.draft_depth_load && !cfg_.draft_depth_adaptive) {
@@ -4655,7 +4656,12 @@ int Scheduler::serial_begin(int* rounds, SerialRow* out, int max) {
             SchedReq* sp = draft_slot_locked(e.slot);
             if (sp && draft_spec_eligible(*sp->req)) ++n_elig;
         }
-        if (n_elig >= std::max(1, cfg_.draft_depth_load_from)) {
+        int n_active = (int)waiting_.size();
+        for (int32_t slot : running_) {
+            if (draft_slot_locked(slot)) ++n_active;
+        }
+        const int n_load = std::max(n_elig, n_active);
+        if (n_load >= std::max(1, cfg_.draft_depth_load_from)) {
             if (cfg_.draft_depth_load_min <= 0) {
                 may_draft = false;
             } else if (*rounds > cfg_.draft_depth_load_min) {
