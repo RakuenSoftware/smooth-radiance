@@ -654,7 +654,7 @@ __global__ __launch_bounds__(THR) void softmax_f32_kernel(
 __device__ __forceinline__ float cast_load(const void* p, size_t idx, uint32_t dt) {
     switch (dt) {
         case RAD_BF16: return bf16_to_f32(((const uint16_t*)p)[idx]);
-        case RAD_F16:  return (float)((const __fp16*)p)[idx];
+        case RAD_F16:  return gen_h_bits_to_f(((const uint16_t*)p)[idx]);
         case RAD_F32:  return ((const float*)p)[idx];
         case RAD_I32:  return (float)((const int32_t*)p)[idx];
         case RAD_I64:  return (float)((const int64_t*)p)[idx];
@@ -666,7 +666,7 @@ __device__ __forceinline__ float cast_load(const void* p, size_t idx, uint32_t d
 __device__ __forceinline__ void cast_store(void* p, size_t idx, uint32_t dt, float v) {
     switch (dt) {
         case RAD_BF16: ((uint16_t*)p)[idx] = f32_to_bf16(v); break;
-        case RAD_F16:  ((__fp16*)p)[idx] = (__fp16)v; break;
+        case RAD_F16:  ((uint16_t*)p)[idx] = gen_f2h_bits(v); break;
         case RAD_F32:  ((float*)p)[idx] = v; break;
         case RAD_I32:  ((int32_t*)p)[idx] = (int32_t)v; break;
         case RAD_I64:  ((int64_t*)p)[idx] = (int64_t)v; break;

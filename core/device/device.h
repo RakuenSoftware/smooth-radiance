@@ -908,6 +908,12 @@ int     aql_force_host_kargs(void);
 size_t  aql_code_registered(void);
 #endif
 
+#if defined(RAD_HAVE_CUDA) && RAD_HAVE_CUDA
+/* Null when the build has CUDA but the machine shows no NVIDIA device, falling back cleanly to the
+ * host backend. */
+const DeviceBackend* cuda_backend_if_present(void);
+#endif
+
 /* ------------------------------------------------------------------ the error slot */
 /* Both backends write here; rad_dev_last_error() drains it. Thread-local because spec §1 gives each
  * tensor-parallel rank and the mover their own thread, and an error must be reported on the thread

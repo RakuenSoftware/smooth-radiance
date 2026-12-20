@@ -30,7 +30,7 @@ namespace {
 
 // Round-half-away f32 -> bf16 (one add, matching the fused recurrent update's conv prologue).
 __device__ __forceinline__ unsigned short gdn_f2bf(float f) {
-  return (unsigned short)((__builtin_bit_cast(unsigned, f) + 0x8000u) >> 16);
+  return (unsigned short)((__float_as_uint(f) + 0x8000u) >> 16);
 }
 
 template <typename WT> struct cp_vec4;
@@ -43,7 +43,11 @@ __device__ __forceinline__ float cp_tap(unsigned short w) { return bf2f(w); }
 __device__ __forceinline__ float cp_tap(float w) { return w; }
 
 __device__ __forceinline__ float cp_silu(float z) {
+#if defined(__CUDACC__)
+  return z * __frcp_rn(1.0f + __expf(-z));
+#else
   return z * __builtin_amdgcn_rcpf(1.0f + __expf(-z));
+#endif
 }
 
 // softplus, in FLA's two-sided form with the same large-x cutoff

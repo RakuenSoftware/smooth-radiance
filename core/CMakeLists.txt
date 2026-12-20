@@ -78,7 +78,7 @@ if(RAD_FFMPEG_FOUND)
 endif()
 
 if(RAD_HIP_FOUND)
-  target_compile_definitions(rad_core PUBLIC RAD_HAVE_HIP=1)
+  target_compile_definitions(rad_core PUBLIC RAD_HAVE_HIP=1 RAD_HAVE_DEVICE=1)
   target_link_libraries(rad_core PUBLIC ${RAD_HIP_RUNTIME} ${RAD_HSA_RUNTIME})
   if(RAD_HIP_RPATH)
     # Run the ROCm the tree was built against. The HIP driver reports the runtime's directory as an
@@ -123,6 +123,28 @@ if(RAD_HIP_FOUND)
               __hipRegisterVar __hipRegisterManagedVar __hipRegisterSurface __hipRegisterTexture)
     target_link_options(rad_core INTERFACE "LINKER:--export-dynamic-symbol=${sym}")
   endforeach()
+endif()
+
+if(RAD_CUDA_FOUND)
+  target_compile_definitions(rad_core PUBLIC RAD_HAVE_CUDA=1 RAD_HAVE_DEVICE=1)
+  target_link_libraries(rad_core PUBLIC CUDA::cudart_static)
+  target_include_directories(rad_core SYSTEM PUBLIC ${CUDAToolkit_INCLUDE_DIRS})
+  target_sources(rad_core PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/device/cuda_blit.cu
+    ${CMAKE_CURRENT_SOURCE_DIR}/sched/advance.cu
+    ${CMAKE_CURRENT_SOURCE_DIR}/runtime/wtab.cu)
+  set_source_files_properties(
+    ${CMAKE_CURRENT_SOURCE_DIR}/device/cuda_blit.cu
+    ${CMAKE_CURRENT_SOURCE_DIR}/sched/advance.cu
+    ${CMAKE_CURRENT_SOURCE_DIR}/runtime/wtab.cu
+    PROPERTIES LANGUAGE CUDA)
+  set_target_properties(rad_core PROPERTIES
+    CUDA_ARCHITECTURES "${RAD_CUDA_ARCHITECTURES}"
+    CUDA_RUNTIME_LIBRARY Static
+    CUDA_SEPARABLE_COMPILATION OFF)
+  target_compile_options(rad_core PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>
+    $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-fPIC>)
 endif()
 
 # The engine binary. core/main.cpp is owned by the engine component.

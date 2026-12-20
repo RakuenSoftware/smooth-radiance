@@ -28,12 +28,12 @@ struct KdaJob : KdaMeta {
 /* SDT is the state cache's element type (0 = f32, 1 = f16); arithmetic stays f32 either way. */
 template <int SDT>
 __device__ __forceinline__ float kda_get(const void* p, long i) {
-    if constexpr (SDT) return (float)((const _Float16*)p)[i];
+    if constexpr (SDT) return gen_h_bits_to_f(((const uint16_t*)p)[i]);
     return ((const float*)p)[i];
 }
 template <int SDT>
 __device__ __forceinline__ void kda_set(void* p, long i, float v) {
-    if constexpr (SDT) ((_Float16*)p)[i] = (_Float16)v;
+    if constexpr (SDT) ((uint16_t*)p)[i] = gen_f2h_bits(v);
     else ((float*)p)[i] = v;
 }
 /* gfx1151/gfx11: two adjacent 16-bit stores in one thread are merged into a dword that gfx11
@@ -41,12 +41,21 @@ __device__ __forceinline__ void kda_set(void* p, long i, float v) {
 template <int SDT>
 __device__ __forceinline__ void kda_set_run4(void* p, long base, const float* v) {
     if constexpr (SDT) {
+#if defined(__CUDACC__)
+        ushort4 h;
+        h.x = gen_f2h_bits(v[0]);
+        h.y = gen_f2h_bits(v[1]);
+        h.z = gen_f2h_bits(v[2]);
+        h.w = gen_f2h_bits(v[3]);
+        *(ushort4*)((uint16_t*)p + base) = h;
+#else
         typedef float    f4 __attribute__((ext_vector_type(4)));
         typedef _Float16 h4 __attribute__((ext_vector_type(4)));
         f4 f;
 #pragma unroll
         for (int r = 0; r < 4; ++r) f[r] = v[r];
         *(h4*)((_Float16*)p + base) = __builtin_convertvector(f, h4);
+#endif
     } else {
 #pragma unroll
         for (int r = 0; r < 4; ++r) ((float*)p)[base + r] = v[r];

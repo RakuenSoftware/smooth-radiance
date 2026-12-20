@@ -58,10 +58,14 @@ bool translated(const Facts& f) {
     return any ? dma : f.host.iommu == "translated";
 }
 
-/* An amdgpu device with at least 4 GiB of VRAM. Excludes small iGPU carve-outs, includes an APU
- * configured with tens of GiB. */
+/* An AMD or NVIDIA GPU with at least 4 GiB of VRAM (or NVIDIA GPU whose sysfs does not expose
+ * mem_info_vram_total). Excludes small iGPU carve-outs. */
 bool servable_gpu(const CardFacts& c) {
-    return c.vendor == "0x1002" && c.driver == "amdgpu" && c.vram_total >= ((int64_t)4 << 30);
+    if (c.vendor == "0x1002" && c.driver == "amdgpu")
+        return c.vram_total >= ((int64_t)4 << 30);
+    if (c.vendor == "0x10de" && c.driver == "nvidia")
+        return c.vram_total <= 0 || c.vram_total >= ((int64_t)4 << 30);
+    return false;
 }
 
 std::string card_name(const CardFacts& c) {
@@ -341,15 +345,14 @@ void check_engine(const Facts& f, const RunFacts& r, std::vector<Finding>* out) 
             gpus += (gpus.empty() ? "" : ", ") + c.bdf + (c.gfx.empty() ? "" : " " + c.gfx);
     if (r.host_backend && !gpus.empty())
         add(out, Finding::Warn, "host-backend",
-            "the engine serves on the CPU although this machine has an AMD GPU (" + gpus + ")",
+            "the engine serves on the CPU although this machine has a GPU (" + gpus + ")",
             r.device_build ? "the device runtime found no card it could use, so every op runs on the host"
-                           : "this build has no device runtime (built without HIP), so every op runs "
+                           : "this build has no device runtime (built without HIP or CUDA), so every op runs "
                              "on the host",
             r.device_build
-                ? "the device lines at the top of the log say why: /dev/kfd and /dev/dri must be "
-                  "passed to a container with the render and video groups, ROCm must support the "
-                  "card, and HIP_VISIBLE_DEVICES / ROCR_VISIBLE_DEVICES must not hide it"
-                : "build with ROCm (RAD_WITH_HIP=ON, hipcc on the PATH), or run the image");
+                ? "the device lines at the top of the log say why: check device permissions/driver "
+                  "and HIP_VISIBLE_DEVICES / ROCR_VISIBLE_DEVICES / CUDA_VISIBLE_DEVICES"
+                : "build with ROCm (RAD_WITH_HIP=ON) or CUDA (RAD_WITH_CUDA=ON), or run a GPU package");
     for (const std::string& why : r.ignored)
         add(out, Finding::Note, "device-ignored", "a device was left out: " + why,
             "a rank placed on a slower or different card would set the pace of every step",

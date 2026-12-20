@@ -116,9 +116,9 @@ __device__ __forceinline__ void gen_qk_norm_rope_gate_body(GEN_QK_NORM_ROPE_GATE
         const uint32_t blk = (uint32_t)sl / (uint32_t)kvs.block_size;
         const uint32_t off = (uint32_t)sl % (uint32_t)kvs.block_size;
         const size_t rowb = (size_t)(2 * HD + 4);
-        const __fp16 k16 = (__fp16)fminf(km / 127.0f, 515.0f);
-        const __fp16 v16 = (__fp16)fminf(vm / 127.0f, 515.0f);
-        const float ksc = (float)k16, vsc = (float)v16;
+        const uint16_t k16 = gen_f2h_bits(fminf(km / 127.0f, 515.0f));
+        const uint16_t v16 = gen_f2h_bits(fminf(vm / 127.0f, 515.0f));
+        const float ksc = gen_h_bits_to_f(k16), vsc = gen_h_bits_to_f(v16);
         const float kr = ksc > 0.0f ? rintf(kf / ksc) : 0.0f;
         const float vr = vsc > 0.0f ? rintf(vf / vsc) : 0.0f;
         const unsigned char kc = (unsigned char)(signed char)(int)fminf(fmaxf(kr, -127.0f), 127.0f);
@@ -127,8 +127,8 @@ __device__ __forceinline__ void gen_qk_norm_rope_gate_body(GEN_QK_NORM_ROPE_GATE
           c_dst[t]      = kc;
           c_dst[HD + t] = vc;
           if (t == 0) {
-            *(uint16_t*)(c_dst + 2 * HD)     = __builtin_bit_cast(uint16_t, k16);
-            *(uint16_t*)(c_dst + 2 * HD + 2) = __builtin_bit_cast(uint16_t, v16);
+            *(uint16_t*)(c_dst + 2 * HD)     = k16;
+            *(uint16_t*)(c_dst + 2 * HD + 2) = v16;
           }
         };
         if constexpr (STREAMED) {

@@ -9,7 +9,7 @@ constexpr int head_width = 64;
 constexpr int max_tokens = 512;
 constexpr int buckets = 32;
 
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(__CUDACC__)
 __host__ __device__
 #endif
 inline int bucket(int distance) {

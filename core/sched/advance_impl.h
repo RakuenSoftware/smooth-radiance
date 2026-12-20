@@ -7,7 +7,7 @@
 #pragma once
 #include "advance.h"
 
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(__CUDACC__)
 #define RAD_ADV_FN __host__ __device__ inline
 #else
 #define RAD_ADV_FN inline

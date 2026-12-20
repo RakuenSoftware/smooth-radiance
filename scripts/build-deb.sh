@@ -5,14 +5,18 @@
 # package(s) in ./dist (or --out DIR).
 #
 # Usage:
-#   scripts/build-deb.sh                                   # Release .deb for gfx1100 (RX 7900 XTX)
+#   scripts/build-deb.sh                                   # Release .deb for gfx1100;gfx906 (AMD HIP)
 #   scripts/build-deb.sh --targets 'gfx1100;gfx906'        # RX 7900 XTX + MI50
 #   scripts/build-deb.sh --targets auto                    # detect attached AMD GPUs
-#   scripts/build-deb.sh --preset smoothllm-gfx1100-gfx906 # match CMakePresets.json target set
+#   scripts/build-deb.sh --cuda                            # NVIDIA CUDA .deb (sm_60;61;75;80;86;89;120)
+#   scripts/build-deb.sh --cuda --cuda-archs '120'         # NVIDIA Blackwell-only CUDA .deb
+#   scripts/build-deb.sh --preset smoothllm-cuda           # match CMakePresets.json CUDA target set
+#   scripts/build-deb.sh --preset smoothllm-gfx1100-gfx906 # match CMakePresets.json ROCm target set
 #   scripts/build-deb.sh --no-hip                          # CPU-only host backend .deb
 #   scripts/build-deb.sh --no-ffmpeg                       # build without FFmpeg media decoding
 #   scripts/build-deb.sh --tests                           # run fast host tests during packaging
 #   scripts/build-deb.sh --rocm-path /opt/rocm             # custom ROCm installation path
+#   scripts/build-deb.sh --cuda-path /usr/local/cuda       # custom CUDA toolkit path
 #   scripts/build-deb.sh --pdfium-dir /opt/pdfium          # include rad-pdf with pdfium
 #   scripts/build-deb.sh -j 8                              # parallel compile jobs
 #   scripts/build-deb.sh -o ./dist                         # output directory for .deb artifacts
@@ -23,6 +27,8 @@ cd "$REPO_ROOT"
 
 TARGETS="gfx1100;gfx906"
 WITH_HIP="ON"
+WITH_CUDA="OFF"
+CUDA_ARCHS="60;61;75;80;86;89;120"
 WITH_FFMPEG="ON"
 BUILD_TESTS="OFF"
 VOPD_REPEATABLE="OFF"
@@ -35,6 +41,7 @@ elif [ -d /opt/rocm/core-10.2 ]; then
 else
     ROCM_DIR="/opt/rocm"
 fi
+CUDA_DIR="${CUDA_PATH:-/usr/local/cuda}"
 PDFIUM_DIR=""
 JOBS=""
 OUT_DIR="$REPO_ROOT/dist"
@@ -43,11 +50,19 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --targets|-t)
             shift; TARGETS="$1" ;;
+        --cuda)
+            WITH_CUDA="ON"; WITH_HIP="OFF" ;;
+        --cuda-archs)
+            shift; CUDA_ARCHS="$1"; WITH_CUDA="ON"; WITH_HIP="OFF" ;;
+        --cuda-path)
+            shift; CUDA_DIR="$1" ;;
         --preset)
             shift
             case "$1" in
-                smoothllm-gfx1100)        TARGETS="gfx1100" ;;
-                smoothllm-gfx1100-gfx906) TARGETS="gfx1100;gfx906" ;;
+                smoothllm-gfx1100)        TARGETS="gfx1100"; WITH_HIP="ON"; WITH_CUDA="OFF" ;;
+                smoothllm-gfx1100-gfx906) TARGETS="gfx1100;gfx906"; WITH_HIP="ON"; WITH_CUDA="OFF" ;;
+                smoothllm-cuda)           CUDA_ARCHS="60;61;75;80;86;89;120"; WITH_CUDA="ON"; WITH_HIP="OFF" ;;
+                smoothllm-cuda-blackwell) CUDA_ARCHS="120"; WITH_CUDA="ON"; WITH_HIP="OFF" ;;
                 *) echo "build-deb.sh: unknown preset '$1'" >&2; exit 2 ;;
             esac ;;
         --no-hip)
@@ -67,7 +82,7 @@ while [ $# -gt 0 ]; do
         -o|--out)
             shift; OUT_DIR="$1" ;;
         -h|--help)
-            sed -n '2,18p' "$0"; exit 0 ;;
+            sed -n '2,21p' "$0"; exit 0 ;;
         *)
             echo "build-deb.sh: unknown option '$1'" >&2; exit 2 ;;
     esac
@@ -79,11 +94,11 @@ if ! command -v dpkg-buildpackage >/dev/null 2>&1; then
     exit 1
 fi
 
-# Device-kernel translation units take 2-3 GB of RAM each under hipcc; cap default jobs to
+# Device-kernel translation units take 2-3 GB of RAM each under hipcc/nvcc; cap default jobs to
 # one per 3 GB of MemAvailable so bare-metal builds do not trigger OOM kills.
 if [ -z "$JOBS" ]; then
     CORES=$(nproc)
-    if [ "$WITH_HIP" = "ON" ] && [ -r /proc/meminfo ]; then
+    if { [ "$WITH_HIP" = "ON" ] || [ "$WITH_CUDA" = "ON" ]; } && [ -r /proc/meminfo ]; then
         BYMEM=$(awk '/^MemAvailable:/ {print int($2 / 3145728)}' /proc/meminfo)
         [ -n "$BYMEM" ] && [ "$BYMEM" -ge 1 ] || BYMEM=1
         if [ "$BYMEM" -lt "$CORES" ]; then
@@ -98,8 +113,11 @@ if [ -z "$JOBS" ]; then
 fi
 
 export ROCM_PATH="$ROCM_DIR"
+export CUDA_PATH="$CUDA_DIR"
 export RAD_WITH_HIP="$WITH_HIP"
+export RAD_WITH_CUDA="$WITH_CUDA"
 export RAD_GPU_TARGETS="$TARGETS"
+export RAD_CUDA_ARCHITECTURES="$CUDA_ARCHS"
 export RAD_WITH_FFMPEG="$WITH_FFMPEG"
 export RAD_BUILD_TESTS="$BUILD_TESTS"
 export RAD_HIP_VOPD_REPEATABLE="$VOPD_REPEATABLE"
@@ -111,19 +129,34 @@ else
     export DEB_BUILD_OPTIONS="${DEB_BUILD_OPTIONS:+$DEB_BUILD_OPTIONS }parallel=$JOBS"
 fi
 
-echo "build-deb.sh: building smooth-radiance .deb (HIP=$WITH_HIP, targets=$TARGETS, ffmpeg=$WITH_FFMPEG, jobs=$JOBS)"
+DPKG_PROFILE_FLAGS=""
+PKG_NAME="smooth-radiance"
+if [ "$WITH_CUDA" = "ON" ]; then
+    DPKG_PROFILE_FLAGS="-Pcuda"
+    PKG_NAME="smooth-radiance-cuda"
+    echo "build-deb.sh: building smooth-radiance-cuda .deb (CUDA=ON, archs=$CUDA_ARCHS, ffmpeg=$WITH_FFMPEG, jobs=$JOBS)"
+else
+    echo "build-deb.sh: building smooth-radiance .deb (HIP=$WITH_HIP, targets=$TARGETS, ffmpeg=$WITH_FFMPEG, jobs=$JOBS)"
+fi
 
 # dpkg-buildpackage writes output files to the parent directory (..).
-dpkg-buildpackage -us -uc -b -j"$JOBS"
+# shellcheck disable=SC2086
+dpkg-buildpackage $DPKG_PROFILE_FLAGS -us -uc -b -j"$JOBS"
 
 mkdir -p "$OUT_DIR"
 VERSION=$(dpkg-parsechangelog -S Version)
 ARCH=$(dpkg --print-architecture)
-PREFIX="smooth-radiance_${VERSION}_${ARCH}"
+PREFIX="${PKG_NAME}_${VERSION}_${ARCH}"
+SRC_PREFIX="smooth-radiance_${VERSION}_${ARCH}"
 
-for ext in deb buildinfo changes; do
+for ext in deb; do
     if [ -f "../${PREFIX}.${ext}" ]; then
         mv -f "../${PREFIX}.${ext}" "$OUT_DIR/"
+    fi
+done
+for ext in buildinfo changes; do
+    if [ -f "../${SRC_PREFIX}.${ext}" ]; then
+        mv -f "../${SRC_PREFIX}.${ext}" "$OUT_DIR/"
     fi
 done
 

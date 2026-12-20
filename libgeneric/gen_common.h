@@ -73,7 +73,11 @@ __device__ __forceinline__ uint32_t bf16_hi_rne_nan(float f) {
     return f != f ? q : r;
 }
 __device__ __forceinline__ uint32_t bf16_pack_hi(uint32_t lo, uint32_t hi) {
+#if defined(__CUDACC__)
+    return __byte_perm(lo, hi, 0x7632u);
+#else
     return __builtin_amdgcn_perm(hi, lo, 0x07060302u);
+#endif
 }
 __device__ __forceinline__ uint32_t bf16x2_rne(float lo, float hi) {
     return bf16_pack_hi(bf16_hi_rne(lo), bf16_hi_rne(hi));
@@ -84,8 +88,25 @@ __device__ __forceinline__ uint32_t bf16x2_rne_nan(float lo, float hi) {
 __device__ __forceinline__ float bf16w_lo(uint32_t w) { return __uint_as_float(w << 16); }
 __device__ __forceinline__ float bf16w_hi(uint32_t w) { return __uint_as_float(w & 0xffff0000u); }
 
+#if defined(__CUDACC__)
+__device__ __forceinline__ uint32_t ldg_u16(const uint16_t* p) { return (uint32_t)__ldg(p); }
+__device__ __forceinline__ uint16_t gen_f2h_bits(float f) {
+    return __half_as_ushort(__float2half_rn(f));
+}
+__device__ __forceinline__ float gen_h_bits_to_f(uint16_t h) {
+    return __half2float(__ushort_as_half(h));
+}
+#else
 typedef __attribute__((address_space(1))) const uint16_t* gen_gu16;
 __device__ __forceinline__ uint32_t ldg_u16(const uint16_t* p) { return *(gen_gu16)p; }
+__device__ __forceinline__ uint16_t gen_f2h_bits(float f) {
+    const _Float16 h = (_Float16)f;
+    return __builtin_bit_cast(uint16_t, h);
+}
+__device__ __forceinline__ float gen_h_bits_to_f(uint16_t h) {
+    return (float)__builtin_bit_cast(_Float16, h);
+}
+#endif
 
 /* 32-lane sub-warp reductions; work on both wave32 (RDNA) and wave64 (CDNA). */
 __device__ __forceinline__ float gen_wave_sum32(float v) {
@@ -192,7 +213,7 @@ __device__ __forceinline__ uint32_t gen_q8_pack4_i8(float a, float b, float c, f
 /* Portable software f32 -> E4M3-fn (matches abi/rad_plugin.h rad_f32_to_fp8e4m3: RTNE in normal
  * and subnormal branches, saturating at +-448, NaN -> 0x7f). Works identically on gfx9/11/12. */
 __device__ __forceinline__ uint32_t gen_f32_to_e4m3(float f) {
-    const uint32_t u = __builtin_bit_cast(uint32_t, f);
+    const uint32_t u = __float_as_uint(f);
     const uint32_t s = (u >> 24) & 0x80u;
     const uint32_t a = u & 0x7fffffffu;
     if (a > 0x7f800000u) return s | 0x7fu;

@@ -551,3 +551,14 @@ Selected NemoChonk-Nano (mistrallarge5) optimizations are adapted from Code000-2
 NemoArch repository (https://github.com/Code000-211/NemoArch, Apache License 2.0):
 SDSA short-context take-all bypass, MTP history-pass KV-only and proposal-only SDSA
 pruning, and adaptive draft depth support for greedy decoding.
+
+Basalt
+------
+
+The native NVIDIA CUDA backend and kernel plugin (core/device/cuda.cpp, libcuda/)
+adapt runtime and kernel designs from Basalt (https://github.com/jesdga95/basalt,
+Copyright (c) 2026 Jesús Gulfo, MIT License): the CUDA Driver VMM elastic memory
+manager (cuMemAddressReserve/cuMemCreate/cuMemMap via cudaGetDriverEntryPointByVersion),
+the dynamic dlopen cuBLAS/cuBLASLt loader (libcuda/cu_cublas.cpp), warp-per-row BF16
+GEMV decode tiling (libcuda/cu_gemm_bf16.cu), and MoE routing/expert-plan designs
+(libcuda/cu_moe.cu).

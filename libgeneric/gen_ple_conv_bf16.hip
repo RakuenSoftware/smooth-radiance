@@ -51,7 +51,15 @@ static_assert(kPcMaxHist < kPcBT, "the conv history must fit inside tile 0 for t
 /* expf rather than __expf: matches libref's std::exp and r4d_gdp.hip's siluf_ bit-for-bit. */
 __device__ __forceinline__ float pc_silu(float z) { return z / (1.0f + expf(-z)); }
 
+#if defined(__CUDACC__)
+struct alignas(16) gen_u32x4 {
+    uint32_t v[4];
+    __device__ __forceinline__ uint32_t& operator[](int i) { return v[i]; }
+    __device__ __forceinline__ uint32_t  operator[](int i) const { return v[i]; }
+};
+#else
 typedef unsigned int gen_u32x4 __attribute__((ext_vector_type(4)));
+#endif
 
 template <bool NT>
 __device__ __forceinline__ gen_u32x4 pc_ld_u4(const void* p) {

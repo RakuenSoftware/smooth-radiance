@@ -97,6 +97,8 @@ __device__ __forceinline__ int dot4_acc(uint32_t h, uint32_t xr, int c) {
     return __builtin_amdgcn_sudot4(false, (int)h, true, (int)xr, c, false);
 #elif defined(__HIP_DEVICE_COMPILE__)
     return __builtin_amdgcn_sdot4((int)h, (int)xr, c, false);
+#elif defined(__CUDA_ARCH__)
+    return __dp4a((int)h, (int)xr, c);
 #else
     return c + (int)(h & 0xFFu) * (int8_t)xr + (int)((h >> 8) & 0xFFu) * (int8_t)(xr >> 8) +
            (int)((h >> 16) & 0xFFu) * (int8_t)(xr >> 16) + (int)(h >> 24) * (int8_t)(xr >> 24);
@@ -109,6 +111,8 @@ __device__ __forceinline__ int dot4_ss(uint32_t w, uint32_t x, int c) {
     return __builtin_amdgcn_sudot4(true, (int)w, true, (int)x, c, false);
 #elif defined(__HIP_DEVICE_COMPILE__)
     return __builtin_amdgcn_sdot4((int)w, (int)x, c, false);
+#elif defined(__CUDA_ARCH__)
+    return __dp4a((int)w, (int)x, c);
 #else
     return c + (int)(int8_t)w * (int8_t)x + (int)(int8_t)(w >> 8) * (int8_t)(x >> 8) +
            (int)(int8_t)(w >> 16) * (int8_t)(x >> 16) + (int)(int8_t)(w >> 24) * (int8_t)(x >> 24);

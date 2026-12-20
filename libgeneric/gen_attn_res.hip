@@ -33,12 +33,16 @@ constexpr int kMaxElem    = 12;   /* 12 * 256 = 3072 */
 constexpr int kVec8Elem   = 2;    /* 2 * 8 * 256 = 4096 */
 
 __device__ __forceinline__ void lds_barrier() {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__)
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
 #if defined(__GFX12__)
     asm volatile("s_wait_dscnt 0" ::: "memory");
 #endif
     __builtin_amdgcn_s_barrier();
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+#else
+    __syncthreads();
+#endif
 }
 
 __device__ __forceinline__ float bf(uint16_t v) { return __uint_as_float((uint32_t)v << 16); }

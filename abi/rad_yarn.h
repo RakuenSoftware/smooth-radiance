@@ -13,7 +13,7 @@
 #ifdef __cplusplus
 #include <cmath>
 
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(__CUDACC__)
 #define RAD_YARN_HD __host__ __device__
 #else
 #define RAD_YARN_HD

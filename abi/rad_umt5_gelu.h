@@ -6,7 +6,7 @@
 namespace rad_umt5 {
 
 template<class Round>
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(__CUDACC__)
 __device__
 #endif
 inline float gelu(float x, Round round) {

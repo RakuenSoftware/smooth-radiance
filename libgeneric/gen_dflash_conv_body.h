@@ -3,7 +3,11 @@
 #include "gen_common.h"
 
 typedef unsigned int gen_u32;
+#if defined(__CUDACC__)
+typedef uint4 gen_u32x4;
+#else
 typedef gen_u32 gen_u32x4 __attribute__((ext_vector_type(4)));
+#endif
 
 union GenV8 { gen_u32x4 v; gen_u16 h[8]; };
 

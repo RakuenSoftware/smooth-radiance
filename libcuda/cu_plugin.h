@@ -1,0 +1,85 @@
+/* cu_plugin.h -- C entry-point declarations shared by libcuda's row table and CUDA units. */
+#ifndef CU_PLUGIN_H
+#define CU_PLUGIN_H
+
+#include "rad_abi.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* --- Dense BF16/F16 GEMM & Biased GEMM (cu_gemm_bf16.cu) --- */
+int cu_rad_gemm_bf16(const RadArgs*, RadStream);
+int cu_rad_gemm_f16(const RadArgs*, RadStream);
+int cu_rad_gemm_nt_bias(const RadArgs*, RadStream);
+
+/* --- LM-Head Logits GEMM (cu_logits.cu, cu_layout.cpp) --- */
+int cu_rad_logits_gemm_bf16(const RadArgs*, RadStream);
+int cu_rad_logits_gemm_i8(const RadArgs*, RadStream);
+int cu_layout_i8_head(const RadParam*, int, int, const RadEncoding*, const int*,
+                      const RadTensor*, int, RadLayout*);
+int cu_relayout_i8_head(const RadParam*, int, int, const RadEncoding*, const int*,
+                        const RadTensor*, int, void*, int64_t);
+int cu_unrelayout_i8_head(const RadParam*, int, int, const RadEncoding*, const int*, const void*,
+                          int64_t, const RadTensor*, int);
+
+/* --- Quantized GEMM: i8a8h (g256/g128), i8a8, fp8a8, mxfp4a8 (cu_gemm_q.cu, cu_layout.cpp) --- */
+int cu_rad_gemm_i8a8h_g256(const RadArgs*, RadStream);
+int cu_rad_gemm_i8a8h_g128(const RadArgs*, RadStream);
+int cu_rad_gemm_fp8a8(const RadArgs*, RadStream);
+int cu_rad_gemm_mxfp4a8(const RadArgs*, RadStream);
+int cu_layout_iq8r(const RadParam*, int, int, const RadEncoding*, const int*,
+                   const RadTensor*, int, RadLayout*);
+int cu_relayout_iq8r(const RadParam*, int, int, const RadEncoding*, const int*,
+                     const RadTensor*, int, void*, int64_t);
+
+/* --- Paged, Dense & SAM Attention (cu_attn_paged.cu, cu_attn_dense.cu) --- */
+int cu_rad_attn_paged_bf16(const RadArgs*, RadStream);
+int cu_rad_attn_paged_i8(const RadArgs*, RadStream);
+int cu_rad_attn_paged_fp8(const RadArgs*, RadStream);
+int cu_rad_attn_dense_bf16(const RadArgs*, RadStream);
+int cu_rad_sam_attn_bf16(const RadArgs*, RadStream);
+
+/* --- Gated DeltaNet (GDN) Recurrence & Chunk Scan (cu_gdn.cu) --- */
+int cu_rad_gdn_kkt_solve(const RadArgs*, RadStream);
+int cu_rad_gdn_chunk_scan(const RadArgs*, RadStream);
+int cu_rad_gdn_recurrent_update(const RadArgs*, RadStream);
+int cu_rad_gdn_conv_recurrent_update(const RadArgs*, RadStream);
+int cu_rad_gdn_conv_recurrent_update_had(const RadArgs*, RadStream);
+int64_t cu_rad_gdn_conv_recurrent_scratch(const RadArgs*);
+
+/* --- Hadamard / i8g / FP8 Activation Quantizers (cu_quant_had.cu) --- */
+int cu_rad_had_quant_act_i8g(const RadArgs*, RadStream);
+int cu_rad_rmsnorm_had_quant_i8g(const RadArgs*, RadStream);
+int cu_rad_gate_had_quant_i8g(const RadArgs*, RadStream);
+int cu_rad_gated_had_quant_i8g(const RadArgs*, RadStream);
+int cu_rad_quant_act_fp8(const RadArgs*, RadStream);
+int cu_rad_rmsnorm_quant_fp8(const RadArgs*, RadStream);
+
+/* --- MoE GEMM, Router, Scatter & Gather (cu_moe.cu) --- */
+int cu_rad_moe_gemm_bf16(const RadArgs*, RadStream);
+int cu_rad_moe_gemm_i8a8h(const RadArgs*, RadStream);
+int cu_rad_moe_gemm_fp8a8(const RadArgs*, RadStream);
+int cu_rad_moe_gemm_mxfp4a8(const RadArgs*, RadStream);
+int cu_rad_router_gemm_topk_scatter(const RadArgs*, RadStream);
+
+/* --- Operand shape hooks (cu_shapes.cpp) --- */
+int cu_shape_gemm_bf16(const RadParam*, int, int, RadOpdDesc*);
+int cu_shape_gemm_i8a8h(const RadParam*, int, int, RadOpdDesc*);
+int cu_shape_gemm_nt_bias(const RadParam*, int, int, RadOpdDesc*);
+int cu_shape_attn_paged(const RadParam*, int, int, RadOpdDesc*);
+int cu_shape_attn_paged_i8(const RadParam*, int, int, RadOpdDesc*);
+int cu_shape_sam_attn(const RadParam*, int, int, RadOpdDesc*);
+int cu_shape_logits_gemm(const RadParam*, int, int, RadOpdDesc*);
+int cu_shape_router_gemm_topk_scatter(const RadParam*, int, int, RadOpdDesc*);
+int cu_shape_rmsnorm_had_quant_i8g(const RadParam*, int, int, RadOpdDesc*);
+int cu_shape_had_quant_act_i8g(const RadParam*, int, int, RadOpdDesc*);
+int cu_shape_gated_had_quant_i8g(const RadParam*, int, int, RadOpdDesc*);
+int cu_shape_gate_had_quant_i8g(const RadParam*, int, int, RadOpdDesc*);
+int cu_shape_gdn_conv_recurrent_had(const RadParam*, int, int, RadOpdDesc*);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* CU_PLUGIN_H */

@@ -16,6 +16,9 @@ endif()
 # detection.
 set(RAD_WITH_HIP "AUTO" CACHE STRING "ON | OFF | AUTO -- build the HIP backend and device kernels")
 set_property(CACHE RAD_WITH_HIP PROPERTY STRINGS ON OFF AUTO)
+set(RAD_WITH_CUDA "AUTO" CACHE STRING "ON | OFF | AUTO -- build the CUDA backend and NVIDIA device kernels")
+set_property(CACHE RAD_WITH_CUDA PROPERTY STRINGS ON OFF AUTO)
+set(RAD_CUDA_ARCHITECTURES "" CACHE STRING "Semicolon-separated CUDA SM architectures (e.g. 80;86;89;120)")
 set(RAD_WITH_FFMPEG "AUTO" CACHE STRING
     "ON | OFF | AUTO -- decode image, video and audio parts with libavformat/libavcodec/libswscale/libswresample")
 set_property(CACHE RAD_WITH_FFMPEG PROPERTY STRINGS ON OFF AUTO)
@@ -41,8 +44,14 @@ option(RAD_HIP_RPATH   "Embed the ROCm runtime path in all executables"   ON)
 #
 # Without ROCm the host backend is built, a supported configuration that exercises everything
 # except device kernels.
+if(RAD_WITH_HIP STREQUAL "ON" AND RAD_WITH_CUDA STREQUAL "ON")
+  message(FATAL_ERROR
+    "RAD_WITH_HIP=ON and RAD_WITH_CUDA=ON cannot be combined in one build; configure separate "
+    "build directories for AMD HIP and NVIDIA CUDA.")
+endif()
+
 set(RAD_HIP_FOUND OFF)
-if(NOT RAD_WITH_HIP STREQUAL "OFF")
+if(NOT RAD_WITH_HIP STREQUAL "OFF" AND NOT RAD_WITH_CUDA STREQUAL "ON")
   find_program(RAD_HIPCC hipcc HINTS /opt/rocm/bin /opt/rocm/llvm/bin ENV ROCM_PATH)
   if(RAD_HIPCC)
     execute_process(COMMAND ${RAD_HIPCC} --version OUTPUT_VARIABLE RAD_HIPCC_VER ERROR_QUIET)
@@ -78,15 +87,131 @@ if(RAD_HIP_FOUND AND NOT DEFINED RAD_GPU_TARGETS)
   endif()
 endif()
 
+# ---------------------------------------------------------------- CUDA detection
+set(RAD_CUDA_FOUND OFF)
+if(NOT RAD_HIP_FOUND AND NOT RAD_WITH_CUDA STREQUAL "OFF")
+  find_program(RAD_NVCC nvcc HINTS /usr/local/cuda/bin ENV CUDA_PATH ENV CUDAToolkit_ROOT
+               PATH_SUFFIXES bin)
+  if(RAD_NVCC)
+    if(NOT DEFINED CMAKE_CUDA_COMPILER)
+      set(CMAKE_CUDA_COMPILER "${RAD_NVCC}" CACHE FILEPATH "CUDA compiler" FORCE)
+    endif()
+    set(RAD_CUDA_FOUND ON)
+  elseif(RAD_WITH_CUDA STREQUAL "ON")
+    message(FATAL_ERROR "RAD_WITH_CUDA=ON but nvcc was not found. Checked /usr/local/cuda/bin, $CUDA_PATH and PATH.")
+  endif()
+endif()
+
+if(RAD_CUDA_FOUND AND NOT RAD_CUDA_ARCHITECTURES)
+  # Accept -DRAD_GPU_TARGETS='sm_120;sm_89' as an alias for -DRAD_CUDA_ARCHITECTURES='120;89'.
+  if(DEFINED RAD_GPU_TARGETS AND RAD_GPU_TARGETS)
+    set(_cuda_from_gpu "")
+    foreach(_t ${RAD_GPU_TARGETS})
+      if(_t MATCHES "^sm_([0-9]+a?)$")
+        list(APPEND _cuda_from_gpu "${CMAKE_MATCH_1}")
+      elseif(_t MATCHES "^([0-9]+a?)$")
+        list(APPEND _cuda_from_gpu "${CMAKE_MATCH_1}")
+      endif()
+    endforeach()
+    if(_cuda_from_gpu)
+      list(REMOVE_DUPLICATES _cuda_from_gpu)
+      set(RAD_CUDA_ARCHITECTURES "${_cuda_from_gpu}" CACHE STRING "CUDA SM architectures" FORCE)
+    endif()
+  endif()
+endif()
+
+if(RAD_CUDA_FOUND AND NOT RAD_CUDA_ARCHITECTURES)
+  find_program(RAD_NVIDIA_SMI nvidia-smi)
+  if(RAD_NVIDIA_SMI)
+    execute_process(
+      COMMAND ${RAD_NVIDIA_SMI} --query-gpu=compute_cap --format=csv,noheader
+      OUTPUT_VARIABLE RAD_CUDA_CAP_OUT RESULT_VARIABLE RAD_CUDA_CAP_RC
+      ERROR_QUIET OUTPUT_STRIP_TRAILING_WHITESPACE)
+    if(RAD_CUDA_CAP_RC EQUAL 0 AND RAD_CUDA_CAP_OUT)
+      string(REPLACE "\n" ";" RAD_CUDA_CAP_OUT "${RAD_CUDA_CAP_OUT}")
+      set(_detected_sm "")
+      foreach(_cap ${RAD_CUDA_CAP_OUT})
+        string(STRIP "${_cap}" _cap)
+        string(REPLACE "." "" _sm "${_cap}")
+        if(_sm MATCHES "^[0-9]+$")
+          list(APPEND _detected_sm "${_sm}")
+        endif()
+      endforeach()
+      list(REMOVE_DUPLICATES _detected_sm)
+      if(_detected_sm)
+        set(RAD_CUDA_ARCHITECTURES "${_detected_sm}" CACHE STRING "CUDA SM architectures" FORCE)
+      endif()
+    endif()
+  endif()
+  if(NOT RAD_CUDA_ARCHITECTURES)
+    if(RAD_WITH_CUDA STREQUAL "ON")
+      # Headless / cross-compile CUDA build: Pascal + Turing + Ampere + Ada + Blackwell by default.
+      # Toolkits that drop older SMs (e.g. CUDA 13.x dropping sm_6x) are filtered automatically below.
+      set(RAD_CUDA_ARCHITECTURES "60;61;75;80;86;89;120" CACHE STRING "CUDA SM architectures" FORCE)
+    else()
+      set(RAD_CUDA_FOUND OFF)
+      message(WARNING
+        "radiance: nvcc was found but no NVIDIA GPU could be enumerated, so this build has no CUDA "
+        "device kernels. To cross-compile them anyway, pass -DRAD_WITH_CUDA=ON "
+        "-DRAD_CUDA_ARCHITECTURES='60;61;75;80;86;89;120'.")
+    endif()
+  endif()
+endif()
+
+if(RAD_CUDA_FOUND)
+  # Filter RAD_CUDA_ARCHITECTURES against what the active nvcc actually supports (for example,
+  # CUDA 13.x dropped Pascal sm_60/sm_61 while CUDA 12.8/12.9 compiles 60..120 in one fatbin).
+  execute_process(
+    COMMAND ${RAD_NVCC} --list-gpu-arch
+    OUTPUT_VARIABLE _nvcc_arches_out RESULT_VARIABLE _nvcc_arches_rc
+    ERROR_QUIET OUTPUT_STRIP_TRAILING_WHITESPACE)
+  if(_nvcc_arches_rc EQUAL 0 AND _nvcc_arches_out)
+    string(REPLACE "\n" ";" _nvcc_arches "${_nvcc_arches_out}")
+    set(_kept_arches "")
+    set(_dropped_arches "")
+    foreach(_sm ${RAD_CUDA_ARCHITECTURES})
+      string(REGEX MATCH "^[0-9]+" _sm_num "${_sm}")
+      if(_sm_num AND "compute_${_sm_num}" IN_LIST _nvcc_arches)
+        list(APPEND _kept_arches "${_sm}")
+      else()
+        list(APPEND _dropped_arches "${_sm}")
+      endif()
+    endforeach()
+    if(_dropped_arches)
+      if(NOT _kept_arches)
+        message(FATAL_ERROR
+          "radiance: none of RAD_CUDA_ARCHITECTURES (${RAD_CUDA_ARCHITECTURES}) are supported by "
+          "${RAD_NVCC}. For Pascal (sm_60/sm_61) + Blackwell (sm_120), build with CUDA 12.8 or 12.9.")
+      endif()
+      message(WARNING
+        "radiance: ${RAD_NVCC} does not support CUDA arch(es) ${_dropped_arches} -- building with "
+        "${_kept_arches} instead. Use CUDA 12.8/12.9 to include Pascal (sm_60;sm_61).")
+      set(RAD_CUDA_ARCHITECTURES "${_kept_arches}" CACHE STRING "CUDA SM architectures" FORCE)
+    endif()
+  endif()
+
+  # Mirror CUDA architectures into RAD_GPU_TARGETS as sm_<N> so rad_plugin_gpu_targets() works
+  # uniformly across AMD (^gfx), NVIDIA (^sm_) and future Intel (^xpu_) plugins.
+  set(_rad_sm_targets "")
+  foreach(_sm ${RAD_CUDA_ARCHITECTURES})
+    string(REGEX REPLACE "a(-real)?$" "" _sm_clean "${_sm}")
+    list(APPEND _rad_sm_targets "sm_${_sm_clean}")
+  endforeach()
+  list(REMOVE_DUPLICATES _rad_sm_targets)
+  set(RAD_GPU_TARGETS "${_rad_sm_targets}")
+  message(STATUS "radiance: CUDA backend ON, architectures ${RAD_CUDA_ARCHITECTURES} (${RAD_GPU_TARGETS})")
+endif()
+
 if(RAD_HIP_FOUND)
   message(STATUS "radiance: HIP backend ON, targets ${RAD_GPU_TARGETS}")
-elseif(RAD_WITH_HIP STREQUAL "OFF")
-  message(STATUS "radiance: HIP backend OFF by request -- host backend only")
-elseif(NOT RAD_HIPCC)
+elseif(RAD_CUDA_FOUND)
+  # Already reported above.
+elseif(RAD_WITH_HIP STREQUAL "OFF" AND RAD_WITH_CUDA STREQUAL "OFF")
+  message(STATUS "radiance: GPU backends OFF by request -- host backend only")
+elseif(NOT RAD_HIPCC AND NOT RAD_NVCC)
   message(WARNING
-    "radiance: HIP backend OFF -- hipcc was not found, so this build has no device kernels.\n"
-    "  Expected on a machine without ROCm, wrong on one with cards. Looked in /opt/rocm/bin, "
-    "/opt/rocm/llvm/bin and $ROCM_PATH.")
+    "radiance: GPU backends OFF -- neither hipcc nor nvcc was found, so this build has no device kernels.\n"
+    "  Expected on a CPU-only machine, wrong on one with GPUs.")
 endif()
 
 # ASan + UBSan for host code only. AMD's amdgcn ASan needs xnack+ for its page-fault-based shadow,
@@ -115,7 +240,11 @@ if(RAD_TSAN)
   add_link_options(-fsanitize=thread)
 endif()
 
-add_compile_options(-Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers)
+add_compile_options(
+  $<$<COMPILE_LANGUAGE:C,CXX,HIP>:-Wall>
+  $<$<COMPILE_LANGUAGE:C,CXX,HIP>:-Wextra>
+  $<$<COMPILE_LANGUAGE:C,CXX,HIP>:-Wno-unused-parameter>
+  $<$<COMPILE_LANGUAGE:C,CXX,HIP>:-Wno-missing-field-initializers>)
 
 # A GNU build-id on every binary: rad-kbench names its reference cache by the build-ids of a kernel
 # library and what it links, and caches nothing for a library that has none. GCC and most distros'
@@ -148,7 +277,7 @@ target_include_directories(rad_abi INTERFACE
 target_compile_definitions(rad_abi INTERFACE RAD_DEFAULT_HOME="${RAD_DEFAULT_HOME}")
 
 if(RAD_HIP_FOUND)
-  target_compile_definitions(rad_abi INTERFACE RAD_HAVE_HIP=1)
+  target_compile_definitions(rad_abi INTERFACE RAD_HAVE_HIP=1 RAD_HAVE_DEVICE=1)
   # Host translation units such as core/device/hip.cpp use the ordinary C++ compiler and need the
   # HIP headers explicitly.
   #
@@ -279,6 +408,21 @@ if(RAD_HIP_FOUND)
   find_library(RAD_HSA_RUNTIME hsa-runtime64 HINTS /opt/rocm/lib ENV ROCM_PATH)
 endif()
 
+if(RAD_CUDA_FOUND)
+  set(CMAKE_CUDA_ARCHITECTURES "${RAD_CUDA_ARCHITECTURES}" CACHE STRING "CUDA architectures" FORCE)
+  enable_language(CUDA)
+  set(CMAKE_CUDA_STANDARD 17)
+  set(CMAKE_CUDA_STANDARD_REQUIRED ON)
+  if(NOT DEFINED CUDAToolkit_ROOT AND NOT DEFINED ENV{CUDAToolkit_ROOT} AND
+     CMAKE_CUDA_COMPILER_TOOLKIT_ROOT)
+    set(CUDAToolkit_ROOT "${CMAKE_CUDA_COMPILER_TOOLKIT_ROOT}")
+  endif()
+  find_package(CUDAToolkit REQUIRED)
+  target_compile_definitions(rad_abi INTERFACE RAD_HAVE_CUDA=1 RAD_HAVE_DEVICE=1)
+  target_include_directories(rad_abi SYSTEM INTERFACE $<BUILD_INTERFACE:${CUDAToolkit_INCLUDE_DIRS}>)
+  message(STATUS "radiance: CUDA toolkit ${CUDAToolkit_VERSION} at ${CUDAToolkit_LIBRARY_DIR}")
+endif()
+
 find_package(Threads REQUIRED)
 
 # ---------------------------------------------------------------- media decoding
@@ -329,8 +473,11 @@ add_subdirectory(libref)
 # libquant: the built-in quantisers, the third plugin kind (spec §4.5). Host C++, built everywhere:
 # rad-convert drives it and the oracle decodes through it.
 add_subdirectory(libquant)
-if(RAD_HIP_FOUND AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/libgeneric/CMakeLists.txt)
+if((RAD_HIP_FOUND OR RAD_CUDA_FOUND) AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/libgeneric/CMakeLists.txt)
   add_subdirectory(libgeneric)
+endif()
+if(RAD_CUDA_FOUND AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/libcuda/CMakeLists.txt)
+  add_subdirectory(libcuda)
 endif()
 if(RAD_HIP_FOUND AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/libr4d/CMakeLists.txt)
   add_subdirectory(libr4d)

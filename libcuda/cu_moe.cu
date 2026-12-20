@@ -1,0 +1,581 @@
+/* cu_moe.cu -- MoE grouped GEMM and fused router kernels for libcuda (sm_80+ / Blackwell).
+ *
+ * Implements:
+ *   - moe_gemm                 (bf16 grouped GEMM, a_order token/sorted, n_expert <= 65536)
+ *   - moe_gemm_q               (i8a8h, fp8a8, mxfp4a8 parity-split 2-class grouped GEMM)
+ *   - router_gemm_topk_scatter (fused bf16 router GEMM + optional shared gate + softmax top-k
+ *                               + stable counting sort with protect & expert_base)
+ *
+ * Router & expert-plan design adapted from Basalt's CUDA MoE kernels (MIT).
+ */
+#include "cu_args.h"
+#include "cu_common.h"
+#include "cu_plugin.h"
+
+#include <cuda_runtime.h>
+#include <math.h>
+#include <stdint.h>
+#include <cstdlib>
+#include <cstring>
+
+namespace {
+
+using namespace cu;
+
+/* ================================================================== moe_gemm (bf16)
+ * One block per (T_row, N_tile16) for decode/medium T: 128 threads = 4 warps, 4 rows/warp,
+ * 8 lanes per output column walking K in parallel -> coalesced weight reads, zero wasted work
+ * on empty experts. Handles both a_order="token" and "sorted", respects [row_lo, row_hi), and
+ * zeroes dropped/out-of-range rows >= row_hi. */
+__global__ __launch_bounds__(128) void moe_gemm_bf16_kernel(
+    const uint16_t* __restrict__ A, const uint16_t* __restrict__ W,
+    const int32_t* __restrict__ sorted_tok, const int32_t* __restrict__ expert_off,
+    uint16_t* __restrict__ Y, int T, int AR, int N, int K, int n_expert, int top_k,
+    int sorted_a, int64_t a_ld, int64_t w_es, int64_t w_rs, int64_t y_ld) {
+    constexpr int kKL = 8;
+    const int tid  = (int)threadIdx.x;
+    const int lane = tid & 31;
+    const int wave = tid >> 5;
+    const int wr   = lane / kKL;
+    const int kl   = lane & (kKL - 1);
+
+    const int row = (int)blockIdx.y;
+    const int n   = (int)blockIdx.x * 16 + wave * 4 + wr;
+    if (row >= T || n >= N) return;
+
+    const int row_lo = expert_off[0];
+    const int row_hi = expert_off[n_expert];
+    if (row < row_lo) return;
+
+    const int flat = sorted_tok[row];
+    if (flat < 0 || row >= row_hi) {
+        if (kl == 0) Y[(int64_t)row * y_ld + n] = 0;
+        return;
+    }
+
+    /* Binary search expert_off[0..n_expert] to find expert e owning `row`. */
+    int lo = 0, hi = n_expert;
+    while (lo + 1 < hi) {
+        const int mid = (lo + hi) >> 1;
+        if (expert_off[mid] <= row) lo = mid;
+        else                        hi = mid;
+    }
+    const int e = lo;
+    const int tok = sorted_a ? row : (flat / top_k);
+    if (tok < 0 || tok >= AR) {
+        if (kl == 0) Y[(int64_t)row * y_ld + n] = 0;
+        return;
+    }
+
+    const uint16_t* a_row = A + (int64_t)tok * a_ld;
+    const uint16_t* w_row = W + (int64_t)e * w_es + (int64_t)n * w_rs;
+
+    float sum = 0.0f;
+    int k = kl * 4;
+    for (; k + 3 < K; k += kKL * 4) {
+        sum += bf16_to_f32(a_row[k + 0]) * bf16_to_f32(w_row[k + 0]);
+        sum += bf16_to_f32(a_row[k + 1]) * bf16_to_f32(w_row[k + 1]);
+        sum += bf16_to_f32(a_row[k + 2]) * bf16_to_f32(w_row[k + 2]);
+        sum += bf16_to_f32(a_row[k + 3]) * bf16_to_f32(w_row[k + 3]);
+    }
+    for (int kk = k; kk < K; ++kk) sum += bf16_to_f32(a_row[kk]) * bf16_to_f32(w_row[kk]);
+
+    sum = xor_sum<kKL>(sum);
+    if (kl == 0) Y[(int64_t)row * y_ld + n] = f32_to_bf16(sum);
+}
+
+/* ================================================================== moe_gemm_q (i8a8h / fp8a8 / mxfp4a8) */
+template <int MODE> /* 0 = i8a8h, 1 = fp8a8, 2 = mxfp4a8 */
+__global__ __launch_bounds__(128) void moe_gemm_q_kernel(
+    const void* __restrict__ A, uint32_t a_dt, const float* __restrict__ AS, int a_grp,
+    const void* __restrict__ W0, const void* __restrict__ WS0, uint32_t ws0_dt,
+    const void* __restrict__ W1, const void* __restrict__ WS1, uint32_t ws1_dt,
+    const int32_t* __restrict__ sorted_tok, const int32_t* __restrict__ expert_off,
+    uint16_t* __restrict__ Y, int T, int AR, int N, int N0, int N1, int K0, int K1,
+    int parts, int w_grp, int n_expert, int top_k, int sorted_a,
+    int64_t a_ld, int64_t as_ld, int64_t w0_es, int64_t w0_rs, int64_t ws0_es, int64_t ws0_rs,
+    int64_t w1_es, int64_t w1_rs, int64_t ws1_es, int64_t ws1_rs, int64_t y_ld) {
+    constexpr int kKL = 8;
+    const int tid  = (int)threadIdx.x;
+    const int lane = tid & 31;
+    const int wave = tid >> 5;
+    const int wr   = lane / kKL;
+    const int kl   = lane & (kKL - 1);
+
+    const int row = (int)blockIdx.y;
+    const int col = (int)blockIdx.x * 16 + wave * 4 + wr;
+    if (row >= T || col >= N) return;
+
+    const int row_lo = expert_off[0];
+    const int row_hi = expert_off[n_expert];
+    if (row < row_lo) return;
+
+    const int flat = sorted_tok[row];
+    if (flat < 0 || row >= row_hi) {
+        if (kl == 0) Y[(int64_t)row * y_ld + col] = 0;
+        return;
+    }
+
+    int lo = 0, hi = n_expert;
+    while (lo + 1 < hi) {
+        const int mid = (lo + hi) >> 1;
+        if (expert_off[mid] <= row) lo = mid;
+        else                        hi = mid;
+    }
+    const int e = lo;
+    const int tok = sorted_a ? row : (flat / top_k);
+    if (tok < 0 || tok >= AR) {
+        if (kl == 0) Y[(int64_t)row * y_ld + col] = 0;
+        return;
+    }
+
+    const int odd = e & 1;
+    const int ix  = e >> 1;
+    const int ne  = odd ? N1 : N0;
+    const int ke  = odd ? K1 : K0;
+    const int fy  = N / parts;
+    const int fc  = ne / parts;
+    const int pp  = col / fy;
+    const int jj  = col - pp * fy;
+    if (jj >= fc) {
+        if (kl == 0) Y[(int64_t)row * y_ld + col] = 0;
+        return;
+    }
+    const int wr_idx = pp * fc + jj;
+
+    const void* W  = odd ? W1  : W0;
+    const void* WS = odd ? WS1 : WS0;
+    const uint32_t ws_dt = odd ? ws1_dt : ws0_dt;
+    const int64_t w_es  = odd ? w1_es  : w0_es;
+    const int64_t w_rs  = odd ? w1_rs  : w0_rs;
+    const int64_t ws_es = odd ? ws1_es : ws0_es;
+    const int64_t ws_rs = odd ? ws1_rs : ws0_rs;
+
+    const int ngrp = ke / w_grp;
+    float acc = 0.0f;
+
+    auto ld_ws = [&](int g) -> float {
+        if (!WS) return 1.0f;
+        const int64_t idx = (int64_t)ix * ws_es + (int64_t)wr_idx * ws_rs + g;
+        if (ws_dt == RAD_F32)  return reinterpret_cast<const float*>(WS)[idx];
+        if (ws_dt == RAD_BF16) return bf16_to_f32(reinterpret_cast<const uint16_t*>(WS)[idx]);
+        if (ws_dt == RAD_F16)  return f16_to_f32(reinterpret_cast<const uint16_t*>(WS)[idx]);
+        if (ws_dt == RAD_U8)   return ue8m0_to_f32(reinterpret_cast<const uint8_t*>(WS)[idx]);
+        return 1.0f;
+    };
+
+    for (int g = 0; g < ngrp; ++g) {
+        const int k0 = g * w_grp;
+        if constexpr (MODE == 0) {
+            /* i8a8h: __dp4a int32 sub-sum */
+            const int8_t* a_row = reinterpret_cast<const int8_t*>(A) + (int64_t)tok * a_ld + k0;
+            const int8_t* w_row = reinterpret_cast<const int8_t*>(W) + (int64_t)ix * w_es + (int64_t)wr_idx * w_rs + k0;
+            int32_t sub = 0;
+            for (int k = kl * 4; k < w_grp; k += kKL * 4) {
+                int av = (int)(uint8_t)a_row[k] | ((int)(uint8_t)a_row[k + 1] << 8) |
+                         ((int)(uint8_t)a_row[k + 2] << 16) | ((int)(uint8_t)a_row[k + 3] << 24);
+                int wv = (int)(uint8_t)w_row[k] | ((int)(uint8_t)w_row[k + 1] << 8) |
+                         ((int)(uint8_t)w_row[k + 2] << 16) | ((int)(uint8_t)w_row[k + 3] << 24);
+                sub = dp4a(av, wv, sub);
+            }
+            sub = xor_sum_i32<kKL>(sub);
+            if (kl == 0) {
+                const float sa = AS ? AS[(int64_t)tok * as_ld + k0 / a_grp] : 1.0f;
+                const float sb = ld_ws(g);
+                acc += ((float)sub * sa) * sb;
+            }
+        } else if constexpr (MODE == 1) {
+            /* fp8a8 */
+            const uint8_t* a_row = reinterpret_cast<const uint8_t*>(A) + (int64_t)tok * a_ld + k0;
+            const uint8_t* w_row = reinterpret_cast<const uint8_t*>(W) + (int64_t)ix * w_es + (int64_t)wr_idx * w_rs + k0;
+            float sub = 0.0f;
+            for (int k = kl * 4; k < w_grp; k += kKL * 4) {
+                sub += e4m3_to_f32(a_row[k + 0]) * e4m3_to_f32(w_row[k + 0]) +
+                       e4m3_to_f32(a_row[k + 1]) * e4m3_to_f32(w_row[k + 1]) +
+                       e4m3_to_f32(a_row[k + 2]) * e4m3_to_f32(w_row[k + 2]) +
+                       e4m3_to_f32(a_row[k + 3]) * e4m3_to_f32(w_row[k + 3]);
+            }
+            sub = xor_sum<kKL>(sub);
+            if (kl == 0) {
+                const float sa = AS ? AS[(int64_t)tok * as_ld + k0 / a_grp] : 1.0f;
+                const float sb = ld_ws(g);
+                acc += (sub * sa) * sb;
+            }
+        } else {
+            /* mxfp4a8: w_grp == 32, packed nibbles */
+            const uint8_t* w_row = reinterpret_cast<const uint8_t*>(W) + (int64_t)ix * w_es + (int64_t)wr_idx * w_rs;
+            const int k = k0 + kl * 4;
+            const uint8_t p0 = w_row[k >> 1];
+            const uint8_t p1 = w_row[(k >> 1) + 1];
+            float b0 = e2m1_to_f32(p0 & 0xfu), b1 = e2m1_to_f32(p0 >> 4);
+            float b2 = e2m1_to_f32(p1 & 0xfu), b3 = e2m1_to_f32(p1 >> 4);
+            float a0, a1, a2, a3;
+            if (a_dt == RAD_F8E4M3) {
+                const uint8_t* ap = reinterpret_cast<const uint8_t*>(A) + (int64_t)tok * a_ld + k;
+                a0 = e4m3_to_f32(ap[0]); a1 = e4m3_to_f32(ap[1]);
+                a2 = e4m3_to_f32(ap[2]); a3 = e4m3_to_f32(ap[3]);
+            } else {
+                const uint16_t* ap = reinterpret_cast<const uint16_t*>(A) + (int64_t)tok * a_ld + k;
+                a0 = bf16_to_f32(ap[0]); a1 = bf16_to_f32(ap[1]);
+                a2 = bf16_to_f32(ap[2]); a3 = bf16_to_f32(ap[3]);
+            }
+            float sub = a0 * b0 + a1 * b1 + a2 * b2 + a3 * b3;
+            sub = xor_sum<kKL>(sub);
+            if (kl == 0) {
+                const float sa = AS ? AS[(int64_t)tok * as_ld + k0 / a_grp] : 1.0f;
+                const float sb = ld_ws(g);
+                acc += (sub * sa) * sb;
+            }
+        }
+    }
+    if (kl == 0) Y[(int64_t)row * y_ld + col] = f32_to_bf16(acc);
+}
+
+/* ================================================================== router_gemm_topk_scatter
+ * Pass 1: router GEMM (A[M, K] @ B[ne, K]^T -> logits[M, ne]) + optional shared gate (N=1).
+ * Pass 2: single-block softmax top-k + stable counting sort with protect & expert_base
+ * (supports M <= 64, n_expert <= 512, top_k <= 32, M*top_k <= 2048). */
+struct ProtectMap {
+    int n_prot;
+    int prot[8];
+};
+
+bool parse_protect(const char* s, int64_t n_local, ProtectMap* pm) {
+    pm->n_prot = 0;
+    if (!s || !*s) return true;
+    const char* c = s;
+    while (*c) {
+        if (pm->n_prot >= 8) return false;
+        char* end = nullptr;
+        const long long v = std::strtoll(c, &end, 10);
+        if (end == c || v < 0 || v >= n_local) return false;
+        if (pm->n_prot > 0 && v <= pm->prot[pm->n_prot - 1]) return false;
+        pm->prot[pm->n_prot++] = (int)v;
+        c = end;
+        if (*c == ',') ++c;
+        else if (*c) return false;
+    }
+    return true;
+}
+
+__global__ __launch_bounds__(256) void router_gemm_kernel(
+    const uint16_t* __restrict__ A, const uint16_t* __restrict__ B,
+    const uint16_t* __restrict__ GB, uint16_t* __restrict__ LG, uint16_t* __restrict__ GOUT,
+    int M, int NE, int K, int64_t a_ld, int64_t b_ld, int64_t lg_ld, int64_t g_ld) {
+    /* One warp computes one (m, e) logit (exact ascending f32 chain when 1 thread or warp sum).
+     * For router GEMM, exact ascending order per thread avoids any tie-break drift:
+     * total outputs M * (NE + 1) <= 64 * 513 = 32,832 -> one thread per output is blazing fast! */
+    const int64_t idx = (int64_t)blockIdx.x * 256 + (int64_t)threadIdx.x;
+    const int cols = GB ? (NE + 1) : NE;
+    if (idx >= (int64_t)M * cols) return;
+    const int m = (int)(idx / cols);
+    const int c = (int)(idx % cols);
+
+    const uint16_t* ar = A + (int64_t)m * a_ld;
+    const uint16_t* br = (c < NE) ? (B + (int64_t)c * b_ld) : GB;
+    float sum = 0.0f;
+    for (int k = 0; k < K; ++k) sum = sum + bf16_to_f32(ar[k]) * bf16_to_f32(br[k]);
+    if (c < NE) LG[(int64_t)m * lg_ld + c] = f32_to_bf16(sum);
+    else        GOUT[(int64_t)m * g_ld]    = f32_to_bf16(sum);
+}
+
+__global__ __launch_bounds__(256) void router_topk_scatter_kernel(
+    const uint16_t* __restrict__ LG, int64_t lg_ld,
+    int32_t* __restrict__ ids, int64_t ids_ld,
+    uint16_t* __restrict__ w, int64_t w_ld,
+    int32_t* __restrict__ sorted_tok, int32_t* __restrict__ off, int32_t* __restrict__ cnt,
+    int M, int NE, int NL, int top_k, int norm, int expert_base, ProtectMap pm) {
+    __shared__ int sPlace[512];
+    __shared__ int sCnt[512];
+    __shared__ int sOff[513];
+    __shared__ int sSlots[2048];
+
+    const int tid = (int)threadIdx.x;
+
+    /* Step 1: Build protect permutation table in shared memory. */
+    if (tid == 0) {
+        int next = 0;
+        for (int e = 0; e < NL; ++e) {
+            bool is_p = false;
+            for (int j = 0; j < pm.n_prot; ++j)
+                if (pm.prot[j] == e) { is_p = true; break; }
+            if (!is_p) sPlace[e] = next++;
+        }
+        for (int j = 0; j < pm.n_prot; ++j) sPlace[pm.prot[j]] = next++;
+    }
+
+    /* Step 2: Top-k softmax selection (one thread per token m < M, exact libref tie-breaking). */
+    if (tid < M) {
+        const uint16_t* lr = LG + (int64_t)tid * lg_ld;
+        float mx = -INFINITY;
+        for (int e = 0; e < NE; ++e) {
+            const float v = bf16_to_f32(lr[e]);
+            if (v > mx) mx = v;
+        }
+        float sum = 0.0f;
+        for (int e = 0; e < NE; ++e) sum += expf(bf16_to_f32(lr[e]) - mx);
+        const float inv = sum > 0.0f ? (1.0f / sum) : 0.0f;
+
+        float pv = INFINITY;
+        int pi = -1;
+        float wsum = 0.0f;
+        float wtmp[32];
+        for (int r = 0; r < top_k; ++r) {
+            float bv = -INFINITY;
+            int bi = -1;
+            for (int e = 0; e < NE; ++e) {
+                const float v = bf16_to_f32(lr[e]);
+                if (v > pv || (v == pv && e <= pi)) continue;
+                if (bi < 0 || v > bv) { bv = v; bi = e; }
+            }
+            if (bi < 0) break;
+            pv = bv;
+            pi = bi;
+            const float p = expf(bv - mx) * inv;
+            ids[(int64_t)tid * ids_ld + r] = bi;
+            wtmp[r] = p;
+            wsum += p;
+            sSlots[tid * top_k + r] = bi;
+        }
+        if (norm && wsum > 0.0f) {
+            const float n2 = 1.0f / wsum;
+            for (int r = 0; r < top_k; ++r) {
+                const float rbf = bf16_to_f32(f32_to_bf16(wtmp[r]));
+                w[(int64_t)tid * w_ld + r] = f32_to_bf16(rbf * n2);
+            }
+        } else {
+            for (int r = 0; r < top_k; ++r)
+                w[(int64_t)tid * w_ld + r] = f32_to_bf16(wtmp[r]);
+        }
+    }
+    __syncthreads();
+
+    /* Step 3: Stable counting sort over T = M * top_k slots (thread 0, <= 2048 slots -> ~3 us). */
+    if (tid == 0) {
+        const int T = M * top_k;
+        for (int e = 0; e < NL; ++e) sCnt[e] = 0;
+        for (int i = 0; i < T; ++i) {
+            const int le = sSlots[i] - expert_base;
+            if (le >= 0 && le < NL) sCnt[sPlace[le]]++;
+        }
+        int run = 0;
+        for (int e = 0; e < NL; ++e) {
+            sOff[e] = run;
+            off[e] = run;
+            cnt[e] = sCnt[e];
+            run += sCnt[e];
+        }
+        sOff[NL] = run;
+        off[NL] = run;
+        for (int i = run; i < T; ++i) sorted_tok[i] = -1;
+        for (int i = 0; i < T; ++i) {
+            const int le = sSlots[i] - expert_base;
+            if (le >= 0 && le < NL) {
+                const int pl = sPlace[le];
+                sorted_tok[sOff[pl]++] = i;
+            }
+        }
+    }
+}
+
+}  // namespace
+
+extern "C" int cu_rad_moe_gemm_bf16(const RadArgs* a, RadStream stream) {
+    if (!a || !a->t || a->n_t < 5) return RAD_E_INVAL;
+    const RadTensor* A   = cu_opt(a, 0);
+    const RadTensor* W   = cu_opt(a, 1);
+    const RadTensor* ST  = cu_opt(a, 2);
+    const RadTensor* OFF = cu_opt(a, 3);
+    const RadTensor* Y   = cu_opt(a, 4);
+    if (!A || !W || !ST || !OFF || !Y) return RAD_E_INVAL;
+    if (A->dtype != RAD_BF16 || W->dtype != RAD_BF16 || Y->dtype != RAD_BF16) return RAD_E_DTYPE;
+    if (ST->dtype != RAD_I32 || OFF->dtype != RAD_I32) return RAD_E_DTYPE;
+
+    const char* ord = cu_gets(a, "a_order");
+    const int sorted_a = (ord && std::strcmp(ord, "sorted") == 0) ? 1 : 0;
+    if (ord && !sorted_a && std::strcmp(ord, "token") != 0) return RAD_E_UNSUPPORTED;
+
+    const int64_t N = cu_geti_or(a, "N", W->rank >= 3 ? W->shape[1] : 0);
+    const int64_t K = cu_geti_or(a, "K", W->rank >= 3 ? W->shape[2] : 0);
+    const int64_t n_expert = cu_geti_or(a, "n_expert", W->rank >= 3 ? W->shape[0] : 0);
+    const int64_t top_k = cu_geti_or(a, "top_k", 1);
+    if (N <= 0 || K <= 0 || n_expert <= 0 || n_expert > 65536 || top_k <= 0) return RAD_E_SHAPE;
+
+    const int64_t T = cu_numel(Y) / N;
+    const int64_t M = T / top_k;
+    const int64_t AR = sorted_a ? T : M;
+    if (T <= 0 || M <= 0 || cu_numel(A) < AR * K || cu_numel(ST) < T || cu_numel(OFF) < n_expert + 1)
+        return RAD_E_SHAPE;
+    if (W->rank < 3 || W->shape[0] < n_expert || W->shape[1] < N || W->shape[2] < K ||
+        W->stride[2] != 1)
+        return RAD_E_STRIDE;
+
+    int64_t a_ld = 0, y_ld = 0;
+    if (!cu_row_pitch(A, K, AR, &a_ld) || !cu_row_pitch(Y, N, T, &y_ld)) return RAD_E_STRIDE;
+
+    const dim3 grid((unsigned)((N + 15) / 16), (unsigned)T);
+    moe_gemm_bf16_kernel<<<grid, 128, 0, (cudaStream_t)stream>>>(
+        (const uint16_t*)A->data, (const uint16_t*)W->data,
+        (const int32_t*)ST->data, (const int32_t*)OFF->data, (uint16_t*)Y->data,
+        (int)T, (int)AR, (int)N, (int)K, (int)n_expert, (int)top_k, sorted_a,
+        a_ld, W->stride[0], W->stride[1], y_ld);
+    return cudaGetLastError() == cudaSuccess ? RAD_OK : RAD_E_DEVICE;
+}
+
+static int launch_moe_gemm_q(const RadArgs* a, RadStream stream, int mode) {
+    if (!a || !a->t || a->n_t < 9) return RAD_E_INVAL;
+    const RadTensor* A   = cu_opt(a, 0);
+    const RadTensor* AS  = cu_opt(a, 1);
+    const RadTensor* W0  = cu_opt(a, 2);
+    const RadTensor* WS0 = cu_opt(a, 3);
+    const RadTensor* ST  = cu_opt(a, 4);
+    const RadTensor* OFF = cu_opt(a, 5);
+    const RadTensor* W1  = cu_opt(a, 6);
+    const RadTensor* WS1 = cu_opt(a, 7);
+    const RadTensor* Y   = cu_opt(a, 8);
+    if (!A || !W0 || !ST || !OFF || !W1 || !Y) return RAD_E_INVAL;
+    if (Y->dtype != RAD_BF16 || ST->dtype != RAD_I32 || OFF->dtype != RAD_I32) return RAD_E_DTYPE;
+    if (AS && AS->dtype != RAD_F32) return RAD_E_DTYPE;
+
+    const char* ord = cu_gets(a, "a_order");
+    const int sorted_a = (ord && std::strcmp(ord, "sorted") == 0) ? 1 : 0;
+    if (ord && !sorted_a && std::strcmp(ord, "token") != 0) return RAD_E_UNSUPPORTED;
+
+    const int64_t N0 = cu_geti_or(a, "N", W0->rank >= 3 ? W0->shape[1] : 0);
+    const int64_t K0 = cu_geti_or(a, "K", W0->rank >= 3 ? W0->shape[2] : 0);
+    const int64_t N1 = cu_geti_or(a, "N_odd", N0);
+    const int64_t K1 = cu_geti_or(a, "K_odd", K0);
+    const int64_t parts = cu_geti_or(a, "parts", 1);
+    const int64_t n_expert = cu_geti_or(a, "n_expert", 0);
+    const int64_t top_k = cu_geti_or(a, "top_k", 1);
+    const int64_t w_grp = cu_geti_or(a, "group", mode == 2 ? 32 : 128);
+    const int64_t a_grp = cu_geti_or(a, "a_group", w_grp);
+    if (N0 <= 0 || K0 <= 0 || N1 <= 0 || K1 <= 0 || parts <= 0 || n_expert <= 0 || top_k <= 0 ||
+        w_grp <= 0 || a_grp <= 0 || (K0 % w_grp) != 0 || (K1 % w_grp) != 0)
+        return RAD_E_SHAPE;
+
+    const int64_t N = N0 > N1 ? N0 : N1;
+    const int64_t K = K0 > K1 ? K0 : K1;
+    const int64_t T = cu_numel(Y) / N;
+    const int64_t M = T / top_k;
+    const int64_t AR = sorted_a ? T : M;
+    if (T <= 0 || M <= 0 || cu_numel(ST) < T || cu_numel(OFF) < n_expert + 1) return RAD_E_SHAPE;
+
+    int64_t a_ld = 0, as_ld = K / a_grp, y_ld = 0;
+    if (!cu_row_pitch(A, K, AR, &a_ld) || !cu_row_pitch(Y, N, T, &y_ld)) return RAD_E_STRIDE;
+    if (AS && !cu_row_pitch(AS, K / a_grp, AR, &as_ld)) return RAD_E_STRIDE;
+
+    auto w_strides = [&](const RadTensor* W, int64_t n, int64_t k, int64_t* es, int64_t* rs) {
+        if (mode == 2) {
+            *rs = k / 2;
+            *es = n * (*rs);
+            return true;
+        }
+        if (W->rank < 3 || W->stride[2] != 1) return false;
+        *es = W->stride[0];
+        *rs = W->stride[1];
+        return true;
+    };
+    int64_t w0_es = 0, w0_rs = 0, w1_es = 0, w1_rs = 0;
+    if (!w_strides(W0, N0, K0, &w0_es, &w0_rs) || !w_strides(W1, N1, K1, &w1_es, &w1_rs))
+        return RAD_E_STRIDE;
+
+    int64_t ws0_es = 0, ws0_rs = 0, ws1_es = 0, ws1_rs = 0;
+    if (WS0) {
+        if (WS0->rank < 3 || WS0->stride[2] != 1) return RAD_E_STRIDE;
+        ws0_es = WS0->stride[0]; ws0_rs = WS0->stride[1];
+    }
+    if (WS1) {
+        if (WS1->rank < 3 || WS1->stride[2] != 1) return RAD_E_STRIDE;
+        ws1_es = WS1->stride[0]; ws1_rs = WS1->stride[1];
+    }
+
+    const dim3 grid((unsigned)((N + 15) / 16), (unsigned)T);
+    cudaStream_t cs = (cudaStream_t)stream;
+#define CU_MQ(MD)                                                                                   \
+    moe_gemm_q_kernel<MD><<<grid, 128, 0, cs>>>(                                                    \
+        A->data, A->dtype, AS ? (const float*)AS->data : nullptr, (int)a_grp,                       \
+        W0->data, WS0 ? WS0->data : nullptr, WS0 ? WS0->dtype : RAD_F32,                            \
+        W1->data, WS1 ? WS1->data : nullptr, WS1 ? WS1->dtype : RAD_F32,                            \
+        (const int32_t*)ST->data, (const int32_t*)OFF->data, (uint16_t*)Y->data,                    \
+        (int)T, (int)AR, (int)N, (int)N0, (int)N1, (int)K0, (int)K1,                                \
+        (int)parts, (int)w_grp, (int)n_expert, (int)top_k, sorted_a,                                \
+        a_ld, as_ld, w0_es, w0_rs, ws0_es, ws0_rs, w1_es, w1_rs, ws1_es, ws1_rs, y_ld)
+    if (mode == 0)      CU_MQ(0);
+    else if (mode == 1) CU_MQ(1);
+    else                CU_MQ(2);
+#undef CU_MQ
+    return cudaGetLastError() == cudaSuccess ? RAD_OK : RAD_E_DEVICE;
+}
+
+extern "C" int cu_rad_moe_gemm_i8a8h(const RadArgs* a, RadStream stream) {
+    return launch_moe_gemm_q(a, stream, 0);
+}
+
+extern "C" int cu_rad_moe_gemm_fp8a8(const RadArgs* a, RadStream stream) {
+    return launch_moe_gemm_q(a, stream, 1);
+}
+
+extern "C" int cu_rad_moe_gemm_mxfp4a8(const RadArgs* a, RadStream stream) {
+    return launch_moe_gemm_q(a, stream, 2);
+}
+
+extern "C" int cu_rad_router_gemm_topk_scatter(const RadArgs* a, RadStream stream) {
+    if (!a || !a->t || a->n_t < 9) return RAD_E_INVAL;
+    const RadTensor* A    = cu_opt(a, 0);
+    const RadTensor* B    = cu_opt(a, 1);
+    const RadTensor* GB   = cu_opt(a, 2);
+    const RadTensor* LG   = cu_opt(a, 3);
+    const RadTensor* IDS  = cu_opt(a, 4);
+    const RadTensor* W    = cu_opt(a, 5);
+    const RadTensor* ST   = cu_opt(a, 6);
+    const RadTensor* OFF  = cu_opt(a, 7);
+    const RadTensor* CNT  = cu_opt(a, 8);
+    const RadTensor* GOUT = cu_opt(a, 9);
+
+    if (!A || !B || !LG || !IDS || !W || !ST || !OFF || !CNT) return RAD_E_INVAL;
+    if ((GB != nullptr) != (GOUT != nullptr)) return RAD_E_INVAL;
+    if (A->dtype != RAD_BF16 || B->dtype != RAD_BF16 || LG->dtype != RAD_BF16 || W->dtype != RAD_BF16)
+        return RAD_E_DTYPE;
+    if (GB && (GB->dtype != RAD_BF16 || GOUT->dtype != RAD_BF16)) return RAD_E_DTYPE;
+    if (IDS->dtype != RAD_I32 || ST->dtype != RAD_I32 || OFF->dtype != RAD_I32 || CNT->dtype != RAD_I32)
+        return RAD_E_DTYPE;
+
+    const int64_t NE = cu_geti_or(a, "n_expert", 0);
+    const int64_t NL = cu_geti_or(a, "n_local", NE);
+    const int64_t K  = cu_geti_or(a, "K", 0);
+    const int64_t tk = cu_geti_or(a, "top_k", 1);
+    const int norm   = (int)cu_geti_or(a, "norm", 0);
+    const int base   = (int)cu_geti_or(a, "expert_base", 0);
+    if (NE <= 0 || NE > 512 || NL <= 0 || NL > NE || K <= 0 || tk <= 0 || tk > 32 || base < 0)
+        return RAD_E_SHAPE;
+
+    const int64_t M = cu_numel(LG) / NE;
+    if (M <= 0 || M > 64 || M * tk > 2048) return RAD_E_UNSUPPORTED;
+
+    ProtectMap pm{};
+    if (!parse_protect(cu_gets(a, "protect"), NL, &pm)) return RAD_E_SHAPE;
+
+    int64_t a_ld = 0, b_ld = 0, lg_ld = 0, ids_ld = 0, w_ld = 0, g_ld = 1;
+    if (!cu_row_pitch(A, K, M, &a_ld) || !cu_row_pitch(B, K, NE, &b_ld) ||
+        !cu_row_pitch(LG, NE, M, &lg_ld) || !cu_row_pitch(IDS, tk, M, &ids_ld) ||
+        !cu_row_pitch(W, tk, M, &w_ld))
+        return RAD_E_STRIDE;
+    if (GOUT && !cu_row_pitch(GOUT, 1, M, &g_ld)) return RAD_E_STRIDE;
+
+    cudaStream_t cs = (cudaStream_t)stream;
+    const int64_t gemm_out = M * (GB ? (NE + 1) : NE);
+    router_gemm_kernel<<<(unsigned)((gemm_out + 255) / 256), 256, 0, cs>>>(
+        (const uint16_t*)A->data, (const uint16_t*)B->data,
+        GB ? (const uint16_t*)GB->data : nullptr,
+        (uint16_t*)LG->data, GOUT ? (uint16_t*)GOUT->data : nullptr,
+        (int)M, (int)NE, (int)K, a_ld, b_ld, lg_ld, g_ld);
+    if (cudaGetLastError() != cudaSuccess) return RAD_E_DEVICE;
+
+    router_topk_scatter_kernel<<<1, 256, 0, cs>>>(
+        (const uint16_t*)LG->data, lg_ld,
+        (int32_t*)IDS->data, ids_ld, (uint16_t*)W->data, w_ld,
+        (int32_t*)ST->data, (int32_t*)OFF->data, (int32_t*)CNT->data,
+        (int)M, (int)NE, (int)NL, (int)tk, norm, base, pm);
+    return cudaGetLastError() == cudaSuccess ? RAD_OK : RAD_E_DEVICE;
+}

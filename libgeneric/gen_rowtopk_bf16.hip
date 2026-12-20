@@ -51,8 +51,16 @@
 #define GEN_TOPK_WAVE  32
 #define GEN_TOPK_PT2   32      // stage 2: >= R, so a lane can hold the whole answer
 
+#if defined(__CUDACC__)
+struct alignas(16) u4v_tk {
+  uint32_t v[4];
+  __device__ __forceinline__ uint32_t operator[](int i) const { return v[i]; }
+};
+typedef const u4v_tk* gen_tk_gv4;
+#else
 typedef unsigned u4v_tk __attribute__((ext_vector_type(4)));
 typedef __attribute__((address_space(1))) const u4v_tk* gen_tk_gv4;
+#endif
 
 #define GEN_TOPK_WPB 8        // max independent waves per block: one chunk each, no barrier between
 #define GEN_TOPK_UNROLL 4     // vector loads issued before any of them is consumed
@@ -245,6 +253,14 @@ __device__ __forceinline__ void tk_wave_insert_one(
   a = gt ? (prev_gt ? prev : k1) : a;
 }
 
+__device__ __forceinline__ int tk_ctz(uint32_t x) {
+#if defined(__CUDA_ARCH__)
+  return __ffs((int)x) - 1;
+#else
+  return __builtin_ctz(x);
+#endif
+}
+
 // Merge one 32-lane batch of keys into the wave's descending sorted top-R state `a`, skipping
 // batches where no key beats the current R-th largest key `thresh`.
 __device__ __forceinline__ void tk_wave_merge32(
@@ -254,10 +270,10 @@ __device__ __forceinline__ void tk_wave_merge32(
   if (!mask) return;
   const uint32_t m1 = mask & (mask - 1u);
   if (m1 == 0u) {
-    tk_wave_insert_one(a, gen_shfl_u64(k, __builtin_ctz(mask)), lane);
+    tk_wave_insert_one(a, gen_shfl_u64(k, tk_ctz(mask)), lane);
   } else if ((m1 & (m1 - 1u)) == 0u) {
-    const unsigned long long k0 = gen_shfl_u64(k, __builtin_ctz(mask));
-    const unsigned long long k1 = gen_shfl_u64(k, __builtin_ctz(m1));
+    const unsigned long long k0 = gen_shfl_u64(k, tk_ctz(mask));
+    const unsigned long long k1 = gen_shfl_u64(k, tk_ctz(m1));
     tk_wave_insert_one(a, k0, lane);
     tk_wave_insert_one(a, k1, lane);
   } else {

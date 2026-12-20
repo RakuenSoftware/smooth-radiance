@@ -47,8 +47,17 @@ include("${CMAKE_CURRENT_LIST_DIR}/radianceTargets.cmake")
 # names. The target list is carried over, not re-detected: a plugin built for the wrong gfx target
 # loads and launches, then computes garbage.
 set(RAD_HIP_FOUND    @RAD_HIP_FOUND@)
+set(RAD_CUDA_FOUND   @RAD_CUDA_FOUND@)
 if(NOT DEFINED RAD_GPU_TARGETS)
   set(RAD_GPU_TARGETS "@RAD_GPU_TARGETS@")
+endif()
+if(NOT DEFINED RAD_CUDA_ARCHITECTURES)
+  set(RAD_CUDA_ARCHITECTURES "@RAD_CUDA_ARCHITECTURES@")
+endif()
+if(RAD_CUDA_FOUND)
+  find_package(CUDAToolkit REQUIRED)
+  set_property(TARGET radiance::abi APPEND PROPERTY INTERFACE_INCLUDE_DIRECTORIES "${CUDAToolkit_INCLUDE_DIRS}")
+  set_property(TARGET radiance::abi APPEND PROPERTY INTERFACE_SYSTEM_INCLUDE_DIRECTORIES "${CUDAToolkit_INCLUDE_DIRS}")
 endif()
 # The HIP runtime and headers as radiance found them, or this machine's copies when the recorded
 # path does not exist (another machine, or a container with ROCm elsewhere).

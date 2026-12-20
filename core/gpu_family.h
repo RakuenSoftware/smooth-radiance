@@ -28,6 +28,14 @@ inline std::string gfx_family(const std::string& arch) {
         { "gfx10-1-generic", "gfx101x" },
         { "gfx94",         "gfx94x"  },  /* CDNA3: gfx940, gfx941, gfx942 */
         { "gfx9-4-generic",  "gfx94x" },
+        { "sm_12",         "sm_12x"  },  /* NVIDIA Blackwell: sm_120, sm_121 */
+        { "sm_10",         "sm_10x"  },  /* NVIDIA Blackwell DC: sm_100 */
+        { "sm_90",         "sm_9x"   },  /* NVIDIA Hopper: sm_90 */
+        { "sm_89",         "sm_89"   },  /* NVIDIA Ada Lovelace: sm_89 */
+        { "sm_8",          "sm_8x"   },  /* NVIDIA Ampere: sm_80, sm_86 */
+        { "sm_75",         "sm_75"   },  /* NVIDIA Turing: sm_75 */
+        { "sm_70",         "sm_70"   },  /* NVIDIA Volta: sm_70 */
+        { "sm_6",          "sm_6x"   },  /* NVIDIA Pascal: sm_60, sm_61 */
     };
     for (const auto& f : kFam)
         if (a.rfind(f.p, 0) == 0) return f.fam;

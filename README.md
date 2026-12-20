@@ -11,7 +11,8 @@ Its HTTP and WebSocket API speaks OpenAI (`/v1/chat/completions`, `/v1/completio
 - **AMD RDNA3.5** (Strix Point `gfx1150`, Strix Halo `gfx1151`, `gfx1152`): `libhalo` (WMMA), with `libr3d` behind it.
 - **AMD Vega 20** (`gfx906`, Instinct MI50/MI60, Radeon VII): `libv20`, built with `-DRAD_GPU_TARGETS=gfx906`.
 - **AMD CDNA1** (`gfx908`, Instinct MI100): `libcdna`, built with `-DRAD_GPU_TARGETS=gfx908`.
-- **Shared GPU fallback**: `libgeneric` supplies hardware-neutral HIP kernels behind every GPU kernel library.
+- **NVIDIA CUDA** (Pascal `sm_60`/`sm_61`, Turing `sm_75`, Ampere `sm_80`/`sm_86`, Ada `sm_89`, Blackwell `sm_120`, plus PTX JIT for Hopper `sm_90` / Blackwell DC `sm_100`): `libcuda`, built with `-DRAD_WITH_CUDA=ON` (CUDA 12.8/12.9 includes Pascal; CUDA 13.x targets `sm_75+`).
+- **Shared GPU fallback**: `libgeneric` supplies hardware-neutral GPU kernels behind every AMD HIP and NVIDIA CUDA kernel library.
 - **CPU (x86-64)**: `libavx` (AVX-512 / AVX2+FMA / AVX / scalar) serves every model without a GPU.
 
 Support development on [Patreon](https://patreon.com/StillDeadCode). Release notes and changelogs are published at [radiance.stilldeadco.de/changelog](https://radiance.stilldeadco.de/changelog/).
@@ -39,9 +40,11 @@ Build the package (defaults to `gfx1100` for dual RX 7900 XTX):
 
 ```sh
 git clone https://github.com/RakuenSoftware/smooth-radiance.git && cd smooth-radiance
-./scripts/build-deb.sh                                   # gfx1100 (RX 7900 XTX)
+./scripts/build-deb.sh                                   # AMD HIP: gfx1100;gfx906
 ./scripts/build-deb.sh --preset smoothllm-gfx1100-gfx906 # RX 7900 XTX + MI50
-./scripts/build-deb.sh --targets auto                    # detect attached GPUs
+./scripts/build-deb.sh --targets auto                    # detect attached AMD GPUs
+./scripts/build-deb.sh --cuda                            # NVIDIA CUDA: sm_60;61;75;80;86;89;120
+./scripts/build-deb.sh --cuda --cuda-archs '120'         # NVIDIA Blackwell-only (RTX 50xx)
 ./scripts/build-deb.sh --no-hip                          # CPU host backend only
 ```
 

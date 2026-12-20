@@ -11,7 +11,7 @@ if(NOT COMMAND rad_add_plugin)
   rad_plugin_defaults()
 endif()
 
-rad_plugin_gpu_targets(GEN_GPU_TARGETS "^gfx")
+rad_plugin_gpu_targets(GEN_GPU_TARGETS "^gfx" "^sm_")
 if("gfx11-generic" IN_LIST GEN_GPU_TARGETS)
   list(FILTER GEN_GPU_TARGETS EXCLUDE REGEX "^gfx115[0-9]$")
 endif()
@@ -108,7 +108,7 @@ endif()
 
 rad_add_plugin(libgeneric kernels
   SOURCES     ${GEN_HOST_SRC}
-  HIP_SOURCES ${GEN_SRC}
+  GPU_SOURCES ${GEN_SRC}
   GPU_TARGETS ${GEN_GPU_TARGETS}
   INCLUDES    ${CMAKE_CURRENT_SOURCE_DIR})
 
@@ -117,7 +117,13 @@ if(GEN_HAVE_GGML_DEF)
   target_include_directories(libgeneric PRIVATE ${GEN_GGML_DIR})
   target_compile_definitions(libgeneric PRIVATE ${GEN_HAVE_GGML_DEF})
 endif()
+if(RAD_CUDA_FOUND)
+  target_include_directories(libgeneric SYSTEM BEFORE PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../kernelcommon/cuda_hip_shim)
+  set_target_properties(libgeneric PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
+else()
+  set_target_properties(libgeneric PROPERTIES HIP_STANDARD 17 HIP_STANDARD_REQUIRED ON)
+endif()
 
 string(REPLACE ";" " " GEN_BUILD_TARGET "${GEN_GPU_TARGETS}")
 target_compile_definitions(libgeneric PRIVATE GEN_BUILD_TARGET="${GEN_BUILD_TARGET}")
-set_target_properties(libgeneric PROPERTIES HIP_STANDARD 17 HIP_STANDARD_REQUIRED ON)

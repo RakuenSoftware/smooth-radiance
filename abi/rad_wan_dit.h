@@ -11,21 +11,21 @@ constexpr int spatial_pairs = pairs / 3;
 constexpr int time_pairs = pairs - 2 * spatial_pairs;
 constexpr int max_axis = 1024;
 
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(__CUDACC__)
 __host__ __device__
 #endif
 inline int pair_axis(int pair) {
     return pair < time_pairs ? 0 : pair < time_pairs + spatial_pairs ? 1 : 2;
 }
 
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(__CUDACC__)
 __host__ __device__
 #endif
 inline int pair_in_axis(int pair, int axis) {
     return axis == 0 ? pair : pair - time_pairs - (axis - 1) * spatial_pairs;
 }
 
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(__CUDACC__)
 __host__ __device__
 #endif
 inline bool grid_rows(int64_t t, int64_t h, int64_t w, int64_t& rows) {
@@ -35,7 +35,7 @@ inline bool grid_rows(int64_t t, int64_t h, int64_t w, int64_t& rows) {
     return true;
 }
 
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(__CUDACC__)
 __host__ __device__
 #endif
 inline bool latent_grid(const int32_t* dims, int64_t& height, int64_t& width, int64_t& rows) {
@@ -45,14 +45,14 @@ inline bool latent_grid(const int32_t* dims, int64_t& height, int64_t& width, in
     return grid_rows(dims[0], height, width, rows);
 }
 
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(__CUDACC__)
 __host__ __device__
 #endif
 inline int64_t coordinate(int64_t row, int axis, int64_t h, int64_t w) {
     return axis == 0 ? row / (h * w) : axis == 1 ? (row / w) % h : row % w;
 }
 
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(__CUDACC__)
 __host__ __device__
 #endif
 inline int64_t unpack_offset(int64_t row, int64_t channel, int64_t height, int64_t width,

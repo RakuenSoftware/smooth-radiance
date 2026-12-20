@@ -1,0 +1,422 @@
+/* cu_rows.cpp -- Kernel row table and ABI-51 plugin exports for libcuda (NVIDIA CUDA).
+ *
+ * Op schemas are pulled from abi/rad_op_schemas.h via rad_build_kernel_schema_subset().
+ * Every op libcuda does not implement is served by the shared libgeneric plugin
+ * (rad_plugin_uses_generic() -> 1), keeping AMD HIP, NVIDIA CUDA, and future backends sharing
+ * the same 285+ generic ops while swapping hardware-tuned kernels cleanly via ABI-51.
+ */
+#include "cu_cublas.h"
+#include "cu_plugin.h"
+#include "rad_abi_layout.h"
+#include "rad_op_schemas.h"
+#include "rad_row_macros.h"
+
+#include <cuda_runtime_api.h>
+
+#ifndef CU_BUILD_TARGETS
+#  define CU_BUILD_TARGETS "sm_60 sm_61 sm_75 sm_80 sm_86 sm_89 sm_120"
+#endif
+
+static constexpr int CU_PRIO = 100;
+
+/* ================================================================== constraints */
+
+static const RadConstraint cGemmBf16[] = {
+    C_IN("dtype", "bf16"), C_GE("M", 1), C_GE("N", 1), C_GE("K", 1),
+};
+static const RadConstraint cGemmF16[] = {
+    C_IN("dtype", "f16"), C_GE("M", 1), C_GE("N", 1), C_GE("K", 1),
+};
+static const RadConstraint cGemmBiasBf16[] = {
+    C_IN("dtype", "bf16"), C_GE("M", 1), C_GE("N", 1), C_GE("K", 1),
+    C_IN("act", "none gelu gelu_tanh"),
+};
+
+static const RadConstraint cGemmIq8r256[] = {
+    C_IN("dtype", "i8a8h"), C_EQ("group", 256), C_DIV("K", 256), C_GE("M", 1), C_GE("N", 1),
+};
+static const RadConstraint cGemmIq8r128[] = {
+    C_IN("dtype", "i8a8h"), C_EQ("group", 128), C_DIV("K", 128), C_GE("M", 1), C_GE("N", 1),
+};
+static const RadConstraint cGemmFp8a8[] = {
+    C_IN("dtype", "fp8a8"), C_EQ("group", 128), C_DIV("K", 128), C_GE("M", 1), C_GE("N", 1),
+};
+static const RadConstraint cGemmMxfp4a8[] = {
+    C_IN("dtype", "mxfp4a8"), C_EQ("group", 32), C_DIV("K", 32), C_GE("M", 1), C_GE("N", 1),
+};
+
+static const RadConstraint cLogitsBf16[] = {
+    C_IN("dtype", "bf16"), C_GE("n_embd", 1), C_GE("n_vocab", 1),
+};
+static const RadConstraint cLogitsI8[] = {
+    C_IN("dtype", "bf16"), C_DIV("n_embd", 128), C_GE("n_embd", 128), C_GE("n_vocab", 1),
+};
+
+static const RadConstraint cAttnPagedBf16[] = {
+    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"), C_IN("head_dim", "64 128 256 512"),
+    C_GE("gqa", 1), C_GE("block_size", 1), C_GE("q_len", 1), C_GE("window", 0),
+};
+static const RadConstraint cAttnPagedI8[] = {
+    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"), C_IN("head_dim", "64 128 256"),
+    C_GE("gqa", 1), C_GE("block_size", 1), C_GE("q_len", 1), C_GE("window", 0),
+};
+static const RadConstraint cAttnPagedFp8[] = {
+    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "fp8_e4m3"), C_IN("head_dim", "64 128 256"),
+    C_GE("gqa", 1), C_GE("block_size", 1), C_GE("q_len", 1), C_GE("window", 0),
+};
+static const RadConstraint cAttnDenseQ[] = {
+    C_IN("dtype", "bf16"), C_IN("head_dim", "64 72"), C_GE("gqa", 1), C_EQ("causal", 0),
+};
+static const RadConstraint cAttnDense[] = {
+    C_IN("dtype", "bf16"), C_IN("head_dim", "64 128 256"), C_GE("gqa", 1),
+};
+static const RadConstraint cSamAttn[] = {
+    C_IN("dtype", "bf16"), C_EQ("head_dim", 64), C_GE("n_head", 1),
+    C_GE("grid_h", 1), C_GE("grid_w", 1), C_GE("window", 0),
+};
+
+static const RadConstraint cGdnKkt[] = { C_EQ("head_k", 128), C_EQ("chunk", 64) };
+static const RadConstraint cGdnScan[] = {
+    C_EQ("head_k", 128), C_EQ("head_v", 128), C_EQ("chunk", 64),
+};
+static const RadConstraint cGdnRec[] = {
+    C_EQ("head_k", 128), C_EQ("head_v", 128), C_IN("state_form", "per_candidate"),
+};
+static const RadConstraint cGdnRecAnchor[] = {
+    C_EQ("head_k", 128), C_EQ("head_v", 128), C_IN("state_form", "anchor"),
+};
+static const RadConstraint cGdnConvRec[] = {
+    C_EQ("head_k", 128), C_EQ("head_v", 128), C_EQ("conv_width", 4),
+    C_GE("q_len", 1), C_LE("q_len", 8), C_IN("state_form", "per_candidate"),
+};
+static const RadConstraint cGdnConvRecAnchor[] = {
+    C_EQ("head_k", 128), C_EQ("head_v", 128), C_EQ("conv_width", 4),
+    C_GE("q_len", 1), C_LE("q_len", 8), C_IN("state_form", "anchor"),
+};
+static const RadConstraint cGdnConvRecWide[] = {
+    C_EQ("head_k", 128), C_EQ("head_v", 128), C_EQ("conv_width", 4),
+    C_GE("q_len", 1), C_LE("q_len", 8), C_DIV("n_head_v", 2),
+    C_IN("state_form", "per_candidate"), C_IN("group", "256"),
+};
+static const RadConstraint cGdnConvRecWideAnchor[] = {
+    C_EQ("head_k", 128), C_EQ("head_v", 128), C_EQ("conv_width", 4),
+    C_GE("q_len", 1), C_LE("q_len", 8), C_DIV("n_head_v", 2),
+    C_IN("state_form", "anchor"), C_IN("group", "256"),
+};
+
+static const RadConstraint cHadQuantI8g256[] = {
+    C_EQ("group", 256), C_DIV("n", 256), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cHadQuantI8g128[] = {
+    C_EQ("group", 128), C_DIV("n", 128), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cGatedHadI8g256[] = {
+    C_EQ("group", 256), C_DIV("n", 256), C_IN("dtype", "bf16"), C_IN("act", "silu sigmoid"),
+};
+static const RadConstraint cGatedHadI8g128[] = {
+    C_EQ("group", 128), C_DIV("n", 128), C_IN("dtype", "bf16"), C_IN("act", "silu sigmoid"),
+};
+static const RadConstraint cQuantFp8[] = {
+    C_EQ("group", 128), C_DIV("n", 128), C_IN("dtype", "bf16"),
+};
+
+static const RadConstraint cMoeGemmBf16[] = {
+    C_IN("dtype", "bf16"), C_GE("M", 1), C_GE("N", 1), C_GE("K", 1),
+    C_GE("n_expert", 1), C_LE("n_expert", 65536), C_GE("top_k", 1),
+};
+static const RadConstraint cMoeGemmI8a8h[] = {
+    C_IN("dtype", "i8a8h"), C_IN("group", "128 256"), C_GE("M", 1), C_GE("N", 1), C_GE("K", 1),
+    C_GE("n_expert", 1), C_LE("n_expert", 65536), C_GE("top_k", 1),
+};
+static const RadConstraint cMoeGemmFp8a8[] = {
+    C_IN("dtype", "fp8a8"), C_EQ("group", 128), C_GE("M", 1), C_GE("N", 1), C_GE("K", 1),
+    C_GE("n_expert", 1), C_LE("n_expert", 65536), C_GE("top_k", 1),
+};
+static const RadConstraint cMoeGemmMxfp4a8[] = {
+    C_IN("dtype", "mxfp4a8"), C_EQ("group", 32), C_GE("M", 1), C_GE("N", 1), C_GE("K", 1),
+    C_GE("n_expert", 1), C_LE("n_expert", 65536), C_GE("top_k", 1),
+};
+static const RadConstraint cRouterGemmTopkScatter[] = {
+    C_IN("dtype", "bf16"), C_GE("M", 1), C_LE("M", 64), C_GE("K", 1),
+    C_GE("n_expert", 1), C_LE("n_expert", 512), C_GE("top_k", 1), C_LE("top_k", 32),
+};
+
+static int cu_fuse_gdn_conv_recurrent_had(const RadParam*, int, uint64_t, int, RadFuseStep*) {
+    return RAD_E_UNSUPPORTED;
+}
+
+/* ================================================================== rows */
+
+static const RadKernelInfo kKernels[] = {
+    /* Dense GEMM */
+    ROW_DEV_NOTUNE("cu_gemm_bf16", "gemm_nt", "gemm",
+                   "CUDA bf16 GEMM: Basalt-adapted warp-per-row GEMV decode (M<=8) and cuBLAS "
+                   "Tensor Core prefill (M>8) with FP32 accumulation",
+                   "dtype=bf16, any M, N, K", "bf16 a, b -> bf16 y",
+                   CU_PRIO, cGemmBf16, cu_rad_gemm_bf16, nullptr, nullptr, nullptr,
+                   cu_shape_gemm_bf16),
+    ROW_DEV_NOTUNE("cu_gemm_f16", "gemm_nt", "gemm",
+                   "CUDA f16 GEMM: warp-per-row GEMV decode (M<=8) and cuBLAS Tensor Core prefill",
+                   "dtype=f16, any M, N, K", "f16 a, b -> f16 y",
+                   CU_PRIO, cGemmF16, cu_rad_gemm_f16, nullptr, nullptr, nullptr,
+                   cu_shape_gemm_bf16),
+    ROW_DEV_NOTUNE("cu_gemm_bias_bf16", "gemm_nt_bias", "gemm",
+                   "CUDA biased bf16 GEMM: cuBLAS + epilogue (non-aliasing) or fused tiled "
+                   "(in-place residual), exact/tanh GELU, bf16 or f32 bias",
+                   "dtype=bf16, act none/gelu/gelu_tanh, any M, N, K", "bf16 a, b, res -> bf16 y",
+                   CU_PRIO, cGemmBiasBf16, cu_rad_gemm_nt_bias, nullptr, nullptr, nullptr,
+                   cu_shape_gemm_nt_bias),
+
+    /* Quantized GEMM */
+    ROW_DEV_NOTUNE("cu_gemm_i8a8h_g256", "gemm_nt_q", "gemm",
+                   "CUDA __dp4a w8a8 trunk GEMM (IQ8R group 256): weight-streaming decode arm "
+                   "(M<=16) and 64x64 shared-memory tiled prefill arm, exact libref fold order",
+                   "dtype=i8a8h, group=256, K%256==0", "i8 a/b, f32 a_scale, bf16 b_scale -> bf16 y",
+                   CU_PRIO, cGemmIq8r256, cu_rad_gemm_i8a8h_g256, nullptr, cu_layout_iq8r,
+                   cu_relayout_iq8r, cu_shape_gemm_i8a8h),
+    ROW_DEV_NOTUNE("cu_gemm_i8a8h_g128", "gemm_nt_q", "gemm",
+                   "CUDA __dp4a w8a8 retrieval GEMM (group 128)",
+                   "dtype=i8a8h, group=128, K%128==0", "i8 a/b, f32 a_scale, bf16 b_scale -> bf16 y",
+                   CU_PRIO, cGemmIq8r128, cu_rad_gemm_i8a8h_g128, nullptr, nullptr, nullptr,
+                   cu_shape_gemm_i8a8h),
+    ROW_DEV_NOTUNE("cu_gemm_fp8a8", "gemm_nt_q", "gemm",
+                   "CUDA E4M3 FP8 block-scaled GEMM (group 128)",
+                   "dtype=fp8a8, group=128, K%128==0", "fp8 a/b, scales -> bf16 y",
+                   CU_PRIO, cGemmFp8a8, cu_rad_gemm_fp8a8),
+    ROW_DEV_NOTUNE("cu_gemm_mxfp4a8", "gemm_nt_q", "gemm",
+                   "CUDA OCP MXFP4 E2M1 + UE8M0 GEMM (group 32, optional ParoQuant parts)",
+                   "dtype=mxfp4a8, group=32, K%32==0", "fp8/bf16 a, fp4 b, u8 b_scale -> bf16 y",
+                   CU_PRIO, cGemmMxfp4a8, cu_rad_gemm_mxfp4a8),
+
+    /* LM-head logits GEMM */
+    ROW_DEV_NOTUNE("cu_logits_gemm_i8", "logits_gemm", "head",
+                   "CUDA int8 LM-head logits GEMM (r4d.i8lm.r128 layout, bf16 scale per 128 K)",
+                   "dtype=bf16, n_embd%128==0, i8 head", "bf16 hout, i8 head -> f32 logits",
+                   CU_PRIO + 10, cLogitsI8, cu_rad_logits_gemm_i8, nullptr, cu_layout_i8_head,
+                   cu_relayout_i8_head, cu_shape_logits_gemm, cu_unrelayout_i8_head),
+    ROW_DEV_NOTUNE("cu_logits_gemm_bf16", "logits_gemm", "head",
+                   "CUDA bf16 LM-head logits GEMM: warp-per-row GEMV decode and cuBLAS prefill",
+                   "dtype=bf16, any n_embd, n_vocab", "bf16 hout, bf16 head -> f32 logits",
+                   CU_PRIO, cLogitsBf16, cu_rad_logits_gemm_bf16, nullptr, nullptr, nullptr,
+                   cu_shape_logits_gemm),
+
+    /* Attention */
+    ROW_DEV_NOTUNE("cu_attn_paged_bf16", "attn_paged", "attn",
+                   "CUDA warp-32 paged attention (bf16 KV, head_dim 64/128/256/512)",
+                   "q_dtype=bf16, kv_dtype=bf16, head_dim 64/128/256/512", "bf16 q/kv -> bf16 out",
+                   CU_PRIO, cAttnPagedBf16, cu_rad_attn_paged_bf16, nullptr, nullptr, nullptr,
+                   cu_shape_attn_paged),
+    ROW_DEV_NOTUNE("cu_attn_paged_i8", "attn_paged", "attn",
+                   "CUDA warp-32 paged attention over int8 KV cache (head_dim 64/128/256)",
+                   "q_dtype=bf16, kv_dtype=i8, head_dim 64/128/256", "bf16 q, i8 kv -> bf16 out",
+                   CU_PRIO, cAttnPagedI8, cu_rad_attn_paged_i8, nullptr, nullptr, nullptr,
+                   cu_shape_attn_paged_i8),
+    ROW_DEV_NOTUNE("cu_attn_paged_fp8", "attn_paged", "attn",
+                   "CUDA warp-32 paged attention over E4M3 FP8 KV cache (head_dim 64/128/256)",
+                   "q_dtype=bf16, kv_dtype=fp8_e4m3, head_dim 64/128/256",
+                   "bf16 q, fp8 kv -> bf16 out",
+                   CU_PRIO, cAttnPagedFp8, cu_rad_attn_paged_fp8, nullptr, nullptr, nullptr,
+                   cu_shape_attn_paged),
+    ROW_DEV_NOTUNE("cu_attn_dense_q", "attn_dense", "attn",
+                   "CUDA query-tiled non-causal dense attention (head_dim 64/72, ViT)",
+                   "dtype=bf16, head_dim 64/72, causal=0", "bf16 q/k/v -> bf16 out",
+                   CU_PRIO + 10, cAttnDenseQ, cu_rad_attn_dense_bf16),
+    ROW_DEV_NOTUNE("cu_attn_dense", "attn_dense", "attn",
+                   "CUDA warp-32 dense varlen attention (head_dim 64/128/256)",
+                   "dtype=bf16, head_dim 64/128/256", "bf16 q/k/v -> bf16 out",
+                   CU_PRIO, cAttnDense, cu_rad_attn_dense_bf16),
+    ROW_DEV_NOTUNE("cu_sam_attn_bf16", "sam_attn", "attn",
+                   "CUDA SAM tower windowed/global attention (head_dim 64, decomposed rel_pos)",
+                   "dtype=bf16, head_dim=64", "bf16 q/k/v/rel_pos -> bf16 out",
+                   CU_PRIO, cSamAttn, cu_rad_sam_attn_bf16, nullptr, nullptr, nullptr,
+                   cu_shape_sam_attn),
+
+    /* Gated DeltaNet (GDN) */
+    ROW_DEV_NOTUNE("cu_gdn_kkt_solve", "gdn_kkt_solve", "gdn",
+                   "CUDA GDN chunk preamble: exact lower-triangular inverse (I+M)^{-1} in f32",
+                   "head_k=128, chunk=64", "bf16 k, f32 beta/g -> bf16 A",
+                   CU_PRIO, cGdnKkt, cu_rad_gdn_kkt_solve),
+    ROW_DEV_NOTUNE("cu_gdn_chunk_scan", "gdn_chunk_scan", "gdn",
+                   "CUDA GDN chunked scan with register state (f32 or f16 state)",
+                   "head_k=128, head_v=128, chunk=64", "bf16 q/k/v/A -> bf16 o, optional state",
+                   CU_PRIO, cGdnScan, cu_rad_gdn_chunk_scan),
+    ROW_DEV_NOTUNE("cu_gdn_recurrent_update", "gdn_recurrent_update", "gdn",
+                   "CUDA GDN decode recurrence (per_candidate state, f32/f16, fused gated RMSNorm)",
+                   "head_k=128, head_v=128, state_form=per_candidate", "bf16 q/k/v -> bf16 o",
+                   CU_PRIO, cGdnRec, cu_rad_gdn_recurrent_update),
+    ROW_DEV_NOTUNE("cu_gdn_recurrent_update_anchor", "gdn_recurrent_update", "gdn",
+                   "CUDA GDN decode recurrence (anchor state form with prefix replay)",
+                   "head_k=128, head_v=128, state_form=anchor", "bf16 q/k/v -> bf16 o",
+                   CU_PRIO, cGdnRecAnchor, cu_rad_gdn_recurrent_update),
+    ROW_DEV_NOTUNE("cu_gdn_conv_recurrent_update", "gdn_conv_recurrent_update", "gdn",
+                   "CUDA GDN fused conv+recurrence (per_candidate, race-free scratch pipeline)",
+                   "head_k=128, head_v=128, conv_width=4, q_len=1..8, per_candidate",
+                   "bf16 x/conv_state -> bf16 o",
+                   CU_PRIO, cGdnConvRec, cu_rad_gdn_conv_recurrent_update,
+                   cu_rad_gdn_conv_recurrent_scratch),
+    ROW_DEV_NOTUNE("cu_gdn_conv_recurrent_update_anchor", "gdn_conv_recurrent_update", "gdn",
+                   "CUDA GDN fused conv+recurrence (anchor state form)",
+                   "head_k=128, head_v=128, conv_width=4, q_len=1..8, anchor",
+                   "bf16 x/conv_state -> bf16 o",
+                   CU_PRIO, cGdnConvRecAnchor, cu_rad_gdn_conv_recurrent_update,
+                   cu_rad_gdn_conv_recurrent_scratch),
+    ROW_DEV_NOTUNE("cu_gdn_conv_recurrent_update_had_g256", "gdn_conv_recurrent_update_had", "gdn",
+                   "CUDA GDN conv+recurrence + FWHT128 int8 quant epilogue (group 256, per_candidate)",
+                   "head_k=128, head_v=128, conv_width=4, q_len=1..8, group=256, per_candidate",
+                   "bf16 x -> bf16 o, i8 o_q, f32 o_scale",
+                   CU_PRIO + 10, cGdnConvRecWide, cu_rad_gdn_conv_recurrent_update_had,
+                   cu_rad_gdn_conv_recurrent_scratch, nullptr, nullptr,
+                   cu_shape_gdn_conv_recurrent_had, nullptr, cu_fuse_gdn_conv_recurrent_had),
+    ROW_DEV_NOTUNE("cu_gdn_conv_recurrent_update_had_g256_anchor", "gdn_conv_recurrent_update_had",
+                   "gdn",
+                   "CUDA GDN conv+recurrence + FWHT128 int8 quant epilogue (group 256, anchor)",
+                   "head_k=128, head_v=128, conv_width=4, q_len=1..8, group=256, anchor",
+                   "bf16 x -> bf16 o, i8 o_q, f32 o_scale",
+                   CU_PRIO + 10, cGdnConvRecWideAnchor, cu_rad_gdn_conv_recurrent_update_had,
+                   cu_rad_gdn_conv_recurrent_scratch, nullptr, nullptr,
+                   cu_shape_gdn_conv_recurrent_had, nullptr, cu_fuse_gdn_conv_recurrent_had),
+    ROW_DEV_NOTUNE("cu_gdn_conv_recurrent_update_had_g128", "gdn_conv_recurrent_update_had", "gdn",
+                   "CUDA GDN conv+recurrence + FWHT128 int8 quant epilogue (group 128, per_candidate)",
+                   "head_k=128, head_v=128, conv_width=4, q_len=1..8, group=128",
+                   "bf16 x -> bf16 o, i8 o_q, f32 o_scale",
+                   CU_PRIO, cGdnConvRec, cu_rad_gdn_conv_recurrent_update_had,
+                   cu_rad_gdn_conv_recurrent_scratch, nullptr, nullptr,
+                   cu_shape_gdn_conv_recurrent_had, nullptr, cu_fuse_gdn_conv_recurrent_had),
+    ROW_DEV_NOTUNE("cu_gdn_conv_recurrent_update_had_g128_anchor", "gdn_conv_recurrent_update_had",
+                   "gdn",
+                   "CUDA GDN conv+recurrence + FWHT128 int8 quant epilogue (group 128, anchor)",
+                   "head_k=128, head_v=128, conv_width=4, q_len=1..8, group=128, anchor",
+                   "bf16 x -> bf16 o, i8 o_q, f32 o_scale",
+                   CU_PRIO, cGdnConvRecAnchor, cu_rad_gdn_conv_recurrent_update_had,
+                   cu_rad_gdn_conv_recurrent_scratch, nullptr, nullptr,
+                   cu_shape_gdn_conv_recurrent_had, nullptr, cu_fuse_gdn_conv_recurrent_had),
+
+    /* Hadamard & FP8 Quantizers */
+    ROW_DEV_NOTUNE("cu_had_quant_act_i8g_256", "had_quant_act_i8g", "quant",
+                   "CUDA warp-32 unnormalized FWHT128 + group-256 int8 quantizer",
+                   "group=256, n%256==0, dtype=bf16", "bf16 x -> i8 q, f32 scale",
+                   CU_PRIO, cHadQuantI8g256, cu_rad_had_quant_act_i8g, nullptr, nullptr, nullptr,
+                   cu_shape_had_quant_act_i8g),
+    ROW_DEV_NOTUNE("cu_had_quant_act_i8g_128", "had_quant_act_i8g", "quant",
+                   "CUDA warp-32 unnormalized FWHT128 + group-128 int8 quantizer",
+                   "group=128, n%128==0, dtype=bf16", "bf16 x -> i8 q, f32 scale",
+                   CU_PRIO, cHadQuantI8g128, cu_rad_had_quant_act_i8g, nullptr, nullptr, nullptr,
+                   cu_shape_had_quant_act_i8g),
+    ROW_DEV_NOTUNE("cu_rmsnorm_had_quant_i8g_256", "rmsnorm_had_quant_i8g", "quant",
+                   "CUDA fused residual+GemmaRMSNorm+FWHT128+int8 quantizer (group 256)",
+                   "group=256, n%256==0, dtype=bf16", "bf16 x, w -> i8 q, f32 scale",
+                   CU_PRIO, cHadQuantI8g256, cu_rad_rmsnorm_had_quant_i8g, nullptr, nullptr,
+                   nullptr, cu_shape_rmsnorm_had_quant_i8g),
+    ROW_DEV_NOTUNE("cu_rmsnorm_had_quant_i8g_128", "rmsnorm_had_quant_i8g", "quant",
+                   "CUDA fused residual+GemmaRMSNorm+FWHT128+int8 quantizer (group 128)",
+                   "group=128, n%128==0, dtype=bf16", "bf16 x, w -> i8 q, f32 scale",
+                   CU_PRIO, cHadQuantI8g128, cu_rad_rmsnorm_had_quant_i8g, nullptr, nullptr,
+                   nullptr, cu_shape_rmsnorm_had_quant_i8g),
+    ROW_DEV_NOTUNE("cu_gated_had_quant_i8g_256", "gated_had_quant_i8g", "quant",
+                   "CUDA fused silu/sigmoid*up + FWHT128 + int8 quantizer (group 256)",
+                   "group=256, n%256==0, dtype=bf16, act silu/sigmoid",
+                   "bf16 gate_up -> i8 q, f32 scale",
+                   CU_PRIO, cGatedHadI8g256, cu_rad_gated_had_quant_i8g, nullptr, nullptr, nullptr,
+                   cu_shape_gated_had_quant_i8g),
+    ROW_DEV_NOTUNE("cu_gated_had_quant_i8g_128", "gated_had_quant_i8g", "quant",
+                   "CUDA fused silu/sigmoid*up + FWHT128 + int8 quantizer (group 128)",
+                   "group=128, n%128==0, dtype=bf16, act silu/sigmoid",
+                   "bf16 gate_up -> i8 q, f32 scale",
+                   CU_PRIO, cGatedHadI8g128, cu_rad_gated_had_quant_i8g, nullptr, nullptr, nullptr,
+                   cu_shape_gated_had_quant_i8g),
+    ROW_DEV_NOTUNE("cu_gate_had_quant_i8g_256", "gate_had_quant_i8g", "quant",
+                   "CUDA fused sigmoid/silu(gate)*x + FWHT128 + int8 quantizer (group 256)",
+                   "group=256, n%256==0, dtype=bf16, act silu/sigmoid",
+                   "bf16 gate, x -> i8 q, f32 scale",
+                   CU_PRIO, cGatedHadI8g256, cu_rad_gate_had_quant_i8g, nullptr, nullptr, nullptr,
+                   cu_shape_gate_had_quant_i8g),
+    ROW_DEV_NOTUNE("cu_gate_had_quant_i8g_128", "gate_had_quant_i8g", "quant",
+                   "CUDA fused sigmoid/silu(gate)*x + FWHT128 + int8 quantizer (group 128)",
+                   "group=128, n%128==0, dtype=bf16, act silu/sigmoid",
+                   "bf16 gate, x -> i8 q, f32 scale",
+                   CU_PRIO, cGatedHadI8g128, cu_rad_gate_had_quant_i8g, nullptr, nullptr, nullptr,
+                   cu_shape_gate_had_quant_i8g),
+    ROW_DEV_NOTUNE("cu_quant_act_fp8", "quant_act_fp8", "quant",
+                   "CUDA E4M3 group-128 activation quantizer",
+                   "group=128, n%128==0, dtype=bf16", "bf16 x -> fp8 q, f32 scale",
+                   CU_PRIO, cQuantFp8, cu_rad_quant_act_fp8),
+    ROW_DEV_NOTUNE("cu_rmsnorm_quant_fp8", "rmsnorm_quant_fp8", "quant",
+                   "CUDA fused GemmaRMSNorm + E4M3 group-128 activation quantizer",
+                   "group=128, n%128==0, dtype=bf16", "bf16 x, w -> fp8 q, f32 scale",
+                   CU_PRIO, cQuantFp8, cu_rad_rmsnorm_quant_fp8),
+
+    /* MoE */
+    ROW_DEV_NOTUNE("cu_moe_gemm_bf16", "moe_gemm", "moe",
+                   "CUDA grouped bf16 MoE GEMM (a_order token or sorted)",
+                   "dtype=bf16, n_expert<=65536", "bf16 a, w, i32 sorted/off -> bf16 y",
+                   CU_PRIO, cMoeGemmBf16, cu_rad_moe_gemm_bf16),
+    ROW_DEV_NOTUNE("cu_moe_gemm_i8a8h", "moe_gemm_q", "moe",
+                   "CUDA grouped __dp4a i8a8h MoE GEMM (2-class parity split)",
+                   "dtype=i8a8h, group 128/256", "i8 a, w0/w1, scales -> bf16 y",
+                   CU_PRIO, cMoeGemmI8a8h, cu_rad_moe_gemm_i8a8h),
+    ROW_DEV_NOTUNE("cu_moe_gemm_fp8a8", "moe_gemm_q", "moe",
+                   "CUDA grouped E4M3 fp8a8 MoE GEMM (2-class parity split)",
+                   "dtype=fp8a8, group=128", "fp8 a, w0/w1, scales -> bf16 y",
+                   CU_PRIO, cMoeGemmFp8a8, cu_rad_moe_gemm_fp8a8),
+    ROW_DEV_NOTUNE("cu_moe_gemm_mxfp4a8", "moe_gemm_q", "moe",
+                   "CUDA grouped OCP MXFP4 MoE GEMM (2-class parity split)",
+                   "dtype=mxfp4a8, group=32", "fp8/bf16 a, fp4 w0/w1, u8 scales -> bf16 y",
+                   CU_PRIO, cMoeGemmMxfp4a8, cu_rad_moe_gemm_mxfp4a8),
+    ROW_DEV_NOTUNE("cu_router_gemm_topk_scatter", "router_gemm_topk_scatter", "moe",
+                   "CUDA fused router bf16 GEMM + optional shared gate + softmax top-k + stable sort",
+                   "dtype=bf16, M<=64, n_expert<=512, top_k<=32",
+                   "bf16 a, b, [gate_b] -> logits, ids, w, sorted, off, cnt, [gate]",
+                   CU_PRIO, cRouterGemmTopkScatter, cu_rad_router_gemm_topk_scatter, nullptr,
+                   nullptr, nullptr, cu_shape_router_gemm_topk_scatter),
+};
+
+/* ================================================================== plugin exports */
+
+static const RadKernelSchemaSubset& cu_schemas() {
+    static const RadKernelSchemaSubset s =
+        rad_build_kernel_schema_subset(kKernels, NELEM(kKernels));
+    return s;
+}
+
+static const RadPluginInfo kInfo = {
+    RAD_PLUGIN_KERNEL,
+    "libcuda",
+    "0.1.0",
+    "NVIDIA CUDA kernel library (sm_60/61 Pascal through sm_120+ Blackwell, adapted from Basalt)",
+    CU_BUILD_TARGETS,
+};
+
+extern "C" uint32_t rad_plugin_abi_version(void) { return RAD_ABI_VERSION; }
+RAD_PLUGIN_ABI_LAYOUT_EXPORT
+extern "C" const RadPluginInfo* rad_plugin_info(void) { return &kInfo; }
+extern "C" int rad_plugin_uses_generic(void) { return 1; }
+
+extern "C" int rad_kernel_schema_count(void) { return cu_schemas().count; }
+extern "C" const RadOpSchema* rad_kernel_schema_at(int i) {
+    const auto& s = cu_schemas();
+    return (i >= 0 && i < s.count) ? s.items[i] : nullptr;
+}
+
+extern "C" int rad_kernel_count(void) { return NELEM(kKernels); }
+extern "C" const RadKernelInfo* rad_kernel_at(int i) {
+    return (i >= 0 && i < NELEM(kKernels)) ? &kKernels[i] : nullptr;
+}
+
+extern "C" int rad_plugin_open(void) {
+    int n = 0;
+    if (cudaGetDeviceCount(&n) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return RAD_E_UNSUPPORTED;
+    }
+    return n > 0 ? RAD_OK : RAD_E_UNSUPPORTED;
+}
+
+extern "C" void rad_plugin_close(void) {
+    rad_cu_cublas_shutdown();
+}
+
+extern "C" int rad_kernel_concurrent(int i) {
+    const RadKernelInfo* k = rad_kernel_at(i);
+    if (!k) return 0;
+    return k->scratch == nullptr ? 1 : 0;
+}
