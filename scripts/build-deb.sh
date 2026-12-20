@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
 # scripts/build-deb.sh -- build the smooth-radiance bare-metal .deb package for SmoothLLM.
 #
 # Runs dpkg-buildpackage directly on the host (no Docker) and places the resulting .deb

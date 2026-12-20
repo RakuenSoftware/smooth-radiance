@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 /* gen_ggml.inc -- constraint specs and kRows entries for libgeneric's hardware-neutral GGML
  * kernels (all 19 llama.cpp GGUF block formats). Included twice in gen_rows.cpp:
  *   GEN_GGML_SPECS (file scope constraints)

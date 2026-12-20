@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 /* cu_shapes.cpp -- Operand shape/fill descriptors for libcuda (pure host C++).
  *
  * Uses kernelcommon/rad_gpu_shapes.h so rad-kbench covers every libcuda row against libref.

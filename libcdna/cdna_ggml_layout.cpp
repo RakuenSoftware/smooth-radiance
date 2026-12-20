@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 /* cdna_ggml_layout.cpp -- shared GGML native-block layout/relayout/unrelayout hooks for libcdna.
  * Uses the canonical "ggml_<type>" tag from libquant/lq_ggml_layout.h. Pure host. */
 #include "cdna_plugin.h"

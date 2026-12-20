@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 /* cu_quant_had.cu -- Rotated int8 (i8g) and FP8 (E4M3) activation quantizers for libcuda.
  *
  * Implements:

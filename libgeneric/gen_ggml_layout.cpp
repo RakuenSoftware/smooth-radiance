@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 /* gen_ggml_layout.cpp -- native llama.cpp GGUF block layout/relayout/unrelayout hooks for
  * libgeneric, sharing the canonical "ggml_<type>" tag with libref, libavx, libr4d, and chip
  * plugins so weights are stored once in VRAM across all libraries. Pure host. */

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 /* gen_ggml.hip -- portable AMD HIP + NVIDIA CUDA kernels for gemm_nt_ggml, moe_gemm_ggml,
  * logits_gemm_ggml, and embed_lookup_ggml over all 19 llama.cpp GGUF block formats + f32 logical.
  *

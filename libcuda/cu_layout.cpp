@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 /* cu_layout.cpp -- host weight layout / relayout / unrelayout hooks for libcuda.
  *
  * Uses the same canonical on-device representations as libr4d/libr2d so containers and tooling

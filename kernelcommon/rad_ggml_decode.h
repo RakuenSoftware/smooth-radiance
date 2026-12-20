@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 /* rad_ggml_decode.h -- portable HIP/CUDA/host 32-value slab decoders and Q8_1 dp4a/sdot4 dot
  * products for all 19 llama.cpp GGUF block formats + logical f32 fallback.
  *

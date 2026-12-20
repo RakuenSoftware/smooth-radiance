@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 /* cu_gemm_bf16.cu -- BF16 / F16 dense GEMM and biased GEMM for NVIDIA GPUs (sm_80+ & Blackwell).
  *
  * Decode (M <= 8): coalesced warp-per-row GEMV adapted from Basalt's bf16_gemv.cu (MIT,
