@@ -574,6 +574,8 @@ private:
     /* `kind`_recommended_steps and _guidance, from what the plugin stated. */
     static void recommended_caps(json& caps, const char* kind, const Program::GenRecommended& r);
     HttpResponse handle_reset_prefix_cache(const HttpRequest& req);
+    HttpResponse handle_answer_now(const HttpRequest& req);
+    HttpResponse handle_trace(const HttpRequest& req);
     HttpResponse handle_max_in_flight(const HttpRequest& req);
     HttpResponse handle_prefix_cache_save(const HttpRequest& req);
 

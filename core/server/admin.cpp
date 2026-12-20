@@ -18,6 +18,8 @@
 #include "mm/media.h"
 
 #include "rad_internal.h"
+#include "diag/trace_ring.h"
+#include "sample/thinking_control.h"
 #include "text/tokenizer.h"
 
 #include "util/json.h"
@@ -680,6 +682,60 @@ HttpResponse Server::handle_reset_prefix_cache(const HttpRequest& req) {
     o["entries_dropped"] = n;
     metrics_.observe_http(200);
     return HttpResponse::json_body(200, json_dump(o));
+}
+
+/* ================================================================== /v1/answer_now */
+/* Live mid-stream thinking abort (Basalt sampling.md): flags an active reasoning request
+ * addressed via X-Request-Id, x-client-request-id, or JSON body request_id / session_id
+ * to close </think> on the next verify window and stream the answer. */
+HttpResponse Server::handle_answer_now(const HttpRequest& req) {
+    std::string key = req.header("x-request-id");
+    if (key.empty()) key = req.header("x-client-request-id");
+    if (key.empty() && !req.body.empty()) {
+        json body = json::parse(req.body, nullptr, false);
+        if (!body.is_discarded() && body.is_object()) {
+            if (body.contains("request_id") && body["request_id"].is_string())
+                key = body["request_id"].get<std::string>();
+            else if (body.contains("session_id") && body["session_id"].is_string())
+                key = body["session_id"].get<std::string>();
+        }
+    }
+    if (key.empty()) {
+        metrics_.observe_http(400);
+        return error_response(
+            err_bad("request_id",
+                    "missing request identifier (X-Request-Id, x-client-request-id, "
+                    "or JSON request_id / session_id)"),
+            req.peer);
+    }
+    const bool newly_recorded = AnswerNowRegistry::instance().request_abort(key);
+    json o;
+    o["status"] = "ok";
+    o["key"] = key;
+    o["queued"] = newly_recorded;
+    metrics_.observe_http(200);
+    return HttpResponse::json_body(200, json_dump(o));
+}
+
+/* ================================================================== /v1/trace */
+/* Live Perfetto Chrome Trace JSON dump & enable/disable toggle for the lock-free TraceRing. */
+HttpResponse Server::handle_trace(const HttpRequest& req) {
+    if (opt_.api_key.empty() && !local_operator(req))
+        return error_response(
+            err_forbidden("without --api-key, /v1/trace runs only from a loopback client"),
+            req.peer);
+    auto& ring = diag::TraceRing::instance();
+    if (!req.body.empty()) {
+        json body = json::parse(req.body, nullptr, false);
+        if (!body.is_discarded() && body.is_object()) {
+            if (body.contains("enabled") && body["enabled"].is_boolean())
+                ring.set_enabled(body["enabled"].get<bool>());
+            if (body.contains("clear") && body["clear"].is_boolean() && body["clear"].get<bool>())
+                ring.clear();
+        }
+    }
+    metrics_.observe_http(200);
+    return HttpResponse::json_body(200, ring.dump_perfetto_json());
 }
 
 HttpResponse Server::handle_max_in_flight(const HttpRequest& req) {

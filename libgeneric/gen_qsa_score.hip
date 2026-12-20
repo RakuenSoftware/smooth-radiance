@@ -85,6 +85,160 @@ __global__ __launch_bounds__(kThr) void qsa_score_kernel(ScoreP P) {
     }
 }
 
+/* 32-query x 32-key-block LDS-tiled long-prompt QSA scorer (Strata qsa_select.cu pattern).
+ * 256 threads = 32 queries x 8 lanes/query. Each block stages 32 key blocks as BF16 in LDS
+ * (at most 32 * 128 * 2 = 8 KiB), giving 32x HBM key-block bandwidth reuse over single-query CTAs.
+ * Handles multi-sequence batches safely: when all 32 queries belong to the same sequence (common
+ * during long-prompt prefill), key blocks are fetched once per tile; straddling boundary tiles
+ * fall back cleanly to per-query sequence lookup. */
+template <int V>
+__global__ __launch_bounds__(kThr) void qsa_score_tiled32_kernel(ScoreP P) {
+    constexpr int kN = V * 32;            /* 32, 64, 96, or 128 */
+    constexpr int kPerLane = V * 4;       /* elements per lane across 8 lanes */
+    constexpr int kQTile = 32;
+    constexpr int kKTile = 32;
+
+    __shared__ uint16_t ks[kKTile][kN];
+    __shared__ uint8_t  kvalid[kKTile];
+
+    const int tid = (int)threadIdx.x;
+    const int q_local = tid >> 3;         /* 0..31 */
+    const int sublane = tid & 7;          /* 0..7 */
+    const long m0 = (long)blockIdx.y * kQTile;
+    const long m = m0 + q_local;
+    const bool q_in = (m < P.M && m >= P.cu[0] && m < P.cu[P.n_seq]);
+
+    /* Determine sequence index for m0 and m_last (uniform across CTA). */
+    auto find_seq = [&](long row) -> int {
+        if (row < P.cu[0] || row >= P.cu[P.n_seq]) return -1;
+        int lo = 0, hi = P.n_seq;
+        while (hi - lo > 1) {
+            const int mid = (lo + hi) >> 1;
+            if (P.cu[mid] <= row) lo = mid; else hi = mid;
+        }
+        return lo;
+    };
+
+    const long m_last = (m0 + kQTile - 1 < P.M) ? (m0 + kQTile - 1) : (P.M - 1);
+    const int s_first = find_seq(m0);
+    const int s_last  = find_seq(m_last);
+    const bool uniform_seq = (s_first >= 0 && s_first == s_last);
+
+    if (!uniform_seq) {
+        /* Rare tile straddling a sequence boundary: run per-query lookup directly. */
+        if (!q_in) return;
+        const int s = find_seq(m);
+        if (s < 0) return;
+        long nbs = P.nc[s * P.nc_s];
+        if (nbs > P.nb) nbs = P.nb;
+        if (nbs <= 0) return;
+        float qreg[4][kPerLane];
+        const uint16_t* qr = P.q + m * P.q_rs;
+        for (int h = 0; h < P.heads; ++h) {
+#pragma unroll
+            for (int v = 0; v < kPerLane; ++v)
+                qreg[h][v] = gen_bf2f(qr[h * kN + v * 8 + sublane]);
+        }
+        const long b_stride = (long)gridDim.x * kKTile;
+        for (long b0 = (long)blockIdx.x * kKTile; b0 < nbs; b0 += b_stride) {
+            const long b_end = (b0 + kKTile < nbs) ? (b0 + kKTile) : nbs;
+            for (long b = b0; b < b_end; ++b) {
+                const long pg = P.bt[s * P.bt_rs + b * P.bt_cs];
+                float* out = P.o + m * P.o_rs + b * P.o_cs;
+                if (pg < 0 || pg >= P.pages) {
+                    if (sublane == 0) *out = -INFINITY;
+                    continue;
+                }
+                const uint16_t* kr = P.bk + pg * P.bk_rs;
+                float kv[kPerLane];
+#pragma unroll
+                for (int v = 0; v < kPerLane; ++v) kv[v] = gen_bf2f(kr[v * 8 + sublane]);
+                float sum = 0.0f;
+                for (int h = 0; h < P.heads; ++h) {
+                    float d = 0.0f;
+#pragma unroll
+                    for (int v = 0; v < kPerLane; ++v)
+                        d = __fadd_rn(d, __fmul_rn(qreg[h][v], kv[v]));
+                    d = __fadd_rn(d, __shfl_xor(d, 4, 32));
+                    d = __fadd_rn(d, __shfl_xor(d, 2, 32));
+                    d = __fadd_rn(d, __shfl_xor(d, 1, 32));
+                    sum = __fadd_rn(sum, fmaxf(d, 0.0f));
+                }
+                if (sublane == 0) *out = __fdiv_rn(sum, P.rn);
+            }
+        }
+        return;
+    }
+
+    const int s = s_first;
+    long nbs = P.nc[s * P.nc_s];
+    if (nbs > P.nb) nbs = P.nb;
+    if (nbs <= 0) return;
+
+    /* Load all heads of this query's 8-lane slice into registers once. */
+    float qreg[4][kPerLane];
+    if (q_in) {
+        const uint16_t* qr = P.q + m * P.q_rs;
+        for (int h = 0; h < P.heads; ++h) {
+#pragma unroll
+            for (int v = 0; v < kPerLane; ++v)
+                qreg[h][v] = gen_bf2f(qr[h * kN + v * 8 + sublane]);
+        }
+    }
+
+    const long b_stride = (long)gridDim.x * kKTile;
+    for (long b0 = (long)blockIdx.x * kKTile; b0 < nbs; b0 += b_stride) {
+        const int tile_k = (int)((nbs - b0 < kKTile) ? (nbs - b0) : kKTile);
+        /* Cooperatively stage tile_k key blocks into LDS (all 256 threads). */
+        if (tid < kKTile) {
+            if (tid < tile_k) {
+                const long pg = P.bt[s * P.bt_rs + (b0 + tid) * P.bt_cs];
+                kvalid[tid] = (pg >= 0 && pg < P.pages) ? 1u : 0u;
+            } else {
+                kvalid[tid] = 0u;
+            }
+        }
+        __syncthreads();
+
+        for (int idx = tid; idx < tile_k * kN; idx += kThr) {
+            const int kb = idx / kN;
+            const int kc = idx - kb * kN;
+            if (kvalid[kb]) {
+                const long pg = P.bt[s * P.bt_rs + (b0 + kb) * P.bt_cs];
+                ks[kb][kc] = P.bk[pg * P.bk_rs + kc];
+            }
+        }
+        __syncthreads();
+
+        if (q_in) {
+            for (int kb = 0; kb < tile_k; ++kb) {
+                float* out = P.o + m * P.o_rs + (b0 + kb) * P.o_cs;
+                if (!kvalid[kb]) {
+                    if (sublane == 0) *out = -INFINITY;
+                    continue;
+                }
+                float kv[kPerLane];
+#pragma unroll
+                for (int v = 0; v < kPerLane; ++v)
+                    kv[v] = gen_bf2f(ks[kb][v * 8 + sublane]);
+                float sum = 0.0f;
+                for (int h = 0; h < P.heads; ++h) {
+                    float d = 0.0f;
+#pragma unroll
+                    for (int v = 0; v < kPerLane; ++v)
+                        d = __fadd_rn(d, __fmul_rn(qreg[h][v], kv[v]));
+                    d = __fadd_rn(d, __shfl_xor(d, 4, 32));
+                    d = __fadd_rn(d, __shfl_xor(d, 2, 32));
+                    d = __fadd_rn(d, __shfl_xor(d, 1, 32));
+                    sum = __fadd_rn(sum, fmaxf(d, 0.0f));
+                }
+                if (sublane == 0) *out = __fdiv_rn(sum, P.rn);
+            }
+        }
+        __syncthreads();
+    }
+}
+
 bool rows_dense(const RadTensor* t) {
     long long acc = 1;
     for (int i = (int)t->rank - 1; i >= 1; --i) {
@@ -130,10 +284,24 @@ extern "C" int gen_rad_qsa_score(const RadArgs* a, RadStream stream) {
     P.M = (long)M; P.nb = (long)nb; P.heads = (int)heads;
     P.rn = std::sqrt((float)n);
 
+    hipStream_t st = (hipStream_t)stream;
+    /* Long-prompt tiled path: 32x key-block LDS reuse when M >= 32, nb >= 64, heads <= 4, n <= 128. */
+    if (M >= 32 && nb >= 64 && heads <= 4 && n <= 128) {
+        long long gx = (nb + 31) / 32;
+        if (gx > kMaxGridX) gx = kMaxGridX;
+        const dim3 grid((unsigned)gx, (unsigned)((M + 31) / 32));
+        switch (n / 32) {
+            case 1: GEN_KLAUNCH(GEN_KNAME(qsa_score_tiled32_kernel<1>), grid, dim3(kThr), st, P); break;
+            case 2: GEN_KLAUNCH(GEN_KNAME(qsa_score_tiled32_kernel<2>), grid, dim3(kThr), st, P); break;
+            case 3: GEN_KLAUNCH(GEN_KNAME(qsa_score_tiled32_kernel<3>), grid, dim3(kThr), st, P); break;
+            default: GEN_KLAUNCH(GEN_KNAME(qsa_score_tiled32_kernel<4>), grid, dim3(kThr), st, P); break;
+        }
+        return hipGetLastError() == hipSuccess ? RAD_OK : GEN_NO(RAD_E_DEVICE);
+    }
+
     long long gx = (nb + kGroups - 1) / kGroups;
     if (gx > kMaxGridX) gx = kMaxGridX;
     const dim3 grid((unsigned)gx, (unsigned)M);
-    hipStream_t st = (hipStream_t)stream;
     switch (n / 32) {
         case 1: GEN_KLAUNCH(GEN_KNAME(qsa_score_kernel<1>), grid, dim3(kThr), st, P); break;
         case 2: GEN_KLAUNCH(GEN_KNAME(qsa_score_kernel<2>), grid, dim3(kThr), st, P); break;

@@ -25,7 +25,11 @@ set(RAD_TESTS_NO_CORE qwen3vl_arch_test minimaxh3_limits_test ltx2_vocoder_names
 set(RAD_SUITE_STANDALONE_TESTS
     wan_patch_test wan_unipc_test convert_work_queue_test r4d_bf16_gemm_rows_test
     expert_restore_test r4d_ar_links_test v20_signed_iqr_test rank_cards_test calib_rows_test
-    strata_opt_test)
+    strata_opt_test
+    wave2_ggml_pool_test
+    wave2_kernels_test
+    wave2_serving_kv_test
+    wave2_spec_diag_test)
 
 # Shared core/util/rad_util.cpp object compiled once for all no-core tests and standalone GPU helpers.
 add_library(rad_test_util OBJECT ${CMAKE_SOURCE_DIR}/core/util/rad_util.cpp)
@@ -370,7 +374,7 @@ rad_add_test_suite(rad_suite_r4d_host
 target_compile_options(rad_suite_r4d_host PRIVATE -ffp-contract=off)
 
 set(_standalone_srcs "")
-set(_standalone_incs "${CMAKE_SOURCE_DIR}/libr4d")
+set(_standalone_incs "${CMAKE_SOURCE_DIR}" "${CMAKE_SOURCE_DIR}/libr4d" "${CMAKE_SOURCE_DIR}/kernelcommon")
 set(_standalone_libs "")
 if(TARGET OpenMP::OpenMP_CXX)
   list(APPEND _standalone_libs OpenMP::OpenMP_CXX)
