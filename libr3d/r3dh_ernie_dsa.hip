@@ -1516,7 +1516,7 @@ __device__ __forceinline__ void dsa_token_score4_reg_body() {
 
 template <int RG, class CH>
 __global__ __launch_bounds__(kP4Threads)
-__attribute__((amdgpu_waves_per_eu(RG == 8 ? 6 : 1, RG == 8 ? 6 : 16)))
+__attribute__((amdgpu_waves_per_eu(RG == 8 ? R3DH_WAVES_1536_VAL(6, 4) : 1, RG == 8 ? R3DH_WAVES_1536_VAL(6, 4) : 16)))
 void dsa_token_score4_kernel(TokenScore4Args a) {
     if (CH::on) r3dh_chain_wait();
     (void)a;

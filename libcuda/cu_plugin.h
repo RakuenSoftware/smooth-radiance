@@ -63,6 +63,22 @@ int cu_rad_moe_gemm_fp8a8(const RadArgs*, RadStream);
 int cu_rad_moe_gemm_mxfp4a8(const RadArgs*, RadStream);
 int cu_rad_router_gemm_topk_scatter(const RadArgs*, RadStream);
 
+/* --- GGML INT8 Tensor Core Prefill (cu_ggml_mma.cu, cu_ggml_layout.cpp) --- */
+#ifdef CU_HAVE_GGML
+int cu_rad_gemm_nt_ggml_mma(const RadArgs*, RadStream);
+int cu_rad_logits_gemm_ggml_mma(const RadArgs*, RadStream);
+int cu_rad_moe_gemm_ggml_mma(const RadArgs*, RadStream);
+int cu_ggml_layout(const RadParam*, int, int, const RadEncoding*, const int*,
+                   const RadTensor*, int, RadLayout*);
+int cu_ggml_relayout(const RadParam*, int, int, const RadEncoding*, const int*,
+                     const RadTensor*, int, void*, int64_t);
+int cu_ggml_unrelayout(const RadParam*, int, int, const RadEncoding*, const int*, const void*,
+                       int64_t, const RadTensor*, int);
+int cu_shape_gemm_nt_ggml(const RadParam*, int, int, RadOpdDesc*);
+int cu_shape_logits_gemm_ggml(const RadParam*, int, int, RadOpdDesc*);
+int cu_shape_moe_gemm_ggml(const RadParam*, int, int, RadOpdDesc*);
+#endif
+
 /* --- Operand shape hooks (cu_shapes.cpp) --- */
 int cu_shape_gemm_bf16(const RadParam*, int, int, RadOpdDesc*);
 int cu_shape_gemm_i8a8h(const RadParam*, int, int, RadOpdDesc*);

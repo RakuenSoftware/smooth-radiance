@@ -3462,11 +3462,11 @@ static_assert(sizeof(ScanSmem16<2>) <= 65536, "ScanSmem16<2> must fit two WGs pe
 static_assert(sizeof(ScanSmem16<3>) <= 43520, "ScanSmem16<3> must fit three WGs per 128 KB WGP");
 static_assert(sizeof(ScanSmem16<4>) <= 43520, "ScanSmem16<4> must fit three WGs per 128 KB WGP");
 
-// R3DH_WAVES(6) for HN >= 3 keeps register allocation <= 240 VGPRs (6 waves/SIMD = 3 WGs/WGP = 96
-// resident across 32 WGPs, matching the 512B-aligned 43.5 KB LDS budget). HN == 2 uses 57.4 KB
-// (2 WGs/WGP = 4 waves/SIMD), targeting 4 waves/SIMD.
+// R3DH_WAVES_1536(6, 4) for HN >= 3 keeps register allocation <= 240 VGPRs on 1536-VGPR parts
+// (6 waves/SIMD = 3 WGs/WGP) and <= 256 VGPRs on 1024-VGPR parts (4 waves/SIMD, avoiding spills
+// on gfx1102/1103/1150/gfx11-generic). HN == 2 targets 4 waves/SIMD everywhere.
 template <int HN>
-__global__ __launch_bounds__(256) R3DH_WAVES(HN >= 3 ? 6 : 4) void r3dh_gdp_scan_v16_kernel(GdpArgs g, GdpScr sc) {
+__global__ __launch_bounds__(256) R3DH_WAVES(HN >= 3 ? R3DH_WAVES_1536_VAL(6, 4) : 4) void r3dh_gdp_scan_v16_kernel(GdpArgs g, GdpScr sc) {
   __shared__ ScanSmem16<HN> sm;
   constexpr bool kFourBar = ScanSmem16<HN>::kFourBar;
   constexpr int kPt0K = ScanSmem16<HN>::kPt0K;

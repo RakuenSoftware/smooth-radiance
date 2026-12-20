@@ -141,6 +141,39 @@ static const RadConstraint cRouterGemmTopkScatter[] = {
     C_GE("n_expert", 1), C_LE("n_expert", 512), C_GE("top_k", 1), C_LE("top_k", 32),
 };
 
+#ifdef CU_HAVE_GGML
+#define CU_GG_T256 "q2_K q3_K q4_K q5_K q6_K iq4_xs iq2_xxs iq2_xs iq2_s iq3_xxs iq3_s iq1_s iq1_m"
+#define CU_GG_T32  "q4_0 q4_1 q5_0 q5_1 q8_0 iq4_nl"
+static const RadConstraint cCuGgMma256[] = {
+    C_GE("M", 17), C_GE("N", 1), C_GE("K", 256), C_DIV("K", 256),
+    C_IN("type", CU_GG_T256), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cCuGgMma32[] = {
+    C_GE("M", 17), C_GE("N", 1), C_GE("K", 32), C_DIV("K", 32),
+    C_IN("type", CU_GG_T32), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cCuGgLogitsMma256[] = {
+    C_GE("M", 17), C_GE("n_vocab", 1), C_GE("n_embd", 256), C_DIV("n_embd", 256),
+    C_IN("type", CU_GG_T256), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cCuGgLogitsMma32[] = {
+    C_GE("M", 17), C_GE("n_vocab", 1), C_GE("n_embd", 32), C_DIV("n_embd", 32),
+    C_IN("type", CU_GG_T32), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cCuGgMoeMma256[] = {
+    C_GE("M", 17), C_GE("N", 1), C_GE("K", 256), C_DIV("K", 256),
+    C_GE("n_expert", 1), C_LE("n_expert", 4096), C_GE("top_k", 1), C_IN("a_order", "token sorted"),
+    C_IN("type", CU_GG_T256), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cCuGgMoeMma32[] = {
+    C_GE("M", 17), C_GE("N", 1), C_GE("K", 32), C_DIV("K", 32),
+    C_GE("n_expert", 1), C_LE("n_expert", 4096), C_GE("top_k", 1), C_IN("a_order", "token sorted"),
+    C_IN("type", CU_GG_T32), C_IN("dtype", "bf16"),
+};
+#undef CU_GG_T256
+#undef CU_GG_T32
+#endif
+
 static int cu_fuse_gdn_conv_recurrent_had(const RadParam*, int, uint64_t, int, RadFuseStep*) {
     return RAD_E_UNSUPPORTED;
 }
@@ -368,6 +401,46 @@ static const RadKernelInfo kKernels[] = {
                    "bf16 a, b, [gate_b] -> logits, ids, w, sorted, off, cnt, [gate]",
                    CU_PRIO, cRouterGemmTopkScatter, cu_rad_router_gemm_topk_scatter, nullptr,
                    nullptr, nullptr, cu_shape_router_gemm_topk_scatter),
+
+#ifdef CU_HAVE_GGML
+    /* GGML native-block INT8 Tensor Core prefill (sm_75+ mma.sync, Pascal __dp4a fallback) */
+    ROW_DEV_NOTUNE("cu_gemm_nt_ggml_qk256_mma", "gemm_nt_ggml", "gemm",
+                   "CUDA INT8 Tensor Core (mma.sync) 64x64 prefill GEMM over all 256-value GGUF formats",
+                   "M >= 17, any N, K a multiple of 256",
+                   "bf16 a and y; all 13 256-value GGUF K-/I-quant block formats (Q8_1 mma.sync)",
+                   CU_PRIO, cCuGgMma256, cu_rad_gemm_nt_ggml_mma, nullptr,
+                   cu_ggml_layout, cu_ggml_relayout, cu_shape_gemm_nt_ggml, cu_ggml_unrelayout),
+    ROW_DEV_NOTUNE("cu_gemm_nt_ggml_qk32_mma", "gemm_nt_ggml", "gemm",
+                   "CUDA INT8 Tensor Core (mma.sync) 64x64 prefill GEMM over all 32-value GGUF formats",
+                   "M >= 17, any N, K a multiple of 32",
+                   "bf16 a and y; q4_0, q4_1, q5_0, q5_1, q8_0, iq4_nl blocks (Q8_1 mma.sync)",
+                   CU_PRIO, cCuGgMma32, cu_rad_gemm_nt_ggml_mma, nullptr,
+                   cu_ggml_layout, cu_ggml_relayout, cu_shape_gemm_nt_ggml, cu_ggml_unrelayout),
+    ROW_DEV_NOTUNE("cu_logits_gemm_ggml_qk256_mma", "logits_gemm_ggml", "vocab",
+                   "CUDA INT8 Tensor Core (mma.sync) 64x64 prefill logits GEMM over 256-value GGUF formats",
+                   "M >= 17, any n_vocab, n_embd a multiple of 256",
+                   "bf16 x, f32 logits; all 13 256-value GGUF K-/I-quant block formats",
+                   CU_PRIO, cCuGgLogitsMma256, cu_rad_logits_gemm_ggml_mma, nullptr,
+                   cu_ggml_layout, cu_ggml_relayout, cu_shape_logits_gemm_ggml, cu_ggml_unrelayout),
+    ROW_DEV_NOTUNE("cu_logits_gemm_ggml_qk32_mma", "logits_gemm_ggml", "vocab",
+                   "CUDA INT8 Tensor Core (mma.sync) 64x64 prefill logits GEMM over 32-value GGUF formats",
+                   "M >= 17, any n_vocab, n_embd a multiple of 32",
+                   "bf16 x, f32 logits; q4_0, q4_1, q5_0, q5_1, q8_0, iq4_nl blocks",
+                   CU_PRIO, cCuGgLogitsMma32, cu_rad_logits_gemm_ggml_mma, nullptr,
+                   cu_ggml_layout, cu_ggml_relayout, cu_shape_logits_gemm_ggml, cu_ggml_unrelayout),
+    ROW_DEV_NOTUNE("cu_moe_gemm_ggml_qk256_mma", "moe_gemm_ggml", "moe",
+                   "CUDA INT8 Tensor Core (mma.sync) 64x64 prefill MoE GEMM over 256-value GGUF formats",
+                   "M >= 17, any N, K a multiple of 256, up to 4096 experts",
+                   "bf16 a and y; all 13 256-value GGUF K-/I-quant experts, i32 routing",
+                   CU_PRIO, cCuGgMoeMma256, cu_rad_moe_gemm_ggml_mma, nullptr,
+                   cu_ggml_layout, cu_ggml_relayout, cu_shape_moe_gemm_ggml, cu_ggml_unrelayout),
+    ROW_DEV_NOTUNE("cu_moe_gemm_ggml_qk32_mma", "moe_gemm_ggml", "moe",
+                   "CUDA INT8 Tensor Core (mma.sync) 64x64 prefill MoE GEMM over 32-value GGUF formats",
+                   "M >= 17, any N, K a multiple of 32, up to 4096 experts",
+                   "bf16 a and y; q4_0, q4_1, q5_0, q5_1, q8_0, iq4_nl experts, i32 routing",
+                   CU_PRIO, cCuGgMoeMma32, cu_rad_moe_gemm_ggml_mma, nullptr,
+                   cu_ggml_layout, cu_ggml_relayout, cu_shape_moe_gemm_ggml, cu_ggml_unrelayout),
+#endif
 };
 
 /* ================================================================== plugin exports */

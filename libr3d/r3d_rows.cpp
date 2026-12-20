@@ -51,7 +51,7 @@
 #endif
 
 #ifndef R3D_BUILD_TARGET
-#define R3D_BUILD_TARGET "gfx1100 gfx1101 gfx1102 gfx1103 gfx1150 gfx1151"
+#define R3D_BUILD_TARGET "gfx1100 gfx1101 gfx1102 gfx1103 gfx1150 gfx1151 gfx11-generic"
 #endif
 
 #include <dirent.h>
@@ -1699,7 +1699,7 @@ static const RadConstraint cHaloGemmNt64[] = {
     C_LE("M", 65536), C_DIV("K", 16), C_IN("dtype", "bf16"),
 };
 #ifdef R3D_HAVE_GGML
-#define R3D_GG_T256 "q2_K q3_K q4_K q5_K q6_K iq4_xs iq2_xxs iq2_xs iq2_s iq3_xxs iq3_s iq1_s"
+#define R3D_GG_T256 "q2_K q3_K q4_K q5_K q6_K iq4_xs iq2_xxs iq2_xs iq2_s iq3_xxs iq3_s iq1_s iq1_m"
 #define R3D_GG_T32  "q4_0 q4_1 q5_0 q5_1 q8_0 iq4_nl"
 static const RadConstraint cR3dGgWmma256[] = {
     C_GE("M", 4), C_GE("N", 1), C_GE("K", 256), C_DIV("K", 256),

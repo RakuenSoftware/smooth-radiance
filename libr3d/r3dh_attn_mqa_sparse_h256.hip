@@ -1288,7 +1288,7 @@ __device__ __forceinline__ void mqa_sparse_h256_bf16_body() {
 }
 
 template <bool FP8, bool H8, class CH>
-__global__ __launch_bounds__(kThreads) R3DH_WAVES(H8 ? 6 : 5)
+__global__ __launch_bounds__(kThreads) R3DH_WAVES(H8 ? R3DH_WAVES_1536_VAL(6, 4) : R3DH_WAVES_1536_VAL(5, 4))
 void mqa_sparse_h256_kernel(Meta M) {
     /* mqa_karg() reloads Meta fields from a copied kernarg base register after the wait, so
      * keep r3dh_chain_wait() here to satisfy chain_scalar_audit. */

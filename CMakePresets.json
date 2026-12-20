@@ -45,6 +45,17 @@
       }
     },
     {
+      "name": "smoothllm-rdna3-gfx906",
+      "displayName": "SmoothLLM Release build for all RDNA3/3.5 (gfx1100 + gfx11-generic) + MI50 (gfx906)",
+      "inherits": "default",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "RAD_GPU_TARGETS": "gfx1100;gfx11-generic;gfx906",
+        "RAD_WITH_FFMPEG": "ON",
+        "CMAKE_INSTALL_PREFIX": "/opt/radiance"
+      }
+    },
+    {
       "name": "smoothllm-cuda",
       "displayName": "SmoothLLM Release build for NVIDIA GPUs (Pascal..Blackwell: sm_60/61/75/80/86/89/120)",
       "inherits": "default",
@@ -79,6 +90,7 @@
     { "name": "tsan", "configurePreset": "tsan" },
     { "name": "smoothllm-gfx1100", "configurePreset": "smoothllm-gfx1100" },
     { "name": "smoothllm-gfx1100-gfx906", "configurePreset": "smoothllm-gfx1100-gfx906" },
+    { "name": "smoothllm-rdna3-gfx906", "configurePreset": "smoothllm-rdna3-gfx906" },
     { "name": "smoothllm-cuda", "configurePreset": "smoothllm-cuda" },
     { "name": "smoothllm-cuda-blackwell", "configurePreset": "smoothllm-cuda-blackwell" }
   ],

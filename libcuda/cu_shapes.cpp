@@ -292,4 +292,55 @@ int cu_shape_gdn_conv_recurrent_had(const RadParam* p, int n_p, int operand, Rad
     CU_PICK(list);
 }
 
+#ifdef CU_HAVE_GGML
+static int64_t cu_ggml_blk(const RadParam* p, int n_p) {
+    const char* ts = gs(p, n_p, "type");
+    if (!ts) return 0;
+    if (!std::strcmp(ts, "q4_0") || !std::strcmp(ts, "q4_1") || !std::strcmp(ts, "q5_0") ||
+        !std::strcmp(ts, "q5_1") || !std::strcmp(ts, "q8_0") || !std::strcmp(ts, "iq4_nl"))
+        return 32;
+    return 256;
+}
+
+int cu_shape_gemm_nt_ggml(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t blk = cu_ggml_blk(p, n_p);
+    const int64_t M = gi(p, n_p, "M", 0), N = gi(p, n_p, "N", 0), K = gi(p, n_p, "K", 0);
+    if (blk <= 0 || M <= 0 || N <= 0 || K <= 0 || K % blk) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    const RadOpdDesc list[] = { opd(D, M, K), opd((uint32_t)RAD_F32, N, K), opd(D, M, N) };
+    CU_PICK(list);
+}
+
+int cu_shape_logits_gemm_ggml(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t blk = cu_ggml_blk(p, n_p);
+    const int64_t M = gi(p, n_p, "M", 0), nv = gi(p, n_p, "n_vocab", 0),
+                  ne = gi(p, n_p, "n_embd", 0);
+    if (blk <= 0 || M <= 0 || nv <= 0 || ne <= 0 || ne % blk) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    const RadOpdDesc list[] = {
+        opd(D, M, ne), opd((uint32_t)RAD_F32, nv, ne), opd((uint32_t)RAD_F32, M, nv),
+    };
+    CU_PICK(list);
+}
+
+int cu_shape_moe_gemm_ggml(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t blk = cu_ggml_blk(p, n_p);
+    const int64_t M = gi(p, n_p, "M", 0), N = gi(p, n_p, "N", 0), K = gi(p, n_p, "K", 0);
+    const int64_t ne = gi(p, n_p, "n_expert", 0), k = gi(p, n_p, "top_k", 0);
+    if (blk <= 0 || M <= 0 || N <= 0 || K <= 0 || K % blk || ne <= 0 || k <= 0)
+        return RAD_E_UNSUPPORTED;
+    const char* ord = gs(p, n_p, "a_order");
+    const int64_t AR = (ord && !std::strcmp(ord, "sorted")) ? M * k : M;
+    const uint32_t D = act_dt(p, n_p);
+    const RadOpdDesc list[] = {
+        opd(D, AR, K),
+        opd((uint32_t)RAD_F32, ne, N, K),
+        opd_idx(M * k, 0, M * k, -1, (uint32_t)RAD_OPD_F_IDX_UNIQUE),
+        opd_idx(ne + 1, 0, M * k + 1, -1, (uint32_t)RAD_OPD_F_IDX_PREFIX),
+        opd(D, M * k, N),
+    };
+    CU_PICK(list);
+}
+#endif
+
 }  // extern "C"

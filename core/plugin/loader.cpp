@@ -40,12 +40,36 @@ std::string stem_of(const std::string& path) {
 const char* or_empty(const char* s) { return s ? s : ""; }
 
 /* Whether a plugin's declared build target list (separated by spaces, commas or semicolons)
- * names this device's architecture. */
+ * names this device's architecture (exact match or an AMDGPU `-generic` family target). */
 bool target_covers(const std::string& declared, const char* arch) {
+    if (!arch || !*arch) return false;
+    const size_t arch_len = std::strlen(arch);
     for (size_t i = 0; i < declared.size(); ) {
         size_t e = declared.find_first_of(" ,;", i);
         if (e == std::string::npos) e = declared.size();
-        if (e > i && declared.compare(i, e - i, arch) == 0) return true;
+        if (e > i) {
+            const size_t n = e - i;
+            if (declared.compare(i, n, arch) == 0) return true;
+            if (n == 13 && declared.compare(i, n, "gfx11-generic") == 0 &&
+                arch_len >= 5 && std::memcmp(arch, "gfx11", 5) == 0)
+                return true;
+            if (n == 13 && declared.compare(i, n, "gfx12-generic") == 0 &&
+                arch_len >= 5 && std::memcmp(arch, "gfx12", 5) == 0)
+                return true;
+            if (n == 15 && declared.compare(i, n, "gfx10-3-generic") == 0 &&
+                arch_len >= 6 && std::memcmp(arch, "gfx103", 6) == 0)
+                return true;
+            if (n == 15 && declared.compare(i, n, "gfx10-1-generic") == 0 &&
+                arch_len >= 6 && std::memcmp(arch, "gfx101", 6) == 0)
+                return true;
+            if (n == 12 && declared.compare(i, n, "gfx9-generic") == 0 &&
+                arch_len >= 5 && std::memcmp(arch, "gfx90", 5) == 0)
+                return true;
+            if (n == 14 && declared.compare(i, n, "gfx9-4-generic") == 0 &&
+                arch_len >= 5 &&
+                (std::memcmp(arch, "gfx94", 5) == 0 || std::memcmp(arch, "gfx95", 5) == 0))
+                return true;
+        }
         i = e + 1;
     }
     return false;
