@@ -257,6 +257,9 @@ void Server::register_routes() {
     router_.get ("/get_tokenizer_info",  [this](const HttpRequest& q) { return handle_tokenizer_info(q); });
 
     router_.post_guarded("/reset_prefix_cache",      [this](const HttpRequest& q) { return handle_reset_prefix_cache(q); });
+    router_.post("/v1/answer_now",                   [this](const HttpRequest& q) { return handle_answer_now(q); });
+    router_.post_guarded("/v1/trace",                [this](const HttpRequest& q) { return handle_trace(q); });
+    router_.get_guarded ("/v1/trace",                [this](const HttpRequest& q) { return handle_trace(q); });
     router_.post_guarded("/admin/max-in-flight",     [this](const HttpRequest& q) { return handle_max_in_flight(q); });
     router_.post_guarded("/admin/prefix-cache/save", [this](const HttpRequest& q) { return handle_prefix_cache_save(q); });
     router_.post("/v1/native/banks", [this](const HttpRequest& q) { return handle_native_bank_prepare(q); });

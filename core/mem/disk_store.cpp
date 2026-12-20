@@ -1,5 +1,6 @@
 /* disk_store.cpp -- content-addressed NVMe disk tier for evicted KV blocks & GDN checkpoints. */
 #include "mem/disk_store.h"
+#include "mem/kv_swap.h"
 #include "device/directio.h"
 #include "rad_internal.h"
 
@@ -352,6 +353,7 @@ KvDiskStore::Stats KvDiskStore::stats() const {
 }
 
 void KvDiskStore::evict_to_fit_locked(int64_t need_bytes) {
+    bool evicted = false;
     while (!lru_.empty() && (bytes_on_disk_ + need_bytes > cfg_.cap_bytes || !volume_has_room(need_bytes))) {
         const DiskEntry victim = lru_.back();
         lru_.pop_back();
@@ -359,7 +361,9 @@ void KvDiskStore::evict_to_fit_locked(int64_t need_bytes) {
         bytes_on_disk_ -= victim.disk_bytes;
         ++stats_.evictions;
         ::unlink(path_for(victim.key).c_str());
+        evicted = true;
     }
+    if (evicted) release_park_heap();
 }
 
 int KvDiskStore::write_one(const PendingItem& item, int64_t* out_disk_bytes) {

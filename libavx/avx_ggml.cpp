@@ -16,6 +16,9 @@
 #ifdef AVX_HAVE_GGML
 #include "lq_ggml_dequant.h"
 #include "lq_ggml_planes.h"
+#if AVX_LEVEL >= 2
+#include "avx_ggml_simd.h"
+#endif
 
 #include <vector>
 
@@ -68,10 +71,130 @@ void weight_row(const RadTensor& w, const GgmlDec* dec, int64_t n, int64_t K, fl
     if (r != dst) std::memcpy(dst, r, (size_t)K * sizeof(float));
 }
 
-/* Y[m, n] = A[m] . W[n] for every (m, n): the tile driver, or, if it declines, a dot per output
- * (each weight row decoded once). */
+#if AVX_LEVEL >= 2
+/* Direct integer AVX2 4-row shared-activation fast path for native GGML blocks (Strata x86).
+ * Avoids dequantizing every weight block to f32 before gemm_tile_f32 for Q8_0, Q4_0, IQ4_NL,
+ * Q4_K, Q5_K, Q6_K, IQ4_XS. Returns true if handled. */
+bool ggml_fast_kind(lq::ggml::ggml_type t) {
+    using namespace lq::ggml;
+    return t == GGML_TYPE_Q8_0 || t == GGML_TYPE_Q4_0 || t == GGML_TYPE_IQ4_NL ||
+           t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q5_K || t == GGML_TYPE_Q6_K ||
+           t == GGML_TYPE_IQ4_XS;
+}
+
+bool ggml_uses_q8_k(lq::ggml::ggml_type t) {
+    using namespace lq::ggml;
+    return t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q5_K || t == GGML_TYPE_Q6_K ||
+           t == GGML_TYPE_IQ4_XS;
+}
+
+void ggml_dot_rows_q8_0(lq::ggml::ggml_type t, const uint8_t* wbase, int64_t rb, int64_t N, int64_t K,
+                        const rad_ggml_avx::BlockQ8_0* qx, float* yrow) {
+    using namespace lq::ggml;
+    int64_t n = 0;
+    for (; n + 4 <= N; n += 4) {
+        const uint8_t* w0 = wbase + (n + 0) * rb;
+        const uint8_t* w1 = wbase + (n + 1) * rb;
+        const uint8_t* w2 = wbase + (n + 2) * rb;
+        const uint8_t* w3 = wbase + (n + 3) * rb;
+        if (t == GGML_TYPE_Q8_0)
+            rad_ggml_avx::dot_q8_0_x4_avx2(w0, w1, w2, w3, qx, K, yrow + n);
+        else if (t == GGML_TYPE_Q4_0)
+            rad_ggml_avx::dot_q4_0_x4_avx2(w0, w1, w2, w3, qx, K, yrow + n);
+        else
+            rad_ggml_avx::dot_iq4_nl_x4_avx2(w0, w1, w2, w3, qx, K, yrow + n);
+    }
+    for (; n < N; ++n) {
+        const uint8_t* wn = wbase + n * rb;
+        if (t == GGML_TYPE_Q8_0)      yrow[n] = rad_ggml_avx::dot_q8_0_avx2(wn, qx, K);
+        else if (t == GGML_TYPE_Q4_0) yrow[n] = rad_ggml_avx::dot_q4_0_avx2(wn, qx, K);
+        else                          yrow[n] = rad_ggml_avx::dot_iq4_nl_avx2(wn, qx, K);
+    }
+}
+
+void ggml_dot_rows_q8_k(lq::ggml::ggml_type t, const uint8_t* wbase, int64_t rb, int64_t N, int64_t K,
+                        const rad_ggml_avx::BlockQ8_K* qx, float* yrow) {
+    using namespace lq::ggml;
+    int64_t n = 0;
+    for (; n + 4 <= N; n += 4) {
+        const uint8_t* w0 = wbase + (n + 0) * rb;
+        const uint8_t* w1 = wbase + (n + 1) * rb;
+        const uint8_t* w2 = wbase + (n + 2) * rb;
+        const uint8_t* w3 = wbase + (n + 3) * rb;
+        if (t == GGML_TYPE_Q4_K)
+            rad_ggml_avx::dot_q4_K_x4_avx2(w0, w1, w2, w3, qx, K, yrow + n);
+        else if (t == GGML_TYPE_Q5_K)
+            rad_ggml_avx::dot_q5_K_x4_avx2(w0, w1, w2, w3, qx, K, yrow + n);
+        else if (t == GGML_TYPE_Q6_K)
+            rad_ggml_avx::dot_q6_K_x4_avx2(w0, w1, w2, w3, qx, K, yrow + n);
+        else
+            rad_ggml_avx::dot_iq4_xs_x4_avx2(w0, w1, w2, w3, qx, K, yrow + n);
+    }
+    for (; n < N; ++n) {
+        const uint8_t* wn = wbase + n * rb;
+        if (t == GGML_TYPE_Q4_K)      yrow[n] = rad_ggml_avx::dot_q4_K_avx2(wn, qx, K);
+        else if (t == GGML_TYPE_Q5_K) yrow[n] = rad_ggml_avx::dot_q5_K_avx2(wn, qx, K);
+        else if (t == GGML_TYPE_Q6_K) yrow[n] = rad_ggml_avx::dot_q6_K_avx2(wn, qx, K);
+        else                          yrow[n] = rad_ggml_avx::dot_iq4_xs_avx2(wn, qx, K);
+    }
+}
+
+bool product_int_simd(const Mat& ma, const lq::ggml::PlaneKind* k, const uint8_t* wbase,
+                      int64_t rb, const RadTensor* Y, int64_t M, int64_t N, int64_t K) {
+    if (!k || !wbase || !ggml_fast_kind(k->type)) return false;
+    const bool use_q8k = ggml_uses_q8_k(k->type);
+    const int64_t nb = use_q8k ? (K >> 8) : (K >> 5);
+    const int64_t ys_r = row_stride(Y, N), ys_c = laststride(Y);
+
+    std::vector<float> arow((size_t)K);
+    if (use_q8k) {
+        std::vector<rad_ggml_avx::BlockQ8_K> qx((size_t)(M * nb));
+        for (int64_t m = 0; m < M; ++m) {
+            widen_cols(ma, m, 0, K, arow.data());
+            rad_ggml_avx::quantize_q8_K_avx2(arow.data(), qx.data() + m * nb, K);
+        }
+        const int64_t n4 = (N + 3) / 4;
+        AVX_PARALLEL_FOR_IF(M * N * K >= AVX_PAR_MIN)
+        for (int64_t ng = 0; ng < n4; ++ng) {
+            const int64_t n0 = ng * 4;
+            const int64_t cnt = std::min<int64_t>(4, N - n0);
+            float tmp[4];
+            for (int64_t m = 0; m < M; ++m) {
+                ggml_dot_rows_q8_k(k->type, wbase + n0 * rb, rb, cnt, K, qx.data() + m * nb, tmp);
+                for (int64_t c = 0; c < cnt; ++c) stt(Y, m * ys_r + (n0 + c) * ys_c, tmp[c]);
+            }
+        }
+    } else {
+        std::vector<rad_ggml_avx::BlockQ8_0> qx((size_t)(M * nb));
+        for (int64_t m = 0; m < M; ++m) {
+            widen_cols(ma, m, 0, K, arow.data());
+            rad_ggml_avx::quantize_q8_0_avx2(arow.data(), qx.data() + m * nb, K);
+        }
+        const int64_t n4 = (N + 3) / 4;
+        AVX_PARALLEL_FOR_IF(M * N * K >= AVX_PAR_MIN)
+        for (int64_t ng = 0; ng < n4; ++ng) {
+            const int64_t n0 = ng * 4;
+            const int64_t cnt = std::min<int64_t>(4, N - n0);
+            float tmp[4];
+            for (int64_t m = 0; m < M; ++m) {
+                ggml_dot_rows_q8_0(k->type, wbase + n0 * rb, rb, cnt, K, qx.data() + m * nb, tmp);
+                for (int64_t c = 0; c < cnt; ++c) stt(Y, m * ys_r + (n0 + c) * ys_c, tmp[c]);
+            }
+        }
+    }
+    return true;
+}
+#endif
+
+/* Y[m, n] = A[m] . W[n] for every (m, n): direct integer SIMD for native GGML when available,
+ * otherwise the tile driver or scalar dot fallback. */
 void product(const Mat& ma, const Mat& mb, const RadTensor& w, const GgmlDec* dec,
-             const RadTensor* Y, int64_t M, int64_t N, int64_t K) {
+             const lq::ggml::PlaneKind* k, const RadTensor* Y, int64_t M, int64_t N, int64_t K) {
+#if AVX_LEVEL >= 2
+    if (dec && M <= 16 && product_int_simd(ma, k, dec->base, dec->rb, Y, M, N, K)) return;
+#else
+    (void)k;
+#endif
     if (gemm_tile_f32(ma, mb, nullptr, nullptr, Y, nullptr, M, N, K)) return;
     float* apack = (float*)scratch_raw((size_t)(M * K) * sizeof(float) + 64);
     for (int64_t m = 0; m < M; ++m) widen_cols(ma, m, 0, K, apack + m * K);
@@ -102,7 +225,7 @@ int gemm_ggml_impl(const RadArgs* a, const char* nN, const char* nK) {
     const GgmlDec dec = make_dec(k, w.data, K);
     const Mat ma = as_mat(&x, K);
     const Mat mb = native ? Mat{ &w, K, 1, &dec } : as_mat(&w, K);
-    product(ma, mb, w, native ? &dec : nullptr, &y, M, N, K);
+    product(ma, mb, w, native ? &dec : nullptr, k, &y, M, N, K);
     return RAD_OK;
 }
 

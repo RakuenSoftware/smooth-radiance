@@ -1,6 +1,7 @@
 /* cputail.cpp -- the CPU tail's host half: Ctx::ct_* and the worker pool. See cputail.h. */
 #include "ctx.h"
 #include "cputail_state.h"
+#include "cputail_balance.h"
 #include "rad_internal.h"
 #include "rad_plugin.h"
 #include "wtab.h"
@@ -696,14 +697,33 @@ void ct_worker(CtState& x, int id) {
         const long ncpu_l = sysconf(_SC_NPROCESSORS_ONLN);
         const int ncpus = ncpu_l > 0 ? (int)std::min<long>(ncpu_l, INT_MAX) : 0;
         static const std::vector<int> hybrid = ct_hybrid_cpus();
-        const int cpu = base < 0 && !hybrid.empty()
-                            ? ct_worker_cpu_list(hybrid, x.rank, x.nthr, id)
-                            : ct_worker_cpu(x.rank, x.nthr, id, base, ncpus);
-        if (cpu >= 0) {
-            cpu_set_t s;
-            CPU_ZERO(&s);
-            CPU_SET(cpu, &s);
-            pthread_setaffinity_np(pthread_self(), sizeof s, &s);
+        static const std::vector<std::vector<int>> l3_groups = ct_discover_l3_groups(ncpus > 0 ? ncpus : 256);
+        bool pinned_multi = false;
+        if (base < 0 && hybrid.empty() && l3_groups.size() >= 2 && ncpus > 0) {
+            std::vector<int> allowed;
+            allowed.reserve((size_t)ncpus);
+            for (int c = 0; c < ncpus; ++c) allowed.push_back(c);
+            const auto plan = ct_plan_l3_worker_groups(x.nthr, 0, l3_groups, allowed);
+            if ((size_t)id < plan.size() && !plan[(size_t)id].empty()) {
+                cpu_set_t s;
+                CPU_ZERO(&s);
+                for (int c : plan[(size_t)id]) {
+                    if (c >= 0 && c < CPU_SETSIZE) CPU_SET(c, &s);
+                }
+                pthread_setaffinity_np(pthread_self(), sizeof s, &s);
+                pinned_multi = true;
+            }
+        }
+        if (!pinned_multi) {
+            const int cpu = base < 0 && !hybrid.empty()
+                                ? ct_worker_cpu_list(hybrid, x.rank, x.nthr, id)
+                                : ct_worker_cpu(x.rank, x.nthr, id, base, ncpus);
+            if (cpu >= 0) {
+                cpu_set_t s;
+                CPU_ZERO(&s);
+                CPU_SET(cpu, &s);
+                pthread_setaffinity_np(pthread_self(), sizeof s, &s);
+            }
         }
     }
     uint32_t last = 0;
@@ -775,9 +795,11 @@ void ct_worker(CtState& x, int id) {
                 x.item0[0][j] = ia;
                 x.item0[2][j] = ic;
                 const int64_t up_rows = is_mx ? x.wq[jb.cls & 1] : (2 * x.wq[jb.cls & 1]);
-                ia += (int)((up_rows + kGuChunk - 1) / kGuChunk);
+                ia += is_mx ? (int)((up_rows + kGuChunk - 1) / kGuChunk)
+                            : (int)ct_tail_item_count(up_rows, kGuChunk, 2);
                 const int dn_chunk = is_mx ? 16 : kDnChunk;
-                ic += (x.n_embd + dn_chunk - 1) / dn_chunk;
+                ic += is_mx ? ((x.n_embd + dn_chunk - 1) / dn_chunk)
+                            : (int)ct_tail_item_count(x.n_embd, dn_chunk, 2);
                 for (int i = 0; i < jb.n && ti < kCtMaxSlots; ++i) {
                     const int row = jb.row0 + i;
                     if (row < 0 || row >= kCtMaxSlots) continue;
@@ -1017,8 +1039,9 @@ void ct_worker(CtState& x, int id) {
             while (j + 1 < x.n_jobs && x.item0[0][j + 1] <= k) ++j;
             const CtJob& jb = x.jobs[j];
             const int64_t fc = x.wq[jb.cls & 1];
-            const int64_t n0 = (k - x.item0[0][j]) * kGuChunk;
-            const int64_t n1 = std::min<int64_t>(n0 + kGuChunk, 2 * fc);
+            const CtRowSlice sl = ct_tail_item_slice(2 * fc, kGuChunk, 2, k - x.item0[0][j]);
+            const int64_t n0 = sl.row0;
+            const int64_t n1 = sl.row1;
             const int nr = x.job_ti[j + 1] - x.job_ti[j];
             const int8_t* aq[kCtMaxSlots];
             const int32_t* abias[kCtMaxSlots];
@@ -1081,8 +1104,9 @@ void ct_worker(CtState& x, int id) {
             const CtJob& jb = x.jobs[j];
             const int64_t fc = x.wq[jb.cls & 1];
             const int nb = (int)(fc / 128);
-            const int64_t n0 = (k - x.item0[2][j]) * kDnChunk;
-            const int64_t n1 = std::min<int64_t>(n0 + kDnChunk, n_embd);
+            const CtRowSlice sl = ct_tail_item_slice(n_embd, kDnChunk, 2, k - x.item0[2][j]);
+            const int64_t n0 = sl.row0;
+            const int64_t n1 = sl.row1;
             const int nr = x.job_ti[j + 1] - x.job_ti[j];
             const int8_t* aq[kCtMaxSlots];
             const int32_t* abias[kCtMaxSlots];

@@ -124,9 +124,11 @@ gen_gg_gemv_q8_kernel(const uint16_t* __restrict__ a, int64_t a_ld, int64_t a_ro
 
             if (w_row && (u0 + lane) < n_units) {
                 const int u = u0 + lane;
+                RadGgmlW32Q8 w;
+                rad_ggml_unpack_w32_q8<T>(w_row, u, &w);
                 for (int r = 0; r < mp; ++r) {
                     if (smem_arow[r] >= 0)
-                        acc[r] += rad_ggml_dot32_q8_1<T>(w_row, u, smem_q8[r][lane]);
+                        acc[r] += gen_gg_dot_w32_a32(w, smem_q8[r][lane]);
                 }
             }
             __syncthreads();
@@ -536,7 +538,9 @@ void launch_typed(bool use_gemv, hipStream_t stream,
     constexpr bool kQ8 = (T == RAD_GG_Q4_0 || T == RAD_GG_Q4_1 || T == RAD_GG_Q5_0 ||
                           T == RAD_GG_Q5_1 || T == RAD_GG_Q8_0 || T == RAD_GG_IQ4_NL ||
                           T == RAD_GG_Q2_K || T == RAD_GG_Q3_K || T == RAD_GG_Q4_K ||
-                          T == RAD_GG_Q5_K || T == RAD_GG_Q6_K || T == RAD_GG_IQ4_XS);
+                          T == RAD_GG_Q5_K || T == RAD_GG_Q6_K || T == RAD_GG_IQ4_XS ||
+                          T == RAD_GG_IQ2_XXS || T == RAD_GG_IQ2_XS || T == RAD_GG_IQ2_S ||
+                          T == RAD_GG_IQ3_XXS || T == RAD_GG_IQ3_S || T == RAD_GG_IQ1_S);
     if (use_gemv) {
         const dim3 grid((unsigned)((N + 7) / 8), MOE ? (unsigned)n_expert : 1u, 1u);
         if constexpr (kQ8) {
