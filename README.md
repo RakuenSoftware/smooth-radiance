@@ -185,6 +185,7 @@ ctest --preset full   # host + gpu + out-of-tree plugin rebuild (oot)
 | Document | Contents |
 |---|---|
 | [`docs/GUIDE.md`](docs/GUIDE.md) | Configuration keys, memory/TP/context/speculation tuning, HTTP & WS API reference, operations |
+| [`docs/OPTIMIZATIONS.md`](docs/OPTIMIZATIONS.md) | KV cache speed guide (`i8`/`fp8`/`i6r`/`i4r` vs `k8v5`/`k8v4`), `/v1/answer_now`, `/v1/trace`, stateful `/v1/responses`, offload & eval tools |
 | [`docs/MULTIMODEL.md`](docs/MULTIMODEL.md) | Multi-model fleet serving, parking/eviction, pools, hot reload |
 | [`docs/PREPARING_YOUR_RIG.md`](docs/PREPARING_YOUR_RIG.md) | Bare-metal setup guide for a multi-GPU AMD Linux host |
 | [`docs/TOOLS.md`](docs/TOOLS.md) | CLI tools (`rad-convert`, `rad-info`, `rad-kbench`, `rad-tune`, `rad-sidecar`, `rad-yaml`, etc.) and recipe syntax |
