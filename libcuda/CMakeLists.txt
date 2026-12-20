@@ -22,6 +22,7 @@ endif()
 set(CU_GGML_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../libquant)
 set(CU_HOST_SOURCES
   cu_cublas.cpp
+  cu_nccl.cpp
   cu_layout.cpp
   cu_shapes.cpp
   cu_rows.cpp
@@ -34,6 +35,7 @@ set(CU_DEVICE_SOURCES
   cu_attn_paged.cu
   cu_gdn.cu
   cu_moe.cu
+  cu_collectives.cu
 )
 if(EXISTS ${CU_GGML_DIR}/lq_ggml_planes.cpp)
   list(APPEND CU_HOST_SOURCES

@@ -64,11 +64,30 @@ int cu_rad_moe_gemm_fp8a8(const RadArgs*, RadStream);
 int cu_rad_moe_gemm_mxfp4a8(const RadArgs*, RadStream);
 int cu_rad_router_gemm_topk_scatter(const RadArgs*, RadStream);
 
+/* --- Native Multi-GPU Collectives (cu_collectives.cu, cu_nccl.cpp) --- */
+int  cu_ar_init(const RadParam*, int, int, int, void**);
+int  cu_ar_host_init(const RadParam*, int, int, int, void**);
+int  cu_ar_ln_init(const RadParam*, int, int, int, void**);
+int  cu_ar_ln_host_init(const RadParam*, int, int, int, void**);
+void cu_ar_fini(void*);
+void cu_collectives_close(void);
+int  cu_rad_all_reduce(const RadArgs*, RadStream);
+int  cu_rad_all_gather(const RadArgs*, RadStream);
+int  cu_rad_ar_rmsnorm(const RadArgs*, RadStream);
+int  cu_rad_ar_sandwich_rmsnorm(const RadArgs*, RadStream);
+int  cu_rad_ar_rmsnorm_quant_fp8(const RadArgs*, RadStream);
+int  cu_rad_ar_rmsnorm_post_quant_fp8(const RadArgs*, RadStream);
+int  cu_rad_ar_rmsnorm_had_quant_i8g(const RadArgs*, RadStream);
+int  cu_rad_ar_rmsnorm_quant_i8g(const RadArgs*, RadStream);
+
 /* --- GGML INT8 Tensor Core Prefill (cu_ggml_mma.cu, cu_ggml_layout.cpp) --- */
 #ifdef CU_HAVE_GGML
 int cu_rad_gemm_nt_ggml_mma(const RadArgs*, RadStream);
 int cu_rad_logits_gemm_ggml_mma(const RadArgs*, RadStream);
 int cu_rad_moe_gemm_ggml_mma(const RadArgs*, RadStream);
+int64_t cu_rad_gemm_nt_ggml_mma_scratch(const RadArgs*);
+int64_t cu_rad_logits_gemm_ggml_mma_scratch(const RadArgs*);
+int64_t cu_rad_moe_gemm_ggml_mma_scratch(const RadArgs*);
 int cu_ggml_layout(const RadParam*, int, int, const RadEncoding*, const int*,
                    const RadTensor*, int, RadLayout*);
 int cu_ggml_relayout(const RadParam*, int, int, const RadEncoding*, const int*,

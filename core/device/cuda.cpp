@@ -794,6 +794,20 @@ int c_memcpy_ranges_async(void* dst, const void* src, int64_t prefix, const RadC
     return RAD_OK;
 }
 
+int c_memcpy_list_async(const RadCopySeg* segs, int n, unsigned /*flags*/, RadStream s) {
+    RAD_TRY(check_stream(s, "rad_memcpy_list_async"));
+    if (n < 0 || (n > 0 && !segs)) return RAD_E_INVAL;
+    if (n == 0) return RAD_OK;
+    cudaStream_t st = reinterpret_cast<cudaStream_t>(s);
+    for (int i = 0; i < n; ++i) {
+        if (segs[i].bytes == 0) continue;
+        if (!segs[i].dst || !segs[i].src || segs[i].bytes < 0) return RAD_E_INVAL;
+        CUDA_TRY(cudaMemcpyAsync(segs[i].dst, segs[i].src, (size_t)segs[i].bytes,
+                                 cudaMemcpyDefault, st));
+    }
+    return RAD_OK;
+}
+
 int c_memcpy_2d_cvt_async(void* dst, int64_t dpitch, int dst_dtype, const void* src,
                           int64_t spitch, int src_dtype, int64_t n, int64_t height, RadStream s) {
     RAD_TRY(check_stream(s, "rad_memcpy_2d_cvt_async"));
@@ -987,7 +1001,7 @@ const DeviceBackend g_cuda = {
     c_event_query, c_event_sync, c_event_elapsed_ms,
     c_host_wrote,
     c_memcpy_async, c_memcpy_2d_async, c_memset_async, c_memcpy_ranges_async,
-    nullptr,            /* memcpy_list_async: dispatch.cpp falls back to segment-by-segment async */
+    c_memcpy_list_async,
     nullptr, nullptr,   /* link_hold, link_gate */
     /* Recorded passes (tape_*): null for now; engine issues passes directly. */
     nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,

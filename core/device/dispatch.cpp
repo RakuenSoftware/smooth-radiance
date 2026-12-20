@@ -7,6 +7,7 @@
  * with ROCm headers and no /dev/kfd); the chosen backend is logged at Info.
  */
 #include "device.h"
+#include "split_gpu_guard.h"
 #include "aql.h"
 #include "directio.h"
 #include "../rad_internal.h"
@@ -1211,6 +1212,45 @@ int rad_gate_open(void* gate) {
 int64_t rad_gate_room(RadStream s) {
     if (const auto f = dev()->gate_room) return f(s);
     return 0;
+}
+
+double rad_dev_probe_h2d_gbps(int device) {
+    if (device < 0 || device >= rad_dev_count() || !std::strcmp(dev()->name, "host")) return 0.0;
+    if (rad_dev_set(device) < 0) return 0.0;
+    constexpr int64_t kBufBytes = 32ll * 1024ll * 1024ll;
+    constexpr int kBurstsPerRound = 8;
+    void* hbuf = rad_dev_alloc(kBufBytes, RAD_MEM_HOST_PINNED);
+    void* dbuf = rad_dev_alloc(kBufBytes, RAD_MEM_DEVICE);
+    RadStream st = nullptr;
+    if (!hbuf || !dbuf || rad_stream_create(&st, 0) < 0) {
+        if (st) rad_stream_destroy(st);
+        if (dbuf) rad_dev_free(dbuf, RAD_MEM_DEVICE);
+        if (hbuf) rad_dev_free(hbuf, RAD_MEM_HOST_PINNED);
+        return 0.0;
+    }
+    std::memset(hbuf, 0x5a, (size_t)kBufBytes);
+    rad::split_gpu::PlateauBwProbe probe;
+    while (!probe.settled) {
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < kBurstsPerRound; ++i) {
+            if (rad_memcpy_async(dbuf, hbuf, kBufBytes, st) < 0) {
+                rad_stream_destroy(st);
+                rad_dev_free(dbuf, RAD_MEM_DEVICE);
+                rad_dev_free(hbuf, RAD_MEM_HOST_PINNED);
+                return 0.0;
+            }
+        }
+        if (rad_stream_sync(st) < 0) break;
+        const auto t1 = std::chrono::steady_clock::now();
+        const double dt = std::chrono::duration<double>(t1 - t0).count();
+        const double total_gb = (double)(kBufBytes * kBurstsPerRound) / 1e9;
+        const double gbps = dt > 1e-9 ? (total_gb / dt) : 0.0;
+        probe.observe(gbps, dt);
+    }
+    rad_stream_destroy(st);
+    rad_dev_free(dbuf, RAD_MEM_DEVICE);
+    rad_dev_free(hbuf, RAD_MEM_HOST_PINNED);
+    return probe.result_gbps();
 }
 
 /* Cleared by reading. Never null; "" when nothing failed. */

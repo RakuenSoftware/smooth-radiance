@@ -20,6 +20,9 @@
 #if defined(RAD_HAVE_HIP) && RAD_HAVE_HIP
 #include <hip/hip_runtime.h>
 #endif
+#if (defined(RAD_HAVE_CUDA) && RAD_HAVE_CUDA) || defined(__CUDACC__)
+#include <cuda_runtime.h>
+#endif
 
 namespace rad::split_gpu {
 
@@ -59,6 +62,45 @@ inline hipError_t hip_sync_memset_safe(void* dst, int val, size_t bytes, int dev
     hipError_t e = hipMemsetAsync(dst, val, bytes, st);
     if (e != hipSuccess) return e;
     return hipStreamSynchronize(st);
+}
+#endif
+
+#if (defined(RAD_HAVE_CUDA) && RAD_HAVE_CUDA) || defined(__CUDACC__)
+/* CUDA rejects synchronous default-stream cudaMemcpy/cudaMemset while any sibling stream in the
+ * process is capturing a CUDA Graph (cudaErrorStreamCaptureImplicit). Redirect through a per-
+ * (device, thread) private cudaStreamNonBlocking + cudaStreamSynchronize to keep graph capture
+ * intact across multi-GPU worker threads. */
+inline cudaStream_t cuda_private_sync_stream(int dev) {
+    static constexpr int kMaxDev = 16;
+    thread_local cudaStream_t streams[kMaxDev] = {};
+    if (dev < 0 || dev >= kMaxDev) return nullptr;
+    if (!streams[dev]) {
+        int prev = -1;
+        (void)cudaGetDevice(&prev);
+        (void)cudaSetDevice(dev);
+        (void)cudaStreamCreateWithFlags(&streams[dev], cudaStreamNonBlocking);
+        if (prev >= 0 && prev != dev) (void)cudaSetDevice(prev);
+    }
+    return streams[dev];
+}
+
+inline cudaError_t cuda_sync_memcpy_safe(void* dst, const void* src, size_t bytes,
+                                         cudaMemcpyKind kind, int dev = -1) {
+    if (dev < 0) (void)cudaGetDevice(&dev);
+    cudaStream_t st = cuda_private_sync_stream(dev);
+    if (!st) return cudaMemcpy(dst, src, bytes, kind);
+    cudaError_t e = cudaMemcpyAsync(dst, src, bytes, kind, st);
+    if (e != cudaSuccess) return e;
+    return cudaStreamSynchronize(st);
+}
+
+inline cudaError_t cuda_sync_memset_safe(void* dst, int val, size_t bytes, int dev = -1) {
+    if (dev < 0) (void)cudaGetDevice(&dev);
+    cudaStream_t st = cuda_private_sync_stream(dev);
+    if (!st) return cudaMemset(dst, val, bytes);
+    cudaError_t e = cudaMemsetAsync(dst, val, bytes, st);
+    if (e != cudaSuccess) return e;
+    return cudaStreamSynchronize(st);
 }
 #endif
 

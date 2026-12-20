@@ -1765,6 +1765,11 @@ static const RadConstraint cHaloArGather4[] = {
     C_P2P,
 };
 
+static const RadConstraint cHaloArGather6[] = {
+    C_EQ("world_size", 6), C_IN("dtype", "bf16 fp16 f16 fp32 f32"),
+    C_P2P,
+};
+
 static const RadConstraint cHaloArGather8[] = {
     C_EQ("world_size", 8), C_IN("dtype", "bf16 fp16 f16 fp32 f32"),
     C_P2P,
@@ -1787,6 +1792,11 @@ static const RadConstraint cHaloArExact3[] = {
 
 static const RadConstraint cHaloArExact4[] = {
     C_EQ("world_size", 4), C_EQ("exact", 1), C_IN("dtype", "bf16 fp16 fp32"),
+    C_P2P,
+};
+
+static const RadConstraint cHaloArExact6[] = {
+    C_EQ("world_size", 6), C_EQ("exact", 1), C_IN("dtype", "bf16 fp16 fp32"),
     C_P2P,
 };
 
@@ -1813,6 +1823,12 @@ static const RadConstraint cHaloArTsExact4Lane[] = {
     C_DIV("numel", 64), C_GE("numel", R3DH_AR_WIDE_ONESHOT_MAX_ELEMS + 1),
     C_LE("numel", R3DH_AR_TWOSHOT_WIDE_MAX_ELEMS),
     C_EQ("overlap", 1), C_P2P,
+};
+
+static const RadConstraint cHaloArTsExact6[] = {
+    C_EQ("world_size", 6), C_EQ("exact", 1), C_IN("dtype", "bf16 fp16 fp32"),
+    C_GE("numel", R3DH_AR_WIDE_ONESHOT_MAX_ELEMS + 1), C_LE("numel", R3DH_AR_TWOSHOT_WIDE_MAX_ELEMS),
+    C_P2P,
 };
 
 static const RadConstraint cHaloArTsExact8[] = {
@@ -1932,6 +1948,12 @@ static const RadConstraint cHaloArHcWrite4[] = {
     C_P2P,
 };
 
+static const RadConstraint cHaloArHcWrite6[] = {
+    C_GE("M", 1), C_DIV("n", 8), C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"),
+    C_EQ("world_size", 6), C_EQ("wire", 0),
+    C_P2P,
+};
+
 static const RadConstraint cHaloArGatherHcWrite[] = {
     C_GE("M", 1), C_DIV("n", 8), C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"),
     C_EQ("world_size", 2), C_GE("top_k", 1), C_LE("top_k", 64),
@@ -1941,6 +1963,12 @@ static const RadConstraint cHaloArGatherHcWrite[] = {
 static const RadConstraint cHaloArGatherHcWrite4[] = {
     C_GE("M", 1), C_DIV("n", 8), C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"),
     C_EQ("world_size", 4), C_EQ("wire", 0), C_GE("top_k", 1), C_LE("top_k", 64),
+    C_P2P,
+};
+
+static const RadConstraint cHaloArGatherHcWrite6[] = {
+    C_GE("M", 1), C_DIV("n", 8), C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"),
+    C_EQ("world_size", 6), C_EQ("wire", 0), C_GE("top_k", 1), C_LE("top_k", 64),
     C_P2P,
 };
 
@@ -1991,14 +2019,17 @@ int  halo_rad_ar_hc_wide_host_init(const RadParam*, int, int rank, int world, vo
 int  halo_rad_ar_oneshot_2rank_exact(const RadArgs*, RadStream);
 int  halo_rad_ar_gather_2rank       (const RadArgs*, RadStream);
 int  halo_rad_ar_gather_4rank       (const RadArgs*, RadStream);
+int  halo_rad_ar_gather_6rank       (const RadArgs*, RadStream);
 int  halo_rad_ar_gather_8rank       (const RadArgs*, RadStream);
 int  halo_rad_ar_oneshot_2rank_wht6 (const RadArgs*, RadStream);
 int  halo_rad_ar_oneshot_3rank_exact(const RadArgs*, RadStream);
 int  halo_rad_ar_gather_3rank       (const RadArgs*, RadStream);
 int  halo_rad_ar_oneshot_4rank_exact(const RadArgs*, RadStream);
+int  halo_rad_ar_oneshot_6rank_exact(const RadArgs*, RadStream);
 int  halo_rad_ar_oneshot_8rank_exact(const RadArgs*, RadStream);
 int  halo_rad_ar_twoshot_3rank_exact(const RadArgs*, RadStream);
 int  halo_rad_ar_twoshot_4rank_exact(const RadArgs*, RadStream);
+int  halo_rad_ar_twoshot_6rank_exact(const RadArgs*, RadStream);
 int  halo_rad_ar_twoshot_8rank_exact(const RadArgs*, RadStream);
 int  halo_rad_ar_twoshot_3rank_ti8  (const RadArgs*, RadStream);
 int  halo_rad_ar_twoshot_4rank_ti8  (const RadArgs*, RadStream);
@@ -2011,9 +2042,11 @@ int  halo_rad_ar_hc_write(const RadArgs*, RadStream);
 int  halo_rad_ar_wres_write(const RadArgs*, RadStream);
 int  halo_rad_ar_hc_wide_init(const RadParam*, int, int rank, int world, void** out);
 int  halo_rad_ar_hc_write_4rank(const RadArgs*, RadStream);
+int  halo_rad_ar_hc_write_6rank(const RadArgs*, RadStream);
 int  halo_rad_ar_gather_hc_write(const RadArgs*, RadStream);
 int64_t halo_rad_ar_gather_hc_write_scratch(const RadArgs*);
 int  halo_rad_ar_gather_hc_write_4rank(const RadArgs*, RadStream);
+int  halo_rad_ar_gather_hc_write_6rank(const RadArgs*, RadStream);
 int halo_rad_ar_rmsnorm_quant_i8   (const RadArgs*, RadStream);
 int halo_rad_ar_rmsnorm_quant_i8g(const RadArgs*, RadStream);
 int halo_rad_ar_rmsnorm_quant_i8_4rank(const RadArgs*, RadStream);
@@ -3524,6 +3557,15 @@ ROW_DEV("ar_twoshot_4rank_exact_lane", "all_reduce", "ar",
     "bf16 / fp16 / fp32 payload, fp32 accumulate in ascending rank order, bit-identical across ranks and to the wide row",
     R3DH_PRIO_AR_TWOSHOT + 1, cHaloArTsExact4Lane, ROW(tHaloArTs4Lane), nullptr, halo_rad_ar_init, halo_rad_ar_fini, halo_rad_ar_twoshot_4rank_exact, nullptr, nullptr, nullptr, nullptr),
 
+ROW_DEV("ar_twoshot_6rank_exact", "all_reduce", "ar",
+    D_4,
+    "exactly 6 ranks, all peer-accessible; messages above "
+  R3DH_XSTR(R3DH_AR_WIDE_ONESHOT_MAX_ELEMS) " elements, two hops; shards as even as the word count "
+  "allows (the first words % 6 take one more); shares the wide family's flag/seq/scratch set; in "
+  "place; cudagraph-safe",
+    "bf16 / fp16 / fp32 payload, fp32 accumulate in ascending rank order, bit-identical across ranks and to ar_oneshot_6rank_exact",
+    R3DH_PRIO_AR_TWOSHOT, cHaloArTsExact6, ROW(tHaloAr), nullptr, halo_rad_ar_init, halo_rad_ar_fini, halo_rad_ar_twoshot_6rank_exact, nullptr, nullptr, nullptr, nullptr),
+
 ROW_DEV("ar_twoshot_8rank_exact", "all_reduce", "ar",
     D_4,
     "exactly 8 ranks, all peer-accessible; messages above "
@@ -3543,6 +3585,12 @@ ROW_DEV("ar_gather_4rank", "all_gather", "ar",
     "exactly 4 ranks, all peer-accessible; y is [4 * numel] with rank r's input at r * numel; one scratch slot per (parity, source rank); shares the wide family's flag/seq/scratch set; cudagraph-safe",
     D_0,
     R3DH_PRIO_AR_ONESHOT, cHaloArGather4, ROW(tHaloAr), nullptr, halo_rad_ar_init, halo_rad_ar_fini, halo_rad_ar_gather_4rank, nullptr, nullptr, nullptr, nullptr),
+
+ROW_DEV("ar_gather_6rank", "all_gather", "ar",
+    "all-gather, one-shot push over P2P IPC scratch, per-block handshake",
+    "exactly 6 ranks, all peer-accessible; y is [6 * numel] with rank r's input at r * numel, or row-interleaved [rows][6][row] when `row` is given; shares the wide family's flag/seq/scratch set; cudagraph-safe",
+    D_0,
+    R3DH_PRIO_AR_ONESHOT, cHaloArGather6, ROW(tHaloAr), nullptr, halo_rad_ar_init, halo_rad_ar_fini, halo_rad_ar_gather_6rank, nullptr, nullptr, nullptr, nullptr),
 
 ROW_DEV("ar_gather_8rank", "all_gather", "ar",
     "all-gather, one-shot push over P2P IPC scratch, per-block handshake",
@@ -3593,6 +3641,12 @@ ROW_DEV("ar_oneshot_4rank_exact", "all_reduce", "ar",
     "exactly 4 ranks, all peer-accessible; one scratch slot per (parity, source rank); in place; cudagraph-safe",
     D_2,
     R3DH_PRIO_AR_ONESHOT, cHaloArExact4, ROW(tHaloAr), nullptr, halo_rad_ar_init, halo_rad_ar_fini, halo_rad_ar_oneshot_4rank_exact, nullptr, nullptr, nullptr, nullptr),
+
+ROW_DEV("ar_oneshot_6rank_exact", "all_reduce", "ar",
+    D_6,
+    "exactly 6 ranks, all peer-accessible; one scratch slot per (parity, source rank); in place; above " R3DH_XSTR(R3DH_AR_WIDE_ONESHOT_MAX_ELEMS) " elements ar_twoshot_6rank_exact outranks it; cudagraph-safe",
+    D_2,
+    R3DH_PRIO_AR_ONESHOT, cHaloArExact6, ROW(tHaloAr), nullptr, halo_rad_ar_init, halo_rad_ar_fini, halo_rad_ar_oneshot_6rank_exact, nullptr, nullptr, nullptr, nullptr),
 
 ROW_DEV("ar_oneshot_8rank_exact", "all_reduce", "ar",
     D_6,
@@ -3743,6 +3797,12 @@ ROW_DEV("ar_hc_write_4rank", "ar_hc_write", "norm",
     "bf16 throughout; the sum in fp32 in ascending rank order and rounded to bf16 exactly as the four-rank exact all-reduce stores it, and the write in hc_write's arithmetic over that bf16 value -- byte-identical to the pair it replaces",
     R3D_PRIO_ONLY, cHaloArHcWrite4, ROW(tHaloAr), nullptr, halo_rad_ar_hc_wide_init, halo_rad_ar_fini, halo_rad_ar_hc_write_4rank, nullptr, nullptr, nullptr, nullptr),
 
+ROW_DEV("ar_hc_write_6rank", "ar_hc_write", "norm",
+    "the six-rank exact all-reduce and the gated residual's write that follows it, in one kernel: h[s] += inj[s] * y over the reduced y",
+    "exactly 6 ranks, all peer-accessible; exact wire only; n a multiple of 8 and y unpitched, because y is the message and a block pushes it as 16B words; the stream pitch a multiple of 8; hc 2..8; cudagraph-safe",
+    "bf16 throughout; the sum in fp32 in ascending rank order and rounded to bf16 exactly as the six-rank exact all-reduce stores it, and the write in hc_write's arithmetic over that bf16 value -- byte-identical to the pair it replaces",
+    R3D_PRIO_ONLY, cHaloArHcWrite6, ROW(tHaloAr), nullptr, halo_rad_ar_hc_wide_init, halo_rad_ar_fini, halo_rad_ar_hc_write_6rank, nullptr, nullptr, nullptr, nullptr),
+
 ROW_DEV("ar_gather_hc_write", "ar_gather_hc_write", "norm",
     "moe_gather folded in front of ar_hc_write: each block sums its words' tokens back from the routed experts' rows, keeps the result as its message, and then reduces and writes exactly as ar_hc_write does",
     "exactly 2 ranks; n a multiple of 8, y unpitched and y_expert's pitch a multiple of 8, because both move as 16B words; top_k <= 64; the stream pitch a multiple of 8; hc 2..8; either wire, chosen by `wire` -- the rotated 6-bit payload additionally needs M*n to be a multiple of 64 and builds its slot table in LDS, widening the grid until a block's table fits",
@@ -3754,6 +3814,12 @@ ROW_DEV("ar_gather_hc_write_4rank", "ar_gather_hc_write", "norm",
     "exactly 4 ranks, all peer-accessible; exact wire only; n a multiple of 8, y unpitched and y_expert's pitch a multiple of 8, because both move as 16B words; top_k <= 64; the stream pitch a multiple of 8; hc 2..8; the wide one-shot's handshake and slots, on an instance keyed by its own M bound as ar_hc_write_4rank's is; the grid widened until a block's slot table fits in LDS, or the inverse table in the scratch where that would take more blocks than the reduction asks for; cudagraph-safe",
     "bf16 throughout; the gather's sums and narrows are moe_gather's (round-to-nearest-even, the shared arm's product rounded before the add), the sum in fp32 in ascending rank order and rounded to bf16 exactly as the four-rank exact all-reduce stores it, and the write in hc_write's arithmetic over that bf16 value -- byte-identical to the three kernels it replaces",
     R3D_PRIO_ONLY, cHaloArGatherHcWrite4, ROW(tHaloAr), nullptr, halo_rad_ar_hc_wide_init, halo_rad_ar_fini, halo_rad_ar_gather_hc_write_4rank, halo_rad_ar_gather_hc_write_scratch, nullptr, nullptr, nullptr, nullptr, r3d_fuse_ar_gather_hc_write),
+
+ROW_DEV("ar_gather_hc_write_6rank", "ar_gather_hc_write", "norm",
+    "moe_gather folded in front of the six-rank ar_hc_write: each block sums its words' tokens back from the routed experts' rows, keeps the result as its message and pushes it, and then reduces and writes exactly as ar_hc_write_6rank does",
+    "exactly 6 ranks, all peer-accessible; exact wire only; n a multiple of 8, y unpitched and y_expert's pitch a multiple of 8, because both move as 16B words; top_k <= 64; the stream pitch a multiple of 8; hc 2..8; cudagraph-safe",
+    "bf16 throughout; the gather's sums and narrows are moe_gather's (round-to-nearest-even, the shared arm's product rounded before the add), the sum in fp32 in ascending rank order and rounded to bf16 exactly as the six-rank exact all-reduce stores it, and the write in hc_write's arithmetic over that bf16 value -- byte-identical to the three kernels it replaces",
+    R3D_PRIO_ONLY, cHaloArGatherHcWrite6, ROW(tHaloAr), nullptr, halo_rad_ar_hc_wide_init, halo_rad_ar_fini, halo_rad_ar_gather_hc_write_6rank, halo_rad_ar_gather_hc_write_scratch, nullptr, nullptr, nullptr, nullptr, r3d_fuse_ar_gather_hc_write),
 
 /* ------------------------------------------------------------------ r3d_inkling.hip
  *
@@ -3931,14 +3997,14 @@ ROW_DEV_NOTUNE("moe_mxfp8_relu2_fp8", "moe_gemm_q_relu2_fp8", "moe",
 ROW_DEV_NOTUNE("r3d_gemm_nt_ggml_qk256_wmma", "gemm_nt_ggml", "gemm",
     "RDNA3 wmma_i8 verify/prefill GEMM over 256-value integer & I-quant GGUF block formats",
     "M >= 4, any N, K a multiple of 256",
-    "bf16 a and y; q2_K..q6_K, iq4_xs, iq2_*, iq3_*, iq1_s blocks (Q8_1 wmma_i8)",
-    60, cR3dGgWmma256, r3d_rad_gemm_nt_ggml_wmma, nullptr,
+    "bf16 a and y; q2_K..q6_K, iq4_xs, iq2_*, iq3_*, iq1_s/m blocks (single-pass Q8_1 + wmma_i8)",
+    60, cR3dGgWmma256, r3d_rad_gemm_nt_ggml_wmma, r3d_rad_gemm_nt_ggml_wmma_scratch,
     r3d_ggml_layout, r3d_ggml_relayout, r3d_shape_gemm_nt_ggml, r3d_ggml_unrelayout),
 ROW_DEV_NOTUNE("r3d_gemm_nt_ggml_qk32_wmma", "gemm_nt_ggml", "gemm",
     "RDNA3 wmma_i8 verify/prefill GEMM over 32-value integer-code GGUF block formats",
     "M >= 4, any N, K a multiple of 32",
-    "bf16 a and y; q4_0, q4_1, q5_0, q5_1, q8_0, iq4_nl blocks (Q8_1 wmma_i8)",
-    60, cR3dGgWmma32, r3d_rad_gemm_nt_ggml_wmma, nullptr,
+    "bf16 a and y; q4_0, q4_1, q5_0, q5_1, q8_0, iq4_nl blocks (single-pass Q8_1 + wmma_i8)",
+    60, cR3dGgWmma32, r3d_rad_gemm_nt_ggml_wmma, r3d_rad_gemm_nt_ggml_wmma_scratch,
     r3d_ggml_layout, r3d_ggml_relayout, r3d_shape_gemm_nt_ggml, r3d_ggml_unrelayout),
 ROW_DEV_NOTUNE("r3d_gemm_nt_ggml_q80_dpp", "gemm_nt_ggml", "gemm",
     "RDNA3 0-LDS Wave32 DPP decode GEMV over Q8_0 GGUF blocks",
@@ -3949,14 +4015,14 @@ ROW_DEV_NOTUNE("r3d_gemm_nt_ggml_q80_dpp", "gemm_nt_ggml", "gemm",
 ROW_DEV_NOTUNE("r3d_logits_gemm_ggml_qk256_wmma", "logits_gemm_ggml", "vocab",
     "RDNA3 wmma_i8 verify/prefill logits GEMM over 256-value integer & I-quant GGUF blocks",
     "M >= 4, any n_vocab, n_embd a multiple of 256",
-    "bf16 x, f32 logits; q2_K..q6_K, iq4_xs, iq2_*, iq3_*, iq1_s blocks",
-    60, cR3dGgLogitsWmma256, r3d_rad_logits_gemm_ggml_wmma, nullptr,
+    "bf16 x, f32 logits; q2_K..q6_K, iq4_xs, iq2_*, iq3_*, iq1_s/m blocks",
+    60, cR3dGgLogitsWmma256, r3d_rad_logits_gemm_ggml_wmma, r3d_rad_logits_gemm_ggml_wmma_scratch,
     r3d_ggml_layout, r3d_ggml_relayout, r3d_shape_logits_gemm_ggml, r3d_ggml_unrelayout),
 ROW_DEV_NOTUNE("r3d_logits_gemm_ggml_qk32_wmma", "logits_gemm_ggml", "vocab",
     "RDNA3 wmma_i8 verify/prefill logits GEMM over 32-value integer-code GGUF blocks",
     "M >= 4, any n_vocab, n_embd a multiple of 32",
     "bf16 x, f32 logits; q4_0, q4_1, q5_0, q5_1, q8_0, iq4_nl blocks",
-    60, cR3dGgLogitsWmma32, r3d_rad_logits_gemm_ggml_wmma, nullptr,
+    60, cR3dGgLogitsWmma32, r3d_rad_logits_gemm_ggml_wmma, r3d_rad_logits_gemm_ggml_wmma_scratch,
     r3d_ggml_layout, r3d_ggml_relayout, r3d_shape_logits_gemm_ggml, r3d_ggml_unrelayout),
 ROW_DEV_NOTUNE("r3d_logits_gemm_ggml_q80_dpp", "logits_gemm_ggml", "vocab",
     "RDNA3 0-LDS Wave32 DPP decode logits GEMV over Q8_0 GGUF blocks",
@@ -3967,14 +4033,14 @@ ROW_DEV_NOTUNE("r3d_logits_gemm_ggml_q80_dpp", "logits_gemm_ggml", "vocab",
 ROW_DEV_NOTUNE("r3d_moe_gemm_ggml_qk256_wmma", "moe_gemm_ggml", "moe",
     "RDNA3 wmma_i8 64x64 prefill MoE GEMM over 256-value integer & I-quant GGUF blocks",
     "M >= 17, any N, K a multiple of 256, up to 4096 experts",
-    "bf16 a and y; q2_K..q6_K, iq4_xs, iq2_*, iq3_*, iq1_s experts, i32 routing",
-    60, cR3dGgMoeWmma256, r3d_rad_moe_gemm_ggml_wmma, nullptr,
+    "bf16 a and y; q2_K..q6_K, iq4_xs, iq2_*, iq3_*, iq1_s/m experts, i32 routing",
+    60, cR3dGgMoeWmma256, r3d_rad_moe_gemm_ggml_wmma, r3d_rad_moe_gemm_ggml_wmma_scratch,
     r3d_ggml_layout, r3d_ggml_relayout, r3d_shape_moe_gemm_ggml, r3d_ggml_unrelayout),
 ROW_DEV_NOTUNE("r3d_moe_gemm_ggml_qk32_wmma", "moe_gemm_ggml", "moe",
     "RDNA3 wmma_i8 64x64 prefill MoE GEMM over 32-value integer-code GGUF block formats",
     "M >= 17, any N, K a multiple of 32, up to 4096 experts",
     "bf16 a and y; q4_0, q4_1, q5_0, q5_1, q8_0, iq4_nl experts, i32 routing",
-    60, cR3dGgMoeWmma32, r3d_rad_moe_gemm_ggml_wmma, nullptr,
+    60, cR3dGgMoeWmma32, r3d_rad_moe_gemm_ggml_wmma, r3d_rad_moe_gemm_ggml_wmma_scratch,
     r3d_ggml_layout, r3d_ggml_relayout, r3d_shape_moe_gemm_ggml, r3d_ggml_unrelayout),
 #endif
 };
@@ -4147,6 +4213,7 @@ extern "C" int rad_kernel_collective(int i) {
         halo_rad_ar_oneshot_4rank_exact, halo_rad_ar_twoshot_4rank_exact,
         halo_rad_ar_twoshot_4rank_ti8, halo_rad_ar_gather_4rank,
         halo_rad_ar_hc_write_4rank, halo_rad_ar_gather_hc_write_4rank,
+        halo_rad_ar_hc_write_6rank, halo_rad_ar_gather_hc_write_6rank,
         halo_rad_ar_rmsnorm_quant_i8_4rank,
     };
     for (RadLaunchFn f : kReleasing)

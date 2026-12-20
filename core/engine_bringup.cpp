@@ -22,6 +22,7 @@
 #include "format/tunecache.h"
 #include "build/rad_build.h"
 #include "device/device.h"
+#include "device/split_gpu_guard.h"
 #include "device/aql.h"
 #include "device/directio.h"
 #include "device/kfd_guard.h"
@@ -381,11 +382,24 @@ bool lockable_room(int64_t need, int64_t still, int64_t margin, bool mlocks,
     }
     struct rlimit rl {};
     if (mlocks && !((caps >> 14) & 1) && ::getrlimit(RLIMIT_MEMLOCK, &rl) == 0 &&
-        rl.rlim_cur != RLIM_INFINITY && (int64_t)rl.rlim_cur < locked_kb * 1024 + need) {
-        *why = fmt("RLIMIT_MEMLOCK allows %s locked and the copy locks %s (Docker: --ulimit "
-                   "memlock=-1; systemd: LimitMEMLOCK=infinity)", humanb((int64_t)rl.rlim_cur).c_str(),
-                   humanb(need).c_str());
-        return false;
+        rl.rlim_cur != RLIM_INFINITY) {
+        const int64_t avail_b = meminfo_bytes("MemAvailable");
+        const int64_t total_b = meminfo_bytes("MemTotal");
+        const uint64_t rlim_rem = ((uint64_t)rl.rlim_cur > (uint64_t)(locked_kb * 1024))
+                                      ? ((uint64_t)rl.rlim_cur - (uint64_t)(locked_kb * 1024))
+                                      : 0ull;
+        const uint64_t safe_budget = (avail_b >= 0 && total_b > 0)
+            ? rad::split_gpu::compute_mlock_budget((uint64_t)rl.rlim_cur,
+                                                   (uint64_t)(locked_kb * 1024),
+                                                   (uint64_t)avail_b, (uint64_t)total_b)
+            : rlim_rem;
+        if ((uint64_t)need > rlim_rem || (avail_b >= 0 && total_b > 0 && (uint64_t)need > safe_budget &&
+            avail_b - still - margin < need)) {
+            *why = fmt("RLIMIT_MEMLOCK allows %s locked and the copy locks %s (Docker: --ulimit "
+                       "memlock=-1; systemd: LimitMEMLOCK=infinity)",
+                       humanb((int64_t)rl.rlim_cur).c_str(), humanb(need).c_str());
+            return false;
+        }
     }
     if (const int64_t avail = meminfo_bytes("MemAvailable");
         avail >= 0 && avail - still - margin < need) {

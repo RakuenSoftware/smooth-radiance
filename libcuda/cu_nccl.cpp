@@ -1,0 +1,209 @@
+// SPDX-License-Identifier: Apache-2.0
+/* cu_nccl.cpp -- Runtime dlopen("libnccl.so.2") bridge with per-tp_group rendezvous. */
+#include "cu_nccl.h"
+
+#include <condition_variable>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <dlfcn.h>
+#include <map>
+#include <memory>
+#include <mutex>
+
+namespace {
+
+/* ABI-stable NCCL 2.x definitions (no compile-time nccl.h required). */
+using ncclComm_t = void*;
+enum ncclResult_t : int { ncclSuccess = 0 };
+enum ncclDataType_t : int {
+    ncclInt8     = 0,
+    ncclUint8    = 1,
+    ncclFloat16  = 6,
+    ncclFloat32  = 7,
+    ncclBfloat16 = 9,
+};
+enum ncclRedOp_t : int { ncclSum = 0 };
+
+struct ncclUniqueId {
+    char internal[128];
+};
+
+using FnGetUniqueId  = ncclResult_t (*)(ncclUniqueId*);
+using FnCommInitRank = ncclResult_t (*)(ncclComm_t*, int, ncclUniqueId, int);
+using FnCommDestroy  = ncclResult_t (*)(ncclComm_t);
+using FnAllReduce    = ncclResult_t (*)(const void*, void*, size_t, ncclDataType_t, ncclRedOp_t,
+                                        ncclComm_t, cudaStream_t);
+using FnAllGather    = ncclResult_t (*)(const void*, void*, size_t, ncclDataType_t,
+                                        ncclComm_t, cudaStream_t);
+
+struct NcclLib {
+    void*          handle       = nullptr;
+    FnGetUniqueId  get_uid      = nullptr;
+    FnCommInitRank comm_init    = nullptr;
+    FnCommDestroy  comm_destroy = nullptr;
+    FnAllReduce    all_reduce   = nullptr;
+    FnAllGather    all_gather   = nullptr;
+    bool           ok           = false;
+
+    NcclLib() {
+        const char* env = std::getenv("RADIANCE_CUDA_NCCL");
+        if (env && env[0] == '0' && env[1] == '\0') return;
+        handle = dlopen("libnccl.so.2", RTLD_LAZY | RTLD_LOCAL);
+        if (!handle) handle = dlopen("libnccl.so", RTLD_LAZY | RTLD_LOCAL);
+        if (!handle) return;
+        get_uid      = reinterpret_cast<FnGetUniqueId>(dlsym(handle, "ncclGetUniqueId"));
+        comm_init    = reinterpret_cast<FnCommInitRank>(dlsym(handle, "ncclCommInitRank"));
+        comm_destroy = reinterpret_cast<FnCommDestroy>(dlsym(handle, "ncclCommDestroy"));
+        all_reduce   = reinterpret_cast<FnAllReduce>(dlsym(handle, "ncclAllReduce"));
+        all_gather   = reinterpret_cast<FnAllGather>(dlsym(handle, "ncclAllGather"));
+        ok = get_uid && comm_init && comm_destroy && all_reduce && all_gather;
+        if (!ok) {
+            dlclose(handle);
+            handle = nullptr;
+        }
+    }
+};
+
+const NcclLib& nccl_lib() {
+    static const NcclLib lib;
+    return lib;
+}
+
+struct NcclGroupRv {
+    std::mutex              mu;
+    std::condition_variable cv;
+    ncclUniqueId            uid{};
+    bool                    uid_ready = false;
+    bool                    failed    = false;
+    int                     arrived   = 0;
+    int                     epoch     = 0;
+};
+
+std::mutex g_nccl_mu;
+std::map<std::pair<long long, int>, std::unique_ptr<NcclGroupRv>> g_nccl_rvs;
+
+NcclGroupRv& group_rv(long long tp_group, int world) {
+    std::lock_guard<std::mutex> lk(g_nccl_mu);
+    auto& p = g_nccl_rvs[{ tp_group, world }];
+    if (!p) p.reset(new NcclGroupRv());
+    return *p;
+}
+
+bool stream_capturing(cudaStream_t stream) {
+    cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &st) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return true;
+    }
+    return st != cudaStreamCaptureStatusNone;
+}
+
+}  // namespace
+
+struct CuNcclComm {
+    ncclComm_t comm  = nullptr;
+    int        rank  = 0;
+    int        world = 0;
+    int        dev   = 0;
+};
+
+bool cu_nccl_available(void) { return nccl_lib().ok; }
+
+bool cu_nccl_ar_enabled(void) {
+    if (!nccl_lib().ok) return false;
+    const char* env = std::getenv("RADIANCE_CUDA_NCCL");
+    return env && env[0] == '1' && env[1] == '\0';
+}
+
+CuNcclComm* cu_nccl_comm_acquire(long long tp_group, int rank, int world, int dev) {
+    const NcclLib& lib = nccl_lib();
+    if (!lib.ok || world < 2 || rank < 0 || rank >= world) return nullptr;
+
+    /* Exchange ncclUniqueId across ranks of this tp_group (only when all ranks have distinct
+     * physical devices — NCCL rejects duplicate device ordinals in one communicator). */
+    NcclGroupRv& rv = group_rv(tp_group, world);
+    ncclUniqueId uid{};
+    {
+        std::unique_lock<std::mutex> lk(rv.mu);
+        const int ep = rv.epoch;
+        if (rank == 0) {
+            rv.failed = (lib.get_uid(&rv.uid) != ncclSuccess);
+            rv.uid_ready = true;
+            rv.cv.notify_all();
+        } else {
+            rv.cv.wait(lk, [&] { return rv.uid_ready || rv.epoch != ep; });
+        }
+        const bool bad = rv.failed;
+        uid = rv.uid;
+        if (++rv.arrived == world) {
+            rv.arrived = 0;
+            rv.uid_ready = false;
+            rv.failed = false;
+            rv.epoch++;
+            rv.cv.notify_all();
+        } else {
+            rv.cv.wait(lk, [&] { return rv.epoch != ep; });
+        }
+        if (bad) return nullptr;
+    }
+
+    int prev = -1;
+    (void)cudaGetDevice(&prev);
+    if (cudaSetDevice(dev) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return nullptr;
+    }
+    ncclComm_t comm = nullptr;
+    const ncclResult_t rc = lib.comm_init(&comm, world, uid, rank);
+    if (prev >= 0 && prev != dev) (void)cudaSetDevice(prev);
+    if (rc != ncclSuccess || !comm) return nullptr;
+
+    auto* out = new (std::nothrow) CuNcclComm{ comm, rank, world, dev };
+    if (!out) {
+        (void)lib.comm_destroy(comm);
+        return nullptr;
+    }
+    return out;
+}
+
+void cu_nccl_comm_release(CuNcclComm* comm) {
+    if (!comm) return;
+    if (comm->comm && nccl_lib().ok) {
+        int prev = -1;
+        (void)cudaGetDevice(&prev);
+        (void)cudaSetDevice(comm->dev);
+        (void)nccl_lib().comm_destroy(comm->comm);
+        if (prev >= 0 && prev != comm->dev) (void)cudaSetDevice(prev);
+    }
+    delete comm;
+}
+
+void cu_nccl_shutdown(void) {
+    std::lock_guard<std::mutex> lk(g_nccl_mu);
+    g_nccl_rvs.clear();
+}
+
+int cu_nccl_all_gather_bytes(CuNcclComm* comm, const void* sendbuf, void* recvbuf,
+                             size_t send_bytes, cudaStream_t stream) {
+    const NcclLib& lib = nccl_lib();
+    if (!comm || !comm->comm || !lib.ok || stream_capturing(stream)) return -1;
+    return lib.all_gather(sendbuf, recvbuf, send_bytes, ncclUint8, comm->comm, stream) ==
+                   ncclSuccess
+               ? 0
+               : -1;
+}
+
+int cu_nccl_all_reduce_sum(CuNcclComm* comm, const void* sendbuf, void* recvbuf,
+                           size_t numel, int dtype, cudaStream_t stream) {
+    const NcclLib& lib = nccl_lib();
+    if (!comm || !comm->comm || !lib.ok || stream_capturing(stream)) return -1;
+    ncclDataType_t nt = ncclBfloat16;
+    if (dtype == 0) nt = ncclBfloat16;
+    else if (dtype == 1) nt = ncclFloat16;
+    else if (dtype == 2) nt = ncclFloat32;
+    else return -1;
+    return lib.all_reduce(sendbuf, recvbuf, numel, nt, ncclSum, comm->comm, stream) == ncclSuccess
+               ? 0
+               : -1;
+}

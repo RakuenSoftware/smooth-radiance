@@ -166,12 +166,94 @@ __device__ __forceinline__ void cu_gg_load_quant_a64(
     }
 }
 
+/* Single-pass BF16 -> RadGgmlQ8_1 activation quantizer (4 threads per 32-elem slab, 64 slabs per
+ * 256-thread block). Runs once per GEMM into scratch so all N/128 output tile blocks read
+ * pre-quantized RadGgmlQ8_1 from L2 instead of re-quantizing A 32-64x redundantly. */
+__global__ void __launch_bounds__(256)
+cu_gg_quant_a_q8_kernel(const uint16_t* __restrict__ a, int64_t a_ld, int64_t a_rows,
+                        int n_units, RadGgmlQ8_1* __restrict__ a_q8) {
+    const int64_t slab_idx = ((int64_t)blockIdx.x * 64) + ((int64_t)threadIdx.x >> 2);
+    const int64_t total_slabs = a_rows * (int64_t)n_units;
+    if (slab_idx >= total_slabs) return;
+
+    const int lane4 = (int)threadIdx.x & 3;
+    const int64_t row = slab_idx / n_units;
+    const int u = (int)(slab_idx % n_units);
+
+    const uint16_t* ap = a + row * a_ld + (int64_t)u * 32 + lane4 * 8;
+    float xv[8];
+    if (((uintptr_t)ap & 15u) == 0u) {
+        const uint4 raw = *(const uint4*)ap;
+        const uint32_t w[4] = { raw.x, raw.y, raw.z, raw.w };
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            xv[2 * i + 0] = cu_gg_bf2f((uint16_t)(w[i] & 0xFFFFu));
+            xv[2 * i + 1] = cu_gg_bf2f((uint16_t)(w[i] >> 16));
+        }
+    } else {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) xv[i] = cu_gg_bf2f(ap[i]);
+    }
+
+    float amax = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) amax = fmaxf(amax, fabsf(xv[i]));
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+
+    const float d  = amax * (1.0f / 127.0f);
+    const float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+
+    int qv[8];
+    int32_t sum = 0;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        int qi = __float2int_rn(xv[i] * id);
+        if (qi > 127) qi = 127;
+        if (qi < -127) qi = -127;
+        qv[i] = qi;
+        sum += qi;
+    }
+
+    RadGgmlQ8_1* dst = a_q8 + slab_idx;
+    dst->q[2 * lane4 + 0] = rad_ggml_pack_i8x4(qv[0], qv[1], qv[2], qv[3]);
+    dst->q[2 * lane4 + 1] = rad_ggml_pack_i8x4(qv[4], qv[5], qv[6], qv[7]);
+
+    const int32_t half_sum = sum + __shfl_xor_sync(0xFFFFFFFFu, sum, 1);
+    if (lane4 == 0) {
+        dst->d  = d;
+        dst->s0 = d * (float)half_sum;
+    } else if (lane4 == 2) {
+        dst->s1 = d * (float)half_sum;
+    }
+}
+
+/* Coalesced 4-thread-per-row load of pre-quantized RadGgmlQ8_1 (44 bytes = 11 dwords) from L2. */
+__device__ __forceinline__ void cu_gg_load_prequant_a64(
+    const RadGgmlQ8_1* __restrict__ a_q8, int n_units, int u,
+    const int64_t* __restrict__ smem_arow, int row_base,
+    RadGgmlQ8_1* __restrict__ smem_a, int tid) {
+    const int row   = row_base + (tid >> 2);
+    const int lane4 = tid & 3;
+    const int64_t ar = smem_arow[row];
+    uint32_t* dst = reinterpret_cast<uint32_t*>(&smem_a[row]);
+    if (ar >= 0) {
+        const uint32_t* src = reinterpret_cast<const uint32_t*>(a_q8 + ar * (int64_t)n_units + u);
+        #pragma unroll
+        for (int i = lane4; i < 11; i += 4) dst[i] = src[i];
+    } else {
+        #pragma unroll
+        for (int i = lane4; i < 11; i += 4) dst[i] = 0u;
+    }
+}
+
 /* 128x128 output tile per 256-thread block (8 warps arranged 2x4, each warp owns 64x32 = 4x4
  * m16n8 tiles), stepping K by 64 (2x 32-element slabs per barrier) so all 256 threads stay active
- * during both coalesced A quantization and weight unpacking. */
+ * during both coalesced A loading/quantization and weight unpacking. */
 template <int T, bool OUT_F32, bool MOE>
 __global__ void __launch_bounds__(256, 2)
-cu_gg_mma_i8_kernel(const uint16_t* __restrict__ a, int64_t a_ld, int64_t a_rows,
+cu_gg_mma_i8_kernel(const uint16_t* __restrict__ a, const RadGgmlQ8_1* __restrict__ a_q8,
+                    int64_t a_ld, int64_t a_rows,
                     const uint8_t* __restrict__ w_base, const uint8_t* const* __restrict__ wtab,
                     size_t rb, size_t w_es,
                     const int32_t* __restrict__ sorted_tok,
@@ -243,12 +325,21 @@ cu_gg_mma_i8_kernel(const uint16_t* __restrict__ a, int64_t a_ld, int64_t a_rows
         for (int u = 0; u < n_units; u += 2) {
             const int nu = (u + 1 < n_units) ? 2 : 1;
 
-            /* Coalesced BF16 -> Q8_1 quantization of 128 rows x nu slabs (all 256 threads). */
-            cu_gg_load_quant_a64(a, a_ld, (int64_t)u * 32, smem_arow, 0,  smem_a[0], tid);
-            cu_gg_load_quant_a64(a, a_ld, (int64_t)u * 32, smem_arow, 64, smem_a[0], tid);
-            if (nu == 2) {
-                cu_gg_load_quant_a64(a, a_ld, (int64_t)(u + 1) * 32, smem_arow, 0,  smem_a[1], tid);
-                cu_gg_load_quant_a64(a, a_ld, (int64_t)(u + 1) * 32, smem_arow, 64, smem_a[1], tid);
+            /* Load pre-quantized Q8_1 from L2 scratch (fast path) or quantize BF16 in-kernel. */
+            if (a_q8) {
+                cu_gg_load_prequant_a64(a_q8, n_units, u, smem_arow, 0,  smem_a[0], tid);
+                cu_gg_load_prequant_a64(a_q8, n_units, u, smem_arow, 64, smem_a[0], tid);
+                if (nu == 2) {
+                    cu_gg_load_prequant_a64(a_q8, n_units, u + 1, smem_arow, 0,  smem_a[1], tid);
+                    cu_gg_load_prequant_a64(a_q8, n_units, u + 1, smem_arow, 64, smem_a[1], tid);
+                }
+            } else {
+                cu_gg_load_quant_a64(a, a_ld, (int64_t)u * 32, smem_arow, 0,  smem_a[0], tid);
+                cu_gg_load_quant_a64(a, a_ld, (int64_t)u * 32, smem_arow, 64, smem_a[0], tid);
+                if (nu == 2) {
+                    cu_gg_load_quant_a64(a, a_ld, (int64_t)(u + 1) * 32, smem_arow, 0,  smem_a[1], tid);
+                    cu_gg_load_quant_a64(a, a_ld, (int64_t)(u + 1) * 32, smem_arow, 64, smem_a[1], tid);
+                }
             }
 
             /* Unpack 128 weight rows x nu slabs in parallel (warps 0..3 -> slab 0, warps 4..7 ->
@@ -385,7 +476,8 @@ __device__ __forceinline__ float cu_gg_dot_w32_a32(const RadGgmlW32Q8& w, const 
 
 template <int T, bool OUT_F32, bool MOE>
 __global__ void __launch_bounds__(256)
-cu_gg_tiled_dp4a_kernel(const uint16_t* __restrict__ a, int64_t a_ld, int64_t a_rows,
+cu_gg_tiled_dp4a_kernel(const uint16_t* __restrict__ a, const RadGgmlQ8_1* __restrict__ a_q8,
+                        int64_t a_ld, int64_t a_rows,
                         const uint8_t* __restrict__ w_base, const uint8_t* const* __restrict__ wtab,
                         size_t rb, size_t w_es,
                         const int32_t* __restrict__ sorted_tok,
@@ -450,11 +542,15 @@ cu_gg_tiled_dp4a_kernel(const uint16_t* __restrict__ a, int64_t a_ld, int64_t a_
             if (tid < 64) {
                 const int64_t ar = smem_arow[tid];
                 if (ar >= 0) {
-                    const uint16_t* ap = a + ar * a_ld + (int64_t)u * 32;
-                    float xv[32];
-                    #pragma unroll
-                    for (int k = 0; k < 32; ++k) xv[k] = cu_gg_bf2f(ap[k]);
-                    rad_ggml_quantize_q8_1(xv, &smem_a[tid]);
+                    if (a_q8) {
+                        smem_a[tid] = a_q8[ar * (int64_t)n_units + u];
+                    } else {
+                        const uint16_t* ap = a + ar * a_ld + (int64_t)u * 32;
+                        float xv[32];
+                        #pragma unroll
+                        for (int k = 0; k < 32; ++k) xv[k] = cu_gg_bf2f(ap[k]);
+                        rad_ggml_quantize_q8_1(xv, &smem_a[tid]);
+                    }
                 } else {
                     RadGgmlQ8_1 z{};
                     smem_a[tid] = z;
@@ -545,7 +641,7 @@ int cu_gg_resolve(const RadArgs* a, const RadTensor& w, int64_t K, int* ty_out, 
 
 template <int T, bool OUT_F32, bool MOE>
 void cu_gg_launch_one(bool use_tc, cudaStream_t stream,
-                      const uint16_t* a, int64_t a_ld, int64_t a_rows,
+                      const uint16_t* a, const RadGgmlQ8_1* a_q8, int64_t a_ld, int64_t a_rows,
                       const uint8_t* w_base, const uint8_t* const* wtab,
                       size_t rb, size_t w_es,
                       const int32_t* sorted_tok, const int32_t* expert_off,
@@ -556,20 +652,27 @@ void cu_gg_launch_one(bool use_tc, cudaStream_t stream,
         const dim3 grid((unsigned)((N + 127) / 128),
                         MOE ? (unsigned)n_expert : (unsigned)((M + 127) / 128), 1u);
         cu_gg_mma_i8_kernel<T, OUT_F32, MOE><<<grid, 256, 0, stream>>>(
-            a, a_ld, a_rows, w_base, wtab, rb, w_es, sorted_tok, expert_off, top_k, sorted_a,
+            a, a_q8, a_ld, a_rows, w_base, wtab, rb, w_es, sorted_tok, expert_off, top_k, sorted_a,
             y, y_ld, M, N, K);
     } else {
         const dim3 grid((unsigned)((N + 63) / 64),
                         MOE ? (unsigned)n_expert : (unsigned)((M + 63) / 64), 1u);
         cu_gg_tiled_dp4a_kernel<T, OUT_F32, MOE><<<grid, 256, 0, stream>>>(
-            a, a_ld, a_rows, w_base, wtab, rb, w_es, sorted_tok, expert_off, top_k, sorted_a,
+            a, a_q8, a_ld, a_rows, w_base, wtab, rb, w_es, sorted_tok, expert_off, top_k, sorted_a,
             y, y_ld, M, N, K);
     }
 }
 
+int64_t cu_gg_q8_scratch_bytes(int64_t a_rows, int64_t K) {
+    if (a_rows <= 0 || K <= 0 || (K & 31) != 0) return 0;
+    const int64_t raw = a_rows * (K >> 5) * (int64_t)sizeof(RadGgmlQ8_1);
+    return (raw + 255) & ~255ll;
+}
+
 template <bool OUT_F32, bool MOE>
 int cu_gg_dispatch(int ty, cudaStream_t stream,
-                   const uint16_t* a, int64_t a_ld, int64_t a_rows,
+                   const uint16_t* a, void* scratch, int64_t scratch_bytes,
+                   int64_t a_ld, int64_t a_rows,
                    const uint8_t* w_base, const uint8_t* const* wtab,
                    size_t rb, size_t w_es,
                    const int32_t* sorted_tok, const int32_t* expert_off,
@@ -577,9 +680,19 @@ int cu_gg_dispatch(int ty, cudaStream_t stream,
                    void* y, int64_t y_ld,
                    int M, int N, int K, int n_expert) {
     const bool use_tc = cu_gg_has_tensor_cores();
+    const RadGgmlQ8_1* a_q8 = nullptr;
+    const int64_t need = cu_gg_q8_scratch_bytes(a_rows, K);
+    if (scratch && scratch_bytes >= need && need > 0 && (MOE || N > 128)) {
+        const int n_units = K >> 5;
+        const int64_t total_slabs = a_rows * (int64_t)n_units;
+        const unsigned qgrid = (unsigned)((total_slabs + 63) / 64);
+        auto* qbuf = reinterpret_cast<RadGgmlQ8_1*>(scratch);
+        cu_gg_quant_a_q8_kernel<<<qgrid, 256, 0, stream>>>(a, a_ld, a_rows, n_units, qbuf);
+        a_q8 = qbuf;
+    }
 #define CU_GG_CASE(ENUM) \
     case ENUM: \
-        cu_gg_launch_one<ENUM, OUT_F32, MOE>(use_tc, stream, a, a_ld, a_rows, w_base, wtab, \
+        cu_gg_launch_one<ENUM, OUT_F32, MOE>(use_tc, stream, a, a_q8, a_ld, a_rows, w_base, wtab, \
             rb, w_es, sorted_tok, expert_off, top_k, sorted_a, y, y_ld, M, N, K, n_expert); \
         return RAD_OK;
     switch (ty) {
@@ -631,15 +744,38 @@ int cu_gg_gemm_impl(const RadArgs* a, RadStream s, const char* nk, const char* k
 
     if (out_f32) {
         return cu_gg_dispatch<true, false>(ty, stream,
-            (const uint16_t*)A.data, a_ld, M, (const uint8_t*)W.data, nullptr, rb, 0,
+            (const uint16_t*)A.data, a->scratch, a->scratch_bytes, a_ld, M,
+            (const uint8_t*)W.data, nullptr, rb, 0,
             nullptr, nullptr, 1, 0, Y.data, y_ld, (int)M, (int)N, (int)K, 1);
     }
     return cu_gg_dispatch<false, false>(ty, stream,
-        (const uint16_t*)A.data, a_ld, M, (const uint8_t*)W.data, nullptr, rb, 0,
+        (const uint16_t*)A.data, a->scratch, a->scratch_bytes, a_ld, M,
+        (const uint8_t*)W.data, nullptr, rb, 0,
         nullptr, nullptr, 1, 0, Y.data, y_ld, (int)M, (int)N, (int)K, 1);
 }
 
 }  // namespace
+
+extern "C" int64_t cu_rad_gemm_nt_ggml_mma_scratch(const RadArgs* a) {
+    if (!a || a->n_t < 1) return 0;
+    const int64_t K = rad_param_geti(a->p, a->n_p, "K", a->t[0].rank >= 2 ? a->t[0].shape[1] : 0);
+    const int64_t M = a->t[0].rank >= 2 ? a->t[0].shape[0] : rad_param_geti(a->p, a->n_p, "M", 0);
+    return cu_gg_q8_scratch_bytes(M, K);
+}
+
+extern "C" int64_t cu_rad_logits_gemm_ggml_mma_scratch(const RadArgs* a) {
+    if (!a || a->n_t < 1) return 0;
+    const int64_t K = rad_param_geti(a->p, a->n_p, "n_embd", a->t[0].rank >= 2 ? a->t[0].shape[1] : 0);
+    const int64_t M = a->t[0].rank >= 2 ? a->t[0].shape[0] : rad_param_geti(a->p, a->n_p, "M", 0);
+    return cu_gg_q8_scratch_bytes(M, K);
+}
+
+extern "C" int64_t cu_rad_moe_gemm_ggml_mma_scratch(const RadArgs* a) {
+    if (!a || a->n_t < 1) return 0;
+    const int64_t K = rad_param_geti(a->p, a->n_p, "K", a->t[0].rank >= 2 ? a->t[0].shape[1] : 0);
+    const int64_t rows = a->t[0].rank >= 2 ? a->t[0].shape[0] : rad_param_geti(a->p, a->n_p, "M", 0);
+    return cu_gg_q8_scratch_bytes(rows, K);
+}
 
 extern "C" int cu_rad_gemm_nt_ggml_mma(const RadArgs* a, RadStream s) {
     return cu_gg_gemm_impl(a, s, "N", "K", false);
@@ -681,7 +817,8 @@ extern "C" int cu_rad_moe_gemm_ggml_mma(const RadArgs* a, RadStream s) {
     const cudaStream_t stream = (cudaStream_t)s;
 
     return cu_gg_dispatch<false, true>(ty, stream,
-        (const uint16_t*)A.data, a_ld, A.shape[0], w_base, wtab, rb, w_es,
+        (const uint16_t*)A.data, a->scratch, a->scratch_bytes, a_ld, A.shape[0],
+        w_base, wtab, rb, w_es,
         (const int32_t*)sorted.data, (const int32_t*)off.data, (int)top_k, sorted_a,
         Y.data, y_ld, (int)T, (int)N, (int)K, (int)ne);
 }

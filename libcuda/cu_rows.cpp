@@ -13,6 +13,9 @@
 #include "rad_row_macros.h"
 
 #include <cuda_runtime_api.h>
+#include <cstring>
+#include <string>
+#include <vector>
 
 #ifndef CU_BUILD_TARGETS
 #  define CU_BUILD_TARGETS "sm_60 sm_61 sm_75 sm_80 sm_86 sm_89 sm_120"
@@ -140,6 +143,43 @@ static const RadConstraint cMoeGemmMxfp4a8[] = {
 static const RadConstraint cRouterGemmTopkScatter[] = {
     C_IN("dtype", "bf16"), C_GE("M", 1), C_LE("M", 64), C_GE("K", 1),
     C_GE("n_expert", 1), C_LE("n_expert", 512), C_GE("top_k", 1), C_LE("top_k", 32),
+};
+
+/* Native multi-GPU collectives (P2P rows; _host twins flip device.p2p 1 -> 0 automatically). */
+static const RadConstraint cCuAllReduceExact[] = {
+    C_GE("world_size", 2), C_LE("world_size", 8), C_GE("numel", 1),
+    C_IN("dtype", "bf16 f16 f32"), C_EQ("exact", 1), C_EQ(RAD_FACT_P2P, 1),
+};
+static const RadConstraint cCuAllReduceTi8[] = {
+    C_GE("world_size", 2), C_LE("world_size", 8), C_GE("numel", 1),
+    C_IN("dtype", "bf16 f16 f32"), C_EQ("exact", 0), C_EQ(RAD_FACT_P2P, 1),
+};
+static const RadConstraint cCuAllGather[] = {
+    C_GE("world_size", 2), C_LE("world_size", 8), C_GE("numel", 1),
+    C_IN("dtype", "bf16 f16 f32 i32 u32"), C_EQ(RAD_FACT_P2P, 1),
+};
+static const RadConstraint cCuArRmsNorm[] = {
+    C_GE("world_size", 2), C_LE("world_size", 8), C_GE("M", 1),
+    C_GE("n", 8), C_DIV("n", 8), C_IN("dtype", "bf16"), C_EQ(RAD_FACT_P2P, 1),
+};
+static const RadConstraint cCuArRmsNormQuantFp8[] = {
+    C_GE("world_size", 2), C_LE("world_size", 8), C_GE("M", 1),
+    C_GE("n", 128), C_DIV("n", 128), C_EQ("group", 128),
+    C_IN("dtype", "bf16"), C_EQ(RAD_FACT_P2P, 1),
+};
+static const RadConstraint cCuArRmsNormHadQuant128[] = {
+    C_GE("world_size", 2), C_LE("world_size", 8), C_GE("M", 1),
+    C_GE("n", 128), C_DIV("n", 128), C_EQ("group", 128),
+    C_IN("dtype", "bf16"), C_EQ(RAD_FACT_P2P, 1),
+};
+static const RadConstraint cCuArRmsNormHadQuant256[] = {
+    C_GE("world_size", 2), C_LE("world_size", 8), C_GE("M", 1),
+    C_GE("n", 256), C_DIV("n", 256), C_EQ("group", 256),
+    C_IN("dtype", "bf16"), C_EQ(RAD_FACT_P2P, 1),
+};
+static const RadConstraint cCuArRmsNormQuantI8g[] = {
+    C_GE("world_size", 2), C_LE("world_size", 8), C_GE("M", 1),
+    C_GE("n", 128), C_DIV("n", 128), C_IN("dtype", "bf16"), C_EQ(RAD_FACT_P2P, 1),
 };
 
 #ifdef CU_HAVE_GGML
@@ -403,46 +443,172 @@ static const RadKernelInfo kKernels[] = {
                    CU_PRIO, cRouterGemmTopkScatter, cu_rad_router_gemm_topk_scatter, nullptr,
                    nullptr, nullptr, cu_shape_router_gemm_topk_scatter),
 
+    /* Native multi-GPU collectives (P2P VRAM; _host pinned-mailbox twins derived below). */
+    { "cu_all_reduce_exact", "all_reduce", "ar",
+      "CUDA exact ascending-rank FP32 all-reduce over P2P (one-shot decode + two-shot 1-hop direct-gather prefill)",
+      "world_size 2..8, dtype bf16/f16/f32, exact=1, peer-accessible, CUDA-graph safe",
+      "exact ascending-rank FP32 sum, bit-identical across ranks",
+      RAD_DOMAIN_DEVICE, CU_PRIO, ROW(cCuAllReduceExact), NOTUNE,
+      cu_ar_init, cu_ar_fini, cu_rad_all_reduce, nullptr, nullptr, nullptr, nullptr },
+    { "cu_all_reduce_ti8", "all_reduce", "ar",
+      "CUDA tiered-int8 compressed-wire all-reduce over P2P (exact below min_bytes, 1.88x PCIe savings above)",
+      "world_size 2..8, dtype bf16/f16/f32, exact=0, peer-accessible, CUDA-graph safe",
+      "ascending-rank FP32 accumulate over 32-elem int8+f16 packets, bit-identical across ranks",
+      RAD_DOMAIN_DEVICE, CU_PRIO, ROW(cCuAllReduceTi8), NOTUNE,
+      cu_ar_init, cu_ar_fini, cu_rad_all_reduce, nullptr, nullptr, nullptr, nullptr },
+    { "cu_all_gather", "all_gather", "ar",
+      "CUDA one-shot P2P all-gather (flat or row-interleaved, optional dlopen NCCL fast-path)",
+      "world_size 2..8, dtype bf16/f16/f32/i32/u32, peer-accessible, CUDA-graph safe",
+      "raw byte copy, bit-exact",
+      RAD_DOMAIN_DEVICE, CU_PRIO, ROW(cCuAllGather), NOTUNE,
+      cu_ar_init, cu_ar_fini, cu_rad_all_gather, nullptr, nullptr, nullptr, nullptr },
+    { "cu_ar_rmsnorm", "ar_rmsnorm", "ar",
+      "CUDA fused exact P2P all-reduce + optional residual add + RMSNorm -> bf16",
+      "world_size 2..8, n%8==0, dtype=bf16, peer-accessible, CUDA-graph safe",
+      "bf16 x inout -> bf16 y",
+      RAD_DOMAIN_DEVICE, CU_PRIO, ROW(cCuArRmsNorm), NOTUNE,
+      cu_ar_ln_init, cu_ar_fini, cu_rad_ar_rmsnorm, nullptr, nullptr, nullptr, nullptr },
+    { "cu_ar_sandwich_rmsnorm", "ar_sandwich_rmsnorm", "ar",
+      "CUDA fused exact P2P all-reduce + optional post-norm/residual/scalar + RMSNorm -> bf16",
+      "world_size 2..8, n%8==0, dtype=bf16, peer-accessible, CUDA-graph safe",
+      "bf16 x inout -> bf16 y",
+      RAD_DOMAIN_DEVICE, CU_PRIO, ROW(cCuArRmsNorm), NOTUNE,
+      cu_ar_ln_init, cu_ar_fini, cu_rad_ar_sandwich_rmsnorm, nullptr, nullptr, nullptr, nullptr },
+    { "cu_ar_rmsnorm_quant_fp8", "ar_rmsnorm_quant_fp8", "ar",
+      "CUDA fused exact P2P all-reduce + optional residual + RMSNorm + OCP E4M3 g128 quant",
+      "world_size 2..8, group=128, n%128==0, dtype=bf16, peer-accessible, CUDA-graph safe",
+      "bf16 x inout -> fp8 q + f32 scale (+ optional bf16 out)",
+      RAD_DOMAIN_DEVICE, CU_PRIO, ROW(cCuArRmsNormQuantFp8), NOTUNE,
+      cu_ar_ln_init, cu_ar_fini, cu_rad_ar_rmsnorm_quant_fp8, nullptr, nullptr, nullptr, nullptr },
+    { "cu_ar_rmsnorm_post_quant_fp8", "ar_rmsnorm_post_quant_fp8", "ar",
+      "CUDA fused exact P2P all-reduce + post-norm + residual + RMSNorm + OCP E4M3 g128 quant",
+      "world_size 2..8, group=128, n%128==0, dtype=bf16, peer-accessible, CUDA-graph safe",
+      "bf16 x inout -> fp8 q + f32 scale (+ optional bf16 out)",
+      RAD_DOMAIN_DEVICE, CU_PRIO, ROW(cCuArRmsNormQuantFp8), NOTUNE,
+      cu_ar_ln_init, cu_ar_fini, cu_rad_ar_rmsnorm_post_quant_fp8, nullptr, nullptr, nullptr, nullptr },
+    { "cu_ar_rmsnorm_had_quant_i8g_128", "ar_rmsnorm_had_quant_i8g", "ar",
+      "CUDA fused exact P2P all-reduce + optional residual + RMSNorm + FWHT128 + i8 g128 quant",
+      "world_size 2..8, group=128, n%128==0, dtype=bf16, peer-accessible, CUDA-graph safe",
+      "bf16 x inout -> i8 q + f32 scale (+ optional bf16 out)",
+      RAD_DOMAIN_DEVICE, CU_PRIO, ROW(cCuArRmsNormHadQuant128), NOTUNE,
+      cu_ar_ln_init, cu_ar_fini, cu_rad_ar_rmsnorm_had_quant_i8g, nullptr, nullptr, nullptr, nullptr },
+    { "cu_ar_rmsnorm_had_quant_i8g_256", "ar_rmsnorm_had_quant_i8g", "ar",
+      "CUDA fused exact P2P all-reduce + optional residual + RMSNorm + FWHT128 + i8 g256 quant (IQ8R)",
+      "world_size 2..8, group=256, n%256==0, dtype=bf16, peer-accessible, CUDA-graph safe",
+      "bf16 x inout -> i8 q + f32 scale (+ optional bf16 out)",
+      RAD_DOMAIN_DEVICE, CU_PRIO, ROW(cCuArRmsNormHadQuant256), NOTUNE,
+      cu_ar_ln_init, cu_ar_fini, cu_rad_ar_rmsnorm_had_quant_i8g, nullptr, nullptr, nullptr, nullptr },
+    { "cu_ar_rmsnorm_quant_i8g", "ar_rmsnorm_quant_i8g", "ar",
+      "CUDA fused exact P2P all-reduce + optional post-norm/residual/scalar + RMSNorm + i8 g128 quant",
+      "world_size 2..8, n%128==0, dtype=bf16, peer-accessible, CUDA-graph safe",
+      "bf16 x inout -> i8 q + f32 scale (+ optional bf16 out)",
+      RAD_DOMAIN_DEVICE, CU_PRIO, ROW(cCuArRmsNormQuantI8g), NOTUNE,
+      cu_ar_ln_init, cu_ar_fini, cu_rad_ar_rmsnorm_quant_i8g, nullptr, nullptr, nullptr, nullptr },
+
 #ifdef CU_HAVE_GGML
     /* GGML native-block INT8 Tensor Core prefill (sm_75+ mma.sync, Pascal __dp4a fallback) */
     ROW_DEV_NOTUNE("cu_gemm_nt_ggml_qk256_mma", "gemm_nt_ggml", "gemm",
-                   "CUDA INT8 Tensor Core (mma.sync) 64x64 prefill GEMM over all 256-value GGUF formats",
+                   "CUDA INT8 Tensor Core (mma.sync) 128x128 prefill GEMM over all 256-value GGUF formats",
                    "M >= 17, any N, K a multiple of 256",
-                   "bf16 a and y; all 13 256-value GGUF K-/I-quant block formats (Q8_1 mma.sync)",
-                   CU_PRIO, cCuGgMma256, cu_rad_gemm_nt_ggml_mma, nullptr,
+                   "bf16 a and y; all 13 256-value GGUF K-/I-quant block formats (single-pass Q8_1 + mma.sync)",
+                   CU_PRIO, cCuGgMma256, cu_rad_gemm_nt_ggml_mma, cu_rad_gemm_nt_ggml_mma_scratch,
                    cu_ggml_layout, cu_ggml_relayout, cu_shape_gemm_nt_ggml, cu_ggml_unrelayout),
     ROW_DEV_NOTUNE("cu_gemm_nt_ggml_qk32_mma", "gemm_nt_ggml", "gemm",
-                   "CUDA INT8 Tensor Core (mma.sync) 64x64 prefill GEMM over all 32-value GGUF formats",
+                   "CUDA INT8 Tensor Core (mma.sync) 128x128 prefill GEMM over all 32-value GGUF formats",
                    "M >= 17, any N, K a multiple of 32",
-                   "bf16 a and y; q4_0, q4_1, q5_0, q5_1, q8_0, iq4_nl blocks (Q8_1 mma.sync)",
-                   CU_PRIO, cCuGgMma32, cu_rad_gemm_nt_ggml_mma, nullptr,
+                   "bf16 a and y; q4_0, q4_1, q5_0, q5_1, q8_0, iq4_nl blocks (single-pass Q8_1 + mma.sync)",
+                   CU_PRIO, cCuGgMma32, cu_rad_gemm_nt_ggml_mma, cu_rad_gemm_nt_ggml_mma_scratch,
                    cu_ggml_layout, cu_ggml_relayout, cu_shape_gemm_nt_ggml, cu_ggml_unrelayout),
     ROW_DEV_NOTUNE("cu_logits_gemm_ggml_qk256_mma", "logits_gemm_ggml", "vocab",
-                   "CUDA INT8 Tensor Core (mma.sync) 64x64 prefill logits GEMM over 256-value GGUF formats",
+                   "CUDA INT8 Tensor Core (mma.sync) 128x128 prefill logits GEMM over 256-value GGUF formats",
                    "M >= 17, any n_vocab, n_embd a multiple of 256",
                    "bf16 x, f32 logits; all 13 256-value GGUF K-/I-quant block formats",
-                   CU_PRIO, cCuGgLogitsMma256, cu_rad_logits_gemm_ggml_mma, nullptr,
+                   CU_PRIO, cCuGgLogitsMma256, cu_rad_logits_gemm_ggml_mma,
+                   cu_rad_logits_gemm_ggml_mma_scratch,
                    cu_ggml_layout, cu_ggml_relayout, cu_shape_logits_gemm_ggml, cu_ggml_unrelayout),
     ROW_DEV_NOTUNE("cu_logits_gemm_ggml_qk32_mma", "logits_gemm_ggml", "vocab",
-                   "CUDA INT8 Tensor Core (mma.sync) 64x64 prefill logits GEMM over 32-value GGUF formats",
+                   "CUDA INT8 Tensor Core (mma.sync) 128x128 prefill logits GEMM over 32-value GGUF formats",
                    "M >= 17, any n_vocab, n_embd a multiple of 32",
                    "bf16 x, f32 logits; q4_0, q4_1, q5_0, q5_1, q8_0, iq4_nl blocks",
-                   CU_PRIO, cCuGgLogitsMma32, cu_rad_logits_gemm_ggml_mma, nullptr,
+                   CU_PRIO, cCuGgLogitsMma32, cu_rad_logits_gemm_ggml_mma,
+                   cu_rad_logits_gemm_ggml_mma_scratch,
                    cu_ggml_layout, cu_ggml_relayout, cu_shape_logits_gemm_ggml, cu_ggml_unrelayout),
     ROW_DEV_NOTUNE("cu_moe_gemm_ggml_qk256_mma", "moe_gemm_ggml", "moe",
-                   "CUDA INT8 Tensor Core (mma.sync) 64x64 prefill MoE GEMM over 256-value GGUF formats",
+                   "CUDA INT8 Tensor Core (mma.sync) 128x128 prefill MoE GEMM over 256-value GGUF formats",
                    "M >= 17, any N, K a multiple of 256, up to 4096 experts",
                    "bf16 a and y; all 13 256-value GGUF K-/I-quant experts, i32 routing",
-                   CU_PRIO, cCuGgMoeMma256, cu_rad_moe_gemm_ggml_mma, nullptr,
+                   CU_PRIO, cCuGgMoeMma256, cu_rad_moe_gemm_ggml_mma,
+                   cu_rad_moe_gemm_ggml_mma_scratch,
                    cu_ggml_layout, cu_ggml_relayout, cu_shape_moe_gemm_ggml, cu_ggml_unrelayout),
     ROW_DEV_NOTUNE("cu_moe_gemm_ggml_qk32_mma", "moe_gemm_ggml", "moe",
-                   "CUDA INT8 Tensor Core (mma.sync) 64x64 prefill MoE GEMM over 32-value GGUF formats",
+                   "CUDA INT8 Tensor Core (mma.sync) 128x128 prefill MoE GEMM over 32-value GGUF formats",
                    "M >= 17, any N, K a multiple of 32, up to 4096 experts",
                    "bf16 a and y; q4_0, q4_1, q5_0, q5_1, q8_0, iq4_nl experts, i32 routing",
-                   CU_PRIO, cCuGgMoeMma32, cu_rad_moe_gemm_ggml_mma, nullptr,
+                   CU_PRIO, cCuGgMoeMma32, cu_rad_moe_gemm_ggml_mma,
+                   cu_rad_moe_gemm_ggml_mma_scratch,
                    cu_ggml_layout, cu_ggml_relayout, cu_shape_moe_gemm_ggml, cu_ggml_unrelayout),
 #endif
 };
+
+/* ================================================================== host-mailbox twins */
+
+namespace {
+
+struct CuHostTwin {
+    RadKernelInfo              info;
+    std::string                name, computes, shape;
+    std::vector<RadConstraint> c;
+};
+
+RadInitFn cu_host_init_for(RadInitFn f) {
+    if (f == cu_ar_init)    return cu_ar_host_init;
+    if (f == cu_ar_ln_init) return cu_ar_ln_host_init;
+    return nullptr;
+}
+
+std::string cu_replaced(std::string s, const char* from, const char* to) {
+    const size_t at = s.find(from);
+    if (at != std::string::npos) s.replace(at, std::strlen(from), to);
+    return s;
+}
+
+const std::vector<CuHostTwin>& cu_host_twins() {
+    static const std::vector<CuHostTwin> v = [] {
+        std::vector<CuHostTwin> t;
+        for (const RadKernelInfo& k : kKernels) {
+            const RadInitFn init = cu_host_init_for(k.init);
+            if (!init) continue;
+            CuHostTwin h;
+            h.c.assign(k.constraints, k.constraints + k.n_constraints);
+            int p2p = 0;
+            for (RadConstraint& c : h.c) {
+                if (!std::strcmp(c.key, RAD_FACT_P2P) && c.op == RAD_C_EQ && c.ival == 1) {
+                    c.ival = 0;
+                    ++p2p;
+                }
+            }
+            if (p2p != 1) continue;
+            h.info = k;
+            h.info.init = init;
+            h.info.priority = k.priority - 1;
+            h.name = std::string(k.name) + "_host";
+            h.computes = cu_replaced(k.computes, "P2P", "pinned host-memory mailbox");
+            h.shape = cu_replaced(k.shape, "peer-accessible", "no peer access needed");
+            t.push_back(std::move(h));
+        }
+        for (CuHostTwin& h : t) {
+            h.info.name          = h.name.c_str();
+            h.info.computes      = h.computes.c_str();
+            h.info.shape         = h.shape.c_str();
+            h.info.constraints   = h.c.data();
+            h.info.n_constraints = (int)h.c.size();
+        }
+        return t;
+    }();
+    return v;
+}
+
+}  // namespace
 
 /* ================================================================== plugin exports */
 
@@ -471,9 +637,14 @@ extern "C" const RadOpSchema* rad_kernel_schema_at(int i) {
     return (i >= 0 && i < s.count) ? s.items[i] : nullptr;
 }
 
-extern "C" int rad_kernel_count(void) { return NELEM(kKernels); }
+extern "C" int rad_kernel_count(void) {
+    return (int)NELEM(kKernels) + (int)cu_host_twins().size();
+}
 extern "C" const RadKernelInfo* rad_kernel_at(int i) {
-    return (i >= 0 && i < NELEM(kKernels)) ? &kKernels[i] : nullptr;
+    const int base = (int)NELEM(kKernels);
+    if (i < 0 || i >= rad_kernel_count()) return nullptr;
+    if (i < base) return &kKernels[i];
+    return &cu_host_twins()[(size_t)(i - base)].info;
 }
 
 extern "C" int rad_plugin_open(void) {
@@ -486,11 +657,20 @@ extern "C" int rad_plugin_open(void) {
 }
 
 extern "C" void rad_plugin_close(void) {
+    cu_collectives_close();
     rad_cu_cublas_shutdown();
+}
+
+extern "C" int rad_kernel_collective(int i) {
+    const RadKernelInfo* k = rad_kernel_at(i);
+    if (!k || !k->init) return 0;
+    return (k->init == cu_ar_init || k->init == cu_ar_host_init ||
+            k->init == cu_ar_ln_init || k->init == cu_ar_ln_host_init) ? 1 : 0;
 }
 
 extern "C" int rad_kernel_concurrent(int i) {
     const RadKernelInfo* k = rad_kernel_at(i);
     if (!k) return 0;
-    return k->scratch == nullptr ? 1 : 0;
+    if ((k->family && std::strcmp(k->family, "ar") == 0) || rad_kernel_collective(i)) return 0;
+    return 1;
 }
