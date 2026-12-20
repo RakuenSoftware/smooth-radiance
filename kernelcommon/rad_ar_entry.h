@@ -98,7 +98,6 @@ struct Rendezvous {
     int  failed_epoch = -1;
 };
 
-#if RAD_AR_EXTENDED
 /* One rendezvous per tensor-parallel group. Several engines may run in one process
  * (docs/MULTIMODEL.md), each with its own ranks 0..world-1, so the ranks that meet are the ranks of
  * one group: the core names it in init's `tp_group` parameter (absent, the one group 0). Entries
@@ -112,9 +111,6 @@ Rendezvous& rv_for(long long group) {
     if (!r) r.reset(new Rendezvous());
     return *r;
 }
-#else
-Rendezvous g_rv;
-#endif
 
 /* Sense-reversing barrier on a monotone epoch, so a rank that wakes and re-enters for the next
  * instance cannot be counted twice. Per-rank bitmask arrival prevents a failing rank from
@@ -174,19 +170,13 @@ struct RvFailGuard {
     ~RvFailGuard() { if (rv) rv_fail_impl(*rv, rank, world); }
 };
 
-#if RAD_AR_EXTENDED
 int rv_barrier(Rendezvous& rv, int rank, int world) { return rv_barrier_impl(rv, rank, world); }
-#else
-int rv_barrier(int rank, int world) { return rv_barrier_impl(g_rv, rank, world); }
-#endif
 
 /* One resolved instance's view of the world: its own buffers and its peers', the latter in
  * ascending global rank with this rank removed (the order libr4d's wide entry points take). */
 struct ArInst {
     int  rank = 0, world = 0;
-#if RAD_AR_EXTENDED
     long long group = 0;      /* the tensor-parallel group it rendezvoused in (rv_for) */
-#endif
     long my_scratch = 0, my_flags = 0, my_seq = 0, locpack = 0;
 #if RAD_AR_EXTENDED
     /* A 2-rank host-mailbox instance's VRAM mirror of its slots, 0 otherwise (r4d_ar_seq.h). */
@@ -330,32 +320,19 @@ long long ar8_pieces_for(const ArInst* in, long numel, long long asked) {
  * card's link, and after one barrier every rank derives the same weights from the same eight
  * entries. */
 int ar8_settle(ArInst* in, int rank, int world) {
-#if RAD_AR_EXTENDED
     Rendezvous& rv = rv_for(in->group);
-#endif
     static std::once_flag said_links, said_unknown, said_set;
     const RAD_AR_AR8SET_T set = ar8_settings();
     RAD_AR_LINK_T own;
     if (set.weights == RAD_AR_SYM(AR8_WEIGHTS_AUTO) && !ar8_own_link(&own)) own = RAD_AR_LINK_T();
     {
-#if RAD_AR_EXTENDED
         std::lock_guard<std::mutex> lk(rv.m);
         rv.ar8_link[rank] = own;
     }
     const int rc = rv_barrier(rv, rank, world);
-#else
-        std::lock_guard<std::mutex> lk(g_rv.m);
-        g_rv.ar8_link[rank] = own;
-    }
-    const int rc = rv_barrier(rank, world);
-#endif
     if (rc != RAD_OK) return rc;
 
-#if RAD_AR_EXTENDED
     const RAD_AR_LINK_T* all = rv.ar8_link;
-#else
-    const RAD_AR_LINK_T* all = g_rv.ar8_link;
-#endif
     in->pieces = set.pieces;
     in->weights_min = set.weights_min;
     in->pieces_min = set.pieces_min;
@@ -408,7 +385,6 @@ int ar8_settle(ArInst* in, int rank, int world) {
     return RAD_OK;
 }
 
-#if RAD_AR_EXTENDED
 /* The four-rank exact two-shot's shard weights, fixed before anything is sized: each rank publishes its
  * own card's slowest PCIe hop, and after one barrier every rank derives the same weights from the same
  * four entries by the duplex model (r4d_ar_weights_duplex, r4d_ar_links.h). On equal links that is the
@@ -456,7 +432,6 @@ int ar4_settle(ArInst* in, int rank, int world) {
     in->weights_min = 0;
     return RAD_OK;
 }
-#endif
 
 /* Sequence counter allocation in words: 2 * nbw (*_ar_seq.h), then *_ar_link_landed's block
  * counter, padded to a cache line. */
@@ -488,21 +463,16 @@ constexpr long long kSlotCapBytes = 4LL << 20;
  *
  * Cost: at a 4096-token chunk on a 5120-wide residual, 40 MiB a slot and 80 MiB for the pair. One
  * set serves every op with the same (rank, world, dtype, bound); see the cache below. */
-#if RAD_AR_EXTENDED
 int build(ArInst* in, long long group, int rank, int world, long long max_numel, int dtype_code,
           int host, int whole, int row_window, int model_window) {
-#else
-int build(ArInst* in, int rank, int world, long long max_numel, int dtype_code, int host,
-          int whole, int row_window, int model_window) {
+#if !RAD_AR_EXTENDED
     (void)row_window; (void)model_window;
 #endif
     if (world < 2 || world > RAD_AR_SYM(MAX_RANKS)) return RAD_E_SHAPE;
     if (rank < 0 || rank >= world) return RAD_E_INVAL;
     if (max_numel <= 0) return RAD_E_INVAL;
 
-#if RAD_AR_EXTENDED
     in->group = group;
-#endif
     in->rank = rank;
     in->world = world;
     in->host = host;
@@ -534,19 +504,13 @@ int build(ArInst* in, int rank, int world, long long max_numel, int dtype_code, 
     if (world == 8) {
         const int rc8 = ar8_settle(in, rank, world);
         if (rc8 != RAD_OK) return rc8;
-#if RAD_AR_EXTENDED
     } else if (world == 4) {
         const int rc4 = ar4_settle(in, rank, world);
         if (rc4 != RAD_OK) return rc4;
-#endif
     }
     if (in->shard_weighted) {
         const long need16 =
-#if RAD_AR_EXTENDED
             2 * RAD_AR_FN(ar_shard_max_bound)((long)cap_numel * in->esize / 16, world, in->shard_w);
-#else
-            2 * RAD_AR_FN(ar_shard_max_bound)((long)cap_numel * in->esize / 16, 8, in->shard_w);
-#endif
         /* Sized only if some message this instance carries is weighted. */
         if (max_numel >= in->weights_min && need16 > in->slot16) {
             in->slot16 = need16;
@@ -600,11 +564,7 @@ int build(ArInst* in, int rank, int world, long long max_numel, int dtype_code, 
 
     long sc = 0, fl = 0, sq = 0, lp = 0;
     int  dev = 0;
-#if RAD_AR_EXTENDED
     Rendezvous& rv = rv_for(group);
-#else
-    Rendezvous& rv = g_rv;
-#endif
     RvFailGuard alloc_guard(rv, rank, world);
 
     /* Fine-grained: the peer writes the scratch and this rank reads it bypassing L2, so a
@@ -743,21 +703,14 @@ int build(ArInst* in, int rank, int world, long long max_numel, int dtype_code, 
  * more than a window. A row is `whole` unless its init says otherwise, so a row that knows nothing
  * of this is sized for its bound, exactly as it has always been. */
 struct CacheKey {
-#if RAD_AR_EXTENDED
     long long group;          /* the tensor-parallel group: another engine's ranks never share */
-#endif
     int       rank, world, dtype;
     long long numel;
     int       host;
     int       whole;
     bool operator==(const CacheKey& o) const {
-#if RAD_AR_EXTENDED
         return group == o.group && rank == o.rank && world == o.world && dtype == o.dtype &&
                numel == o.numel && host == o.host && whole == o.whole;
-#else
-        return rank == o.rank && world == o.world && dtype == o.dtype && numel == o.numel &&
-               host == o.host && whole == o.whole;
-#endif
     }
 };
 
@@ -801,13 +754,8 @@ int acquire(const CacheKey& k, ArInst** out, int row_window = 0, int model_windo
      * rank has one declare thread, so no two builders race for one key. */
     ArInst* in = new (std::nothrow) ArInst();
     if (!in) return RAD_E_NOMEM;
-#if RAD_AR_EXTENDED
     int rc = build(in, k.group, k.rank, k.world, k.numel, k.dtype, k.host, k.whole, row_window,
                    model_window);
-#else
-    int rc = build(in, k.rank, k.world, k.numel, k.dtype, k.host, k.whole, row_window,
-                   model_window);
-#endif
     if (rc != RAD_OK) { free_allocs(in); delete in; return rc; }
     {
         std::lock_guard<std::mutex> lk(g_cache_mu);
@@ -894,14 +842,9 @@ static int ar_init(const RadParam* p, int n_p, int rank, int world, int host, in
 
     ArInst* in = nullptr;
     const ArSlotGates g = ar_gates(p, n_p, row_window);
-#if RAD_AR_EXTENDED
     const long long group = pgeti_hi(p, n_p, "tp_group", 0);
     int rc = acquire(CacheKey{ group, rank, world, dt, numel, host, g.whole }, &in, g.row_window,
                      g.model_window);
-#else
-    int rc = acquire(CacheKey{ rank, world, dt, numel, host, g.whole }, &in, g.row_window,
-                     g.model_window);
-#endif
     if (rc != RAD_OK) return rc;
     *out = in;
     return RAD_OK;
@@ -941,14 +884,9 @@ static int ar_mn_acquire(const RadParam* p, int n_p, int rank, int world, int ho
 
     ArInst* in = nullptr;
     const ArSlotGates g = ar_gates(p, n_p, row_window);
-#if RAD_AR_EXTENDED
     const long long group = pgeti_hi(p, n_p, "tp_group", 0);
     int rc = acquire(CacheKey{ group, rank, world, 0 /* bf16 */, M * K, host, g.whole }, &in,
                      g.row_window, g.model_window);
-#else
-    int rc = acquire(CacheKey{ rank, world, 0 /* bf16 */, M * K, host, g.whole }, &in,
-                     g.row_window, g.model_window);
-#endif
     if (rc != RAD_OK) return rc;
     *out = in;
     return RAD_OK;
@@ -1662,34 +1600,23 @@ extern "C" int RAD_AR_FN(rad_ar_oneshot_4rank_exact)(const RadArgs* a, RadStream
         const long inp = c.inp + off * esz, out = c.out + off * esz;
         const long ts_min = RAD_AR_FN(cfg_ar_ts_min)(a);
         const long words16 = n * in->esize / 16;
-#if RAD_AR_EXTENDED
         const int* weights = ar8_weights_for(in, n);
         long ts_off[RAD_AR_SYM(MAX_RANKS) + 1];
         const long ts_sh_max = words16 >= in->world || weights
                                    ? RAD_AR_FN(ar_shard_table)(words16, in->world, weights, ts_off) : 0;
         if (ts_min > 0 && n >= ts_min && (weights || words16 % in->world == 0) &&
             ts_sh_max > 0 && 2 * ts_sh_max * 16 <= in->slot_bytes &&
-#else
-        if (ts_min > 0 && n >= ts_min && words16 % in->world == 0 &&
-            2 * (n * in->esize) / in->world <= in->slot_bytes &&
-#endif
             n <= RAD_AR_SYM(AR_TWOSHOT_WIDE_MAX_ELEMS)) {
             RAD_AR_CFG_T cfgv;
             RAD_AR_FN(cfg_ar)(a, &cfgv);
             int nb = cfgv.nblocks > 0 ? cfgv.nblocks
-#if RAD_AR_EXTENDED
                                       : nb_for_shard(ts_sh_max, in->nb_cap > 24 ? 24 : in->nb_cap);
-#else
-                                      : nb_for_shard(words16 / in->world,
-                                                     in->nb_cap > 24 ? 24 : in->nb_cap);
-#endif
             if (nb > in->max_blocks) nb = in->max_blocks;
             const long gate = link_gate(a), early = (in->host || off + n < c.numel) ? 0L : gate;
 #if RAD_AR_EXTENDED
             traffic_twoshot(in, n, weights, kTrTwoShot);
 #endif
             RAD_AR_TRY_BEGIN
-#if RAD_AR_EXTENDED
                 RAD_AR_FN(ar_twoshot_4rank_exact_w)(in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
                                              in->peer_flags[0], in->peer_flags[1], in->peer_flags[2],
                                              in->my_scratch, in->my_flags, in->my_seq, in->slot16,
@@ -1697,15 +1624,6 @@ extern "C" int RAD_AR_FN(rad_ar_oneshot_4rank_exact)(const RadArgs* a, RadStream
                                              (long)(uintptr_t)s, nb, c.nthreads, c.drain, c.acq,
                                              c.pub, early, early ? in->gate_ctr : 0L,
                                              ar_chain(a, n), weights);
-#else
-                RAD_AR_FN(ar_twoshot_4rank_exact)(in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
-                                           in->peer_flags[0], in->peer_flags[1], in->peer_flags[2],
-                                           in->my_scratch, in->my_flags, in->my_seq, in->slot16,
-                                           inp, out, n, in->dtype, in->rank,
-                                           (long)(uintptr_t)s, nb, c.nthreads, c.drain, c.acq,
-                                           c.pub, early, early ? in->gate_ctr : 0L,
-                                           ar_chain(a, n));
-#endif
             RAD_AR_TRY_END("ar_oneshot_4rank_exact (two-shot)")
             if (early) return RAD_LINK_ENDED;
             continue;
@@ -1796,7 +1714,6 @@ extern "C" int RAD_AR_FN(rad_ar_twoshot_4rank_exact)(const RadArgs* a, RadStream
         const long n = c.numel - off < wcap ? c.numel - off : wcap;
         const long inp = c.inp + off * esz, out = c.out + off * esz;
         const long words16 = n * in->esize / 16;
-#if RAD_AR_EXTENDED
         const int* weights = ar8_weights_for(in, n);
         if (!weights && words16 % in->world) return RAD_E_SHAPE;
         {
@@ -1804,26 +1721,15 @@ extern "C" int RAD_AR_FN(rad_ar_twoshot_4rank_exact)(const RadArgs* a, RadStream
             const long sh_max = RAD_AR_FN(ar_shard_table)(words16, in->world, weights, xoff);
             if (2 * sh_max * 16 > in->slot_bytes) return RAD_E_SCRATCH;
         }
-#else
-        if (words16 % in->world) return RAD_E_SHAPE;
-        if (2 * (n * in->esize) / in->world > in->slot_bytes) return RAD_E_SCRATCH;
-#endif
         const bool lane = RAD_AR_FN(geti_or)(a, "overlap", 0) == 1;
-#if RAD_AR_EXTENDED
         const bool want_coded = lane || (!in->host && (long long)n * in->esize >= 262144LL);
         if (!weights && want_coded && RAD_AR_FN(geti_or)(a, "coded", 1) != 0 &&
-#else
-        if (lane && RAD_AR_FN(geti_or)(a, "coded", 1) != 0 &&
-#endif
             RAD_AR_FN(ar_twoshot_coded_ok)(n, in->dtype, 4, in->slot16)) {
             const long gate = link_gate(a), early = (in->host || off + n < c.numel) ? 0L : gate;
-#if RAD_AR_EXTENDED
             const long nb_coded = lane ? 16L : c.nblocks;
             const long nt_coded = 256L;
+#if RAD_AR_EXTENDED
             traffic_twoshot(in, n, nullptr, kTrCoded, 121, 160);
-#else
-            const long nb_coded = 4L;
-            const long nt_coded = 1024L;
 #endif
             RAD_AR_TRY("ar_twoshot_4rank_exact (coded)",
                 RAD_AR_FN(ar_twoshot_4rank_exact_coded)(in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
@@ -1840,7 +1746,6 @@ extern "C" int RAD_AR_FN(rad_ar_twoshot_4rank_exact)(const RadArgs* a, RadStream
         traffic_twoshot(in, n, weights, kTrTwoShot);
 #endif
         RAD_AR_TRY_BEGIN
-#if RAD_AR_EXTENDED
             RAD_AR_FN(ar_twoshot_4rank_exact_w)(in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
                                          in->peer_flags[0], in->peer_flags[1], in->peer_flags[2],
                                          in->my_scratch, in->my_flags, in->my_seq, in->slot16,
@@ -1848,15 +1753,6 @@ extern "C" int RAD_AR_FN(rad_ar_twoshot_4rank_exact)(const RadArgs* a, RadStream
                                          (long)(uintptr_t)s, c.nblocks, c.nthreads, c.drain, c.acq,
                                          c.pub, early, early ? in->gate_ctr : 0L,
                                          ar_chain(a, n), weights);
-#else
-            RAD_AR_FN(ar_twoshot_4rank_exact)(in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
-                                       in->peer_flags[0], in->peer_flags[1], in->peer_flags[2],
-                                       in->my_scratch, in->my_flags, in->my_seq, in->slot16,
-                                       inp, out, n, in->dtype, in->rank,
-                                       (long)(uintptr_t)s, c.nblocks, c.nthreads, c.drain, c.acq,
-                                       c.pub, early, early ? in->gate_ctr : 0L,
-                                       ar_chain(a, n));
-#endif
         RAD_AR_TRY_END("ar_twoshot_4rank_exact")
         if (early) return RAD_LINK_ENDED;
     }

@@ -618,6 +618,34 @@ void halo_ar_twoshot_4rank_exact(long peer_scratch0, long peer_scratch1, long pe
                        nullptr, 1L, 0L, 0L, chain != 0);
 }
 
+void halo_ar_twoshot_4rank_exact_w(long peer_scratch0, long peer_scratch1, long peer_scratch2,
+                                   long peer_flags0, long peer_flags1, long peer_flags2,
+                                   long my_scratch, long my_flags, long seq_ctrs,
+                                   long slot_stride16, long inp, long out, long n_elem, long dtype,
+                                   long rank, long stream, long nblocks, long nthreads, long drain,
+                                   long acq, long pub, long gate, long gate_ctr, long chain,
+                                   const int* shard_weights) {
+  const long ps[3] = {peer_scratch0, peer_scratch1, peer_scratch2};
+  const long pf[3] = {peer_flags0, peer_flags1, peer_flags2};
+  ar_twoshot_launch<4>(ps, pf, my_scratch, my_flags, seq_ctrs, slot_stride16, inp, out, n_elem,
+                       dtype, rank, stream, nblocks, nthreads, drain, acq, pub, gate, gate_ctr,
+                       shard_weights, 1L, 0L, 0L, chain != 0);
+}
+
+void halo_ar_twoshot_6rank_exact(long peer_scratch0, long peer_scratch1, long peer_scratch2,
+                                 long peer_scratch3, long peer_scratch4,
+                                 long peer_flags0, long peer_flags1, long peer_flags2,
+                                 long peer_flags3, long peer_flags4, long my_scratch,
+                                 long my_flags, long seq_ctrs, long slot_stride16, long inp,
+                                 long out, long n_elem, long dtype, long rank, long stream,
+                                 long nblocks, long nthreads, long drain, long acq, long pub) {
+  const long ps[5] = {peer_scratch0, peer_scratch1, peer_scratch2, peer_scratch3, peer_scratch4};
+  const long pf[5] = {peer_flags0, peer_flags1, peer_flags2, peer_flags3, peer_flags4};
+  ar_twoshot_launch<6>(ps, pf, my_scratch, my_flags, seq_ctrs, slot_stride16, inp, out, n_elem,
+                       dtype, rank, stream, nblocks, nthreads, drain, acq, pub, 0L, 0L, nullptr,
+                       1L, 0L, 0L);
+}
+
 /* The coded form's conditions: bf16, a message that shards evenly into whole waves' 32 chunks
  * (256 values) a rank, and a slot that holds two coded regions. */
 int halo_ar_twoshot_coded_ok(long n_elem, long dtype, long world, long slot_stride16) {

@@ -110,6 +110,10 @@ struct RadCopySeg {
  * while a stream of that card holds the link (rad_link_hold). */
 #define RAD_COPY_YIELD 1u
 extern "C" int rad_memcpy_list_async(const RadCopySeg* segs, int n, unsigned flags, RadStream s);
+/* 1-second plateau PCIe H2D link bandwidth probe for `device` (GB/s), defeating PCIe ASPM
+ * power-state ramp-up via rad::split_gpu::PlateauBwProbe. Returns <= 0.0 if probing fails or
+ * on the host backend. */
+extern "C" double rad_dev_probe_h2d_gbps(int device);
 /* rad_memcpy_list_async ordered by events alone: the list runs behind the `n_after` events of
  * `after` (each as recorded at the call) and records the `n_done` >= 1 events of `done` behind the
  * copies. Nothing else orders it: neither what is already on `s` nor what follows, so whatever reads
