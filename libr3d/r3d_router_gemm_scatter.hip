@@ -147,26 +147,23 @@ __device__ __forceinline__ void r3d_router_topk_row(
 __device__ __forceinline__ void r3d_rg_apply_tail_skip(
     int32_t* __restrict__ ids, unsigned short* __restrict__ w,
     uint32_t m, uint32_t top_k, uint32_t lane,
-    int skip_rank_from, float skip_min_ratio, int skip_renorm,
-    __shared__ uint32_t* scratch, bool keep)
+    int skip_rank_from, float skip_min_ratio, int skip_renorm, bool keep)
 {
     if (skip_min_ratio <= 0.0f || skip_rank_from <= 0 || top_k <= 1u) return;
-    const float w0 = (keep && lane == 0u) ? bf16_to_f32(w[(size_t)m * top_k]) : 0.0f;
-    if (lane == 0u) scratch[0] = __builtin_bit_cast(uint32_t, w0);
-    R3D_BARRIER();
-    const float top0 = __builtin_bit_cast(float, scratch[0]);
-    const float thresh = top0 * skip_min_ratio;
     float myw = (keep && lane < top_k) ? bf16_to_f32(w[(size_t)m * top_k + lane]) : 0.0f;
+    const float top0 = __builtin_bit_cast(
+        float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, myw), 0));
+    const float thresh = top0 * skip_min_ratio;
     if (keep && lane < top_k && (int)lane >= skip_rank_from && myw < thresh) {
         myw = 0.0f;
         ids[(size_t)m * top_k + lane] = -1;
         w[(size_t)m * top_k + lane] = 0u;
     }
     if (skip_renorm) {
-        scratch[lane] = __builtin_bit_cast(uint32_t, myw);
-        R3D_BARRIER();
         float kept_sum = 0.0f;
-        for (uint32_t i = 0; i < top_k; ++i) kept_sum += __builtin_bit_cast(float, scratch[i]);
+        for (uint32_t i = 0; i < top_k; ++i)
+            kept_sum += __builtin_bit_cast(
+                float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, myw), (int)i));
         if (keep && lane < top_k && myw > 0.0f && kept_sum > 0.0f)
             w[(size_t)m * top_k + lane] = f32_to_bf16(myw * (1.0f / kept_sum));
     }
@@ -489,8 +486,7 @@ __global__ __launch_bounds__(kBlockThreads) R3D_WAVES(kWaves) void rg_kernel(
                                     s_wmin + (size_t)wave * r3d_router::kScratch, keep);
         if (skip_min_ratio > 0.0f && skip_rank_from > 0)
             r3d_rg_apply_tail_skip(ids, w, (uint32_t)(keep ? m : 0), (uint32_t)top_k, lane,
-                                   skip_rank_from, skip_min_ratio, skip_renorm,
-                                   s_wmin + (size_t)wave * r3d_router::kScratch, keep);
+                                   skip_rank_from, skip_min_ratio, skip_renorm, keep);
     }
     R3D_BARRIER();
 

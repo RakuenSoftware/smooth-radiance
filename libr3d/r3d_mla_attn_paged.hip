@@ -397,18 +397,18 @@ void attend_paged_ozaki_wmma(const uint16_t* __restrict__ q, const uint16_t* __r
                     const int base_k = (lane >> 4) * 8;
 #pragma unroll
                     for (int g = 0; g < 8; ++g) {
-                        qa_hi[g] = __ushort_as_half(s_q_hi[rc * kCStr + kd + base_k + g]);
-                        qa_lo[g] = __ushort_as_half(s_q_lo[rc * kCStr + kd + base_k + g]);
-                        kb_hi[g] = __ushort_as_half(s_k_hi[rc * kCStr + kd + base_k + g]);
-                        kb_lo[g] = __ushort_as_half(s_k_lo[rc * kCStr + kd + base_k + g]);
+                        qa_hi[g] = rad::mla_ozaki::u16_to_f16(s_q_hi[rc * kCStr + kd + base_k + g]);
+                        qa_lo[g] = rad::mla_ozaki::u16_to_f16(s_q_lo[rc * kCStr + kd + base_k + g]);
+                        kb_hi[g] = rad::mla_ozaki::u16_to_f16(s_k_hi[rc * kCStr + kd + base_k + g]);
+                        kb_lo[g] = rad::mla_ozaki::u16_to_f16(s_k_lo[rc * kCStr + kd + base_k + g]);
                     }
 #else
 #pragma unroll
                     for (int g = 0; g < 16; ++g) {
-                        qa_hi[g] = __ushort_as_half(s_q_hi[rc * kCStr + kd + g]);
-                        qa_lo[g] = __ushort_as_half(s_q_lo[rc * kCStr + kd + g]);
-                        kb_hi[g] = __ushort_as_half(s_k_hi[rc * kCStr + kd + g]);
-                        kb_lo[g] = __ushort_as_half(s_k_lo[rc * kCStr + kd + g]);
+                        qa_hi[g] = rad::mla_ozaki::u16_to_f16(s_q_hi[rc * kCStr + kd + g]);
+                        qa_lo[g] = rad::mla_ozaki::u16_to_f16(s_q_lo[rc * kCStr + kd + g]);
+                        kb_hi[g] = rad::mla_ozaki::u16_to_f16(s_k_hi[rc * kCStr + kd + g]);
+                        kb_lo[g] = rad::mla_ozaki::u16_to_f16(s_k_lo[rc * kCStr + kd + g]);
                     }
 #endif
                     rad::mla_ozaki::wmma_ozaki_3pass(qa_hi, qa_lo, kb_hi, kb_lo, hh_acc, hl_acc);
