@@ -90,8 +90,75 @@ __device__ __forceinline__ void cu_mma_m16n8k32_s8(
 
 /* ================================================================== Tensor Core MMA kernel */
 
+/* Coalesced 4-thread-per-row BF16 load + warp-shuffle Q8_1 quantization into smem_a[row].
+ * Each 4-lane group (lane4 = tid & 3) loads 8 consecutive BF16 values (16 bytes via uint4 when
+ * 16-byte aligned -> 64 bytes = 1 coalesced cache sector per row), reduces amax via 2 XOR shuffles,
+ * packs 8 int8 codes into 2 dwords, and reduces s0/s1 via 1 XOR shuffle. */
+__device__ __forceinline__ void cu_gg_load_quant_a64(
+    const uint16_t* __restrict__ a, int64_t a_ld, int64_t u_off,
+    const int64_t* __restrict__ smem_arow, int row_base,
+    RadGgmlQ8_1* __restrict__ smem_a, int tid) {
+    const int row   = row_base + (tid >> 2);
+    const int lane4 = tid & 3;
+    const int64_t ar = smem_arow[row];
+
+    float xv[8];
+    float amax = 0.0f;
+    if (ar >= 0) {
+        const uint16_t* ap = a + ar * a_ld + u_off + lane4 * 8;
+        if (((uintptr_t)ap & 15u) == 0u) {
+            const uint4 raw = *(const uint4*)ap;
+            const uint32_t w[4] = { raw.x, raw.y, raw.z, raw.w };
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                xv[2 * i + 0] = cu_gg_bf2f((uint16_t)(w[i] & 0xFFFFu));
+                xv[2 * i + 1] = cu_gg_bf2f((uint16_t)(w[i] >> 16));
+            }
+        } else {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) xv[i] = cu_gg_bf2f(ap[i]);
+        }
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) amax = fmaxf(amax, fabsf(xv[i]));
+    } else {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) xv[i] = 0.0f;
+    }
+
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+
+    const float d  = amax * (1.0f / 127.0f);
+    const float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+
+    int qv[8];
+    int32_t sum = 0;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        int qi = __float2int_rn(xv[i] * id);
+        if (qi > 127) qi = 127;
+        if (qi < -127) qi = -127;
+        qv[i] = qi;
+        sum += qi;
+    }
+
+    smem_a[row].q[2 * lane4 + 0] = rad_ggml_pack_i8x4(qv[0], qv[1], qv[2], qv[3]);
+    smem_a[row].q[2 * lane4 + 1] = rad_ggml_pack_i8x4(qv[4], qv[5], qv[6], qv[7]);
+
+    const int32_t half_sum = sum + __shfl_xor_sync(0xFFFFFFFFu, sum, 1);
+    if (lane4 == 0) {
+        smem_a[row].d  = d;
+        smem_a[row].s0 = d * (float)half_sum;
+    } else if (lane4 == 2) {
+        smem_a[row].s1 = d * (float)half_sum;
+    }
+}
+
+/* 128x128 output tile per 256-thread block (8 warps arranged 2x4, each warp owns 64x32 = 4x4
+ * m16n8 tiles), stepping K by 64 (2x 32-element slabs per barrier) so all 256 threads stay active
+ * during both coalesced A quantization and weight unpacking. */
 template <int T, bool OUT_F32, bool MOE>
-__global__ void __launch_bounds__(128, 4)
+__global__ void __launch_bounds__(256, 2)
 cu_gg_mma_i8_kernel(const uint16_t* __restrict__ a, int64_t a_ld, int64_t a_rows,
                     const uint8_t* __restrict__ w_base, const uint8_t* const* __restrict__ wtab,
                     size_t rb, size_t w_es,
@@ -102,17 +169,17 @@ cu_gg_mma_i8_kernel(const uint16_t* __restrict__ a, int64_t a_ld, int64_t a_rows
                     int M, int N, int K) {
     constexpr bool kUniform32 = rad_ggml_uniform_scale32(T);
 
-    const int tid   = (int)threadIdx.x;  /* 0..127 */
-    const int warp  = tid >> 5;          /* 0..3 */
+    const int tid   = (int)threadIdx.x;  /* 0..255 */
+    const int warp  = tid >> 5;          /* 0..7 */
     const int lane  = tid & 31;          /* 0..31 */
     const int gid   = lane >> 2;         /* 0..7 */
     const int tid_g = lane & 3;          /* 0..3 */
-    const int wy    = warp >> 1;         /* 0..1 -> 32 M rows (2x16) */
-    const int wx    = warp & 1;          /* 0..1 -> 32 N cols (4x8) */
+    const int wy    = warp >> 2;         /* 0..1 -> 64 M rows (4x16) */
+    const int wx    = warp & 3;          /* 0..3 -> 32 N cols (4x8) */
 
     int row_start = 0, row_end = M;
     const uint8_t* cur_w = w_base;
-    int m_tile_base = (int)blockIdx.y * 64;
+    int m_tile_base = (int)blockIdx.y * 128;
     if constexpr (MOE) {
         const int e = (int)blockIdx.y;
         row_start = expert_off[e];
@@ -122,18 +189,18 @@ cu_gg_mma_i8_kernel(const uint16_t* __restrict__ a, int64_t a_ld, int64_t a_rows
         m_tile_base = row_start;
     }
 
-    const int n0 = (int)blockIdx.x * 64;
+    const int n0 = (int)blockIdx.x * 128;
     const int n_units = K >> 5;
 
-    __shared__ RadGgmlQ8_1  smem_a[64];
-    __shared__ CuGgmlW32Pad smem_w[64];
-    __shared__ int64_t      smem_arow[64];
+    __shared__ RadGgmlQ8_1  smem_a[2][128];
+    __shared__ CuGgmlW32Pad smem_w[2][128];
+    __shared__ int64_t      smem_arow[128];
 
-    const int m_loop_end = MOE ? row_end : ((m_tile_base + 64 < M) ? (m_tile_base + 64) : M);
-    for (int m0 = m_tile_base; m0 < m_loop_end; m0 += 64) {
-        const int m_lim = MOE ? ((row_end - m0 < 64) ? (row_end - m0) : 64)
-                              : ((M - m0 < 64) ? (M - m0) : 64);
-        if (tid < 64) {
+    const int m_loop_end = MOE ? row_end : ((m_tile_base + 128 < M) ? (m_tile_base + 128) : M);
+    for (int m0 = m_tile_base; m0 < m_loop_end; m0 += 128) {
+        const int m_lim = MOE ? ((row_end - m0 < 128) ? (row_end - m0) : 128)
+                              : ((M - m0 < 128) ? (M - m0) : 128);
+        if (tid < 128) {
             if (tid < m_lim) {
                 if constexpr (MOE) {
                     const int s = m0 + tid;
@@ -153,99 +220,101 @@ cu_gg_mma_i8_kernel(const uint16_t* __restrict__ a, int64_t a_ld, int64_t a_rows
         }
         __syncthreads();
 
-        float acc[2][4][4];
+        float acc[4][4][4];
         #pragma unroll
-        for (int mt = 0; mt < 2; ++mt)
+        for (int mt = 0; mt < 4; ++mt)
             #pragma unroll
             for (int nt = 0; nt < 4; ++nt)
                 #pragma unroll
                 for (int c = 0; c < 4; ++c) acc[mt][nt][c] = 0.0f;
 
-        for (int u = 0; u < n_units; ++u) {
-            /* All 128 threads busy: 0..63 quantize 64 activation slabs, 64..127 unpack 64 weights. */
-            if (tid < 64) {
-                const int64_t ar = smem_arow[tid];
-                if (ar >= 0) {
-                    const uint16_t* ap = a + ar * a_ld + (int64_t)u * 32;
-                    float xv[32];
-                    #pragma unroll
-                    for (int k = 0; k < 32; ++k) xv[k] = cu_gg_bf2f(ap[k]);
-                    rad_ggml_quantize_q8_1(xv, &smem_a[tid]);
-                } else {
-                    RadGgmlQ8_1 z{};
-                    smem_a[tid] = z;
-                }
-            } else {
-                const int wn = tid - 64;
+        for (int u = 0; u < n_units; u += 2) {
+            const int nu = (u + 1 < n_units) ? 2 : 1;
+
+            /* Coalesced BF16 -> Q8_1 quantization of 128 rows x nu slabs (all 256 threads). */
+            cu_gg_load_quant_a64(a, a_ld, (int64_t)u * 32, smem_arow, 0,  smem_a[0], tid);
+            cu_gg_load_quant_a64(a, a_ld, (int64_t)u * 32, smem_arow, 64, smem_a[0], tid);
+            if (nu == 2) {
+                cu_gg_load_quant_a64(a, a_ld, (int64_t)(u + 1) * 32, smem_arow, 0,  smem_a[1], tid);
+                cu_gg_load_quant_a64(a, a_ld, (int64_t)(u + 1) * 32, smem_arow, 64, smem_a[1], tid);
+            }
+
+            /* Unpack 128 weight rows x nu slabs in parallel (warps 0..3 -> slab 0, warps 4..7 ->
+             * slab 1, keeping uniform u&1 parity across every warp for zero branch divergence). */
+            const int ws = tid >> 7;
+            const int wn = tid & 127;
+            if (ws < nu) {
                 if (n0 + wn < N) {
-                    rad_ggml_unpack_w32_q8<T>(cur_w + (size_t)(n0 + wn) * rb, u, &smem_w[wn].w);
+                    rad_ggml_unpack_w32_q8<T>(cur_w + (size_t)(n0 + wn) * rb, u + ws,
+                                              &smem_w[ws][wn].w);
                 } else {
                     RadGgmlW32Q8 z{};
-                    smem_w[wn].w = z;
+                    smem_w[ws][wn].w = z;
                 }
             }
             __syncthreads();
 
-            /* Load B fragments (4 N-tiles x 2 halves = 8 regs) once across both M-tiles. */
-            uint32_t b0[4], b1[4];
-            #pragma unroll
-            for (int nt = 0; nt < 4; ++nt) {
-                const int w_idx = wx * 32 + nt * 8 + gid;
-                b0[nt] = (uint32_t)smem_w[w_idx].w.q[tid_g];
-                b1[nt] = (uint32_t)smem_w[w_idx].w.q[4 + tid_g];
-            }
-
-            #pragma unroll
-            for (int mt = 0; mt < 2; ++mt) {
-                const int mr0 = wy * 32 + mt * 16 + gid;
-                const int mr1 = mr0 + 8;
-
-                const uint32_t a0 = (uint32_t)smem_a[mr0].q[tid_g];
-                const uint32_t a1 = (uint32_t)smem_a[mr1].q[tid_g];
-                const uint32_t a2 = (uint32_t)smem_a[mr0].q[4 + tid_g];
-                const uint32_t a3 = (uint32_t)smem_a[mr1].q[4 + tid_g];
-
-                const float ad0  = smem_a[mr0].d;
-                const float ad1  = smem_a[mr1].d;
-                const float as00 = smem_a[mr0].s0;
-                const float as01 = smem_a[mr0].s1;
-                const float as10 = smem_a[mr1].s0;
-                const float as11 = smem_a[mr1].s1;
-
+            for (int s = 0; s < nu; ++s) {
+                uint32_t b0[4], b1[4];
                 #pragma unroll
                 for (int nt = 0; nt < 4; ++nt) {
-                    const int nc0 = wx * 32 + nt * 8 + 2 * tid_g;
-                    const int nc1 = nc0 + 1;
+                    const int w_idx = wx * 32 + nt * 8 + gid;
+                    b0[nt] = (uint32_t)smem_w[s][w_idx].w.q[tid_g];
+                    b1[nt] = (uint32_t)smem_w[s][w_idx].w.q[4 + tid_g];
+                }
 
-                    if constexpr (kUniform32) {
-                        int32_t d0, d1, d2, d3;
-                        cu_mma_m16n8k32_s8(d0, d1, d2, d3, a0, a1, a2, a3, b0[nt], b1[nt],
-                                           0, 0, 0, 0);
-                        const float wd0 = smem_w[nc0].w.d0;
-                        const float wm0 = smem_w[nc0].w.m0;
-                        const float wd1 = smem_w[nc1].w.d0;
-                        const float wm1 = smem_w[nc1].w.m0;
-                        const float s0  = as00 + as01;
-                        const float s1  = as10 + as11;
-                        acc[mt][nt][0] += (wd0 * ad0) * (float)d0 + wm0 * s0;
-                        acc[mt][nt][1] += (wd1 * ad0) * (float)d1 + wm1 * s0;
-                        acc[mt][nt][2] += (wd0 * ad1) * (float)d2 + wm0 * s1;
-                        acc[mt][nt][3] += (wd1 * ad1) * (float)d3 + wm1 * s1;
-                    } else {
-                        int32_t p0, p1, p2, p3;
-                        int32_t q0, q1, q2, q3;
-                        cu_mma_m16n8k16_s8(p0, p1, p2, p3, a0, a1, b0[nt], 0, 0, 0, 0);
-                        cu_mma_m16n8k16_s8(q0, q1, q2, q3, a2, a3, b1[nt], 0, 0, 0, 0);
-                        const RadGgmlW32Q8& w0 = smem_w[nc0].w;
-                        const RadGgmlW32Q8& w1 = smem_w[nc1].w;
-                        acc[mt][nt][0] += (w0.d0 * ad0) * (float)p0 + w0.m0 * as00 +
-                                          (w0.d1 * ad0) * (float)q0 + w0.m1 * as01;
-                        acc[mt][nt][1] += (w1.d0 * ad0) * (float)p1 + w1.m0 * as00 +
-                                          (w1.d1 * ad0) * (float)q1 + w1.m1 * as01;
-                        acc[mt][nt][2] += (w0.d0 * ad1) * (float)p2 + w0.m0 * as10 +
-                                          (w0.d1 * ad1) * (float)q2 + w0.m1 * as11;
-                        acc[mt][nt][3] += (w1.d0 * ad1) * (float)p3 + w1.m0 * as10 +
-                                          (w1.d1 * ad1) * (float)q3 + w1.m1 * as11;
+                #pragma unroll
+                for (int mt = 0; mt < 4; ++mt) {
+                    const int mr0 = wy * 64 + mt * 16 + gid;
+                    const int mr1 = mr0 + 8;
+
+                    const uint32_t a0 = (uint32_t)smem_a[s][mr0].q[tid_g];
+                    const uint32_t a1 = (uint32_t)smem_a[s][mr1].q[tid_g];
+                    const uint32_t a2 = (uint32_t)smem_a[s][mr0].q[4 + tid_g];
+                    const uint32_t a3 = (uint32_t)smem_a[s][mr1].q[4 + tid_g];
+
+                    const float ad0  = smem_a[s][mr0].d;
+                    const float ad1  = smem_a[s][mr1].d;
+                    const float as00 = smem_a[s][mr0].s0;
+                    const float as01 = smem_a[s][mr0].s1;
+                    const float as10 = smem_a[s][mr1].s0;
+                    const float as11 = smem_a[s][mr1].s1;
+
+                    #pragma unroll
+                    for (int nt = 0; nt < 4; ++nt) {
+                        const int nc0 = wx * 32 + nt * 8 + 2 * tid_g;
+                        const int nc1 = nc0 + 1;
+
+                        if constexpr (kUniform32) {
+                            int32_t d0, d1, d2, d3;
+                            cu_mma_m16n8k32_s8(d0, d1, d2, d3, a0, a1, a2, a3, b0[nt], b1[nt],
+                                               0, 0, 0, 0);
+                            const float wd0 = smem_w[s][nc0].w.d0;
+                            const float wm0 = smem_w[s][nc0].w.m0;
+                            const float wd1 = smem_w[s][nc1].w.d0;
+                            const float wm1 = smem_w[s][nc1].w.m0;
+                            const float s0  = as00 + as01;
+                            const float s1  = as10 + as11;
+                            acc[mt][nt][0] += (wd0 * ad0) * (float)d0 + wm0 * s0;
+                            acc[mt][nt][1] += (wd1 * ad0) * (float)d1 + wm1 * s0;
+                            acc[mt][nt][2] += (wd0 * ad1) * (float)d2 + wm0 * s1;
+                            acc[mt][nt][3] += (wd1 * ad1) * (float)d3 + wm1 * s1;
+                        } else {
+                            int32_t p0, p1, p2, p3;
+                            int32_t q0, q1, q2, q3;
+                            cu_mma_m16n8k16_s8(p0, p1, p2, p3, a0, a1, b0[nt], 0, 0, 0, 0);
+                            cu_mma_m16n8k16_s8(q0, q1, q2, q3, a2, a3, b1[nt], 0, 0, 0, 0);
+                            const RadGgmlW32Q8& w0 = smem_w[s][nc0].w;
+                            const RadGgmlW32Q8& w1 = smem_w[s][nc1].w;
+                            acc[mt][nt][0] += (w0.d0 * ad0) * (float)p0 + w0.m0 * as00 +
+                                              (w0.d1 * ad0) * (float)q0 + w0.m1 * as01;
+                            acc[mt][nt][1] += (w1.d0 * ad0) * (float)p1 + w1.m0 * as00 +
+                                              (w1.d1 * ad0) * (float)q1 + w1.m1 * as01;
+                            acc[mt][nt][2] += (w0.d0 * ad1) * (float)p2 + w0.m0 * as10 +
+                                              (w0.d1 * ad1) * (float)q2 + w0.m1 * as11;
+                            acc[mt][nt][3] += (w1.d0 * ad1) * (float)p3 + w1.m0 * as10 +
+                                              (w1.d1 * ad1) * (float)q3 + w1.m1 * as11;
+                        }
                     }
                 }
             }
@@ -253,8 +322,8 @@ cu_gg_mma_i8_kernel(const uint16_t* __restrict__ a, int64_t a_ld, int64_t a_rows
         }
 
         #pragma unroll
-        for (int mt = 0; mt < 2; ++mt) {
-            const int mr0 = wy * 32 + mt * 16 + gid;
+        for (int mt = 0; mt < 4; ++mt) {
+            const int mr0 = wy * 64 + mt * 16 + gid;
             const int mr1 = mr0 + 8;
             const bool in0 = mr0 < m_lim;
             const bool in1 = mr1 < m_lim;
@@ -471,13 +540,15 @@ void cu_gg_launch_one(bool use_tc, cudaStream_t stream,
                       int top_k, int sorted_a,
                       void* y, int64_t y_ld,
                       int M, int N, int K, int n_expert) {
-    const dim3 grid((unsigned)((N + 63) / 64),
-                    MOE ? (unsigned)n_expert : (unsigned)((M + 63) / 64), 1u);
     if (use_tc) {
-        cu_gg_mma_i8_kernel<T, OUT_F32, MOE><<<grid, 128, 0, stream>>>(
+        const dim3 grid((unsigned)((N + 127) / 128),
+                        MOE ? (unsigned)n_expert : (unsigned)((M + 127) / 128), 1u);
+        cu_gg_mma_i8_kernel<T, OUT_F32, MOE><<<grid, 256, 0, stream>>>(
             a, a_ld, a_rows, w_base, wtab, rb, w_es, sorted_tok, expert_off, top_k, sorted_a,
             y, y_ld, M, N, K);
     } else {
+        const dim3 grid((unsigned)((N + 63) / 64),
+                        MOE ? (unsigned)n_expert : (unsigned)((M + 63) / 64), 1u);
         cu_gg_tiled_dp4a_kernel<T, OUT_F32, MOE><<<grid, 256, 0, stream>>>(
             a, a_ld, a_rows, w_base, wtab, rb, w_es, sorted_tok, expert_off, top_k, sorted_a,
             y, y_ld, M, N, K);
