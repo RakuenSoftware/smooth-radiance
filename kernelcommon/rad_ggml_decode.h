@@ -161,7 +161,7 @@ RAD_GG_HD int32_t rad_ggml_pack_i8x4(int a, int b, int c, int d) {
 
 /* Branchless 4-op hardware v_perm_b32 LUT for IQ4_NL / IQ4_XS (Strata rdna_mmvq.cu).
  * Packs the 16-entry kvalues_iq4nl table into 4 SGPR constants on AMD HIP (zero LDS/mem reads). */
-RAD_GG_HD int32_t rad_ggml_iq4_lut4(uint32_t idx) {
+RAD_GG_D int32_t rad_ggml_iq4_lut4(uint32_t idx) {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__)
     const uint32_t t0 = 0xBFAD9881u, t1 = 0xF6EADDCFu, t2 = 0x26190D01u, t3 = 0x71594535u;
     const uint32_t sel = idx & 0x07070707u;
@@ -238,18 +238,6 @@ RAD_GG_HD int32_t rad_ggml_sdot4(int32_t a, int32_t b, int32_t c) {
                   b2 = (int8_t)((b >> 16) & 0xFF), b3 = (int8_t)((b >> 24) & 0xFF);
     return c + a0 * b0 + a1 * b1 + a2 * b2 + a3 * b3;
 #endif
-}
-
-/* Pack 4 unsigned grid bytes (each in [0..63]) with 4 sign bits (1 = negate) into signed int8x4. */
-RAD_GG_HD int32_t rad_ggml_sign_pack4(uint32_t g4, uint32_t s4) {
-    const int v0 = (int)(g4 & 0xFFu);
-    const int v1 = (int)((g4 >> 8) & 0xFFu);
-    const int v2 = (int)((g4 >> 16) & 0xFFu);
-    const int v3 = (int)((g4 >> 24) & 0xFFu);
-    return rad_ggml_pack_i8x4((s4 & 1u) ? -v0 : v0,
-                              (s4 & 2u) ? -v1 : v1,
-                              (s4 & 4u) ? -v2 : v2,
-                              (s4 & 8u) ? -v3 : v3);
 }
 
 /* Pack 4 signed IQ1 grid bytes (each in {-1, 0, +1}) scaled by 8 with offset d8 in {-1, +1}
