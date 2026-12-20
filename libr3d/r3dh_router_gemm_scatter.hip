@@ -236,6 +236,8 @@ struct RgGeom {
     uint32_t M, K, n_expert, n_local, top_k, lg_ld;
     int32_t  norm, base;
     uint32_t sk, tpb, nrb, skg, m16, mt, cpb;
+    int32_t  skip_rank_from, skip_renorm;
+    float    skip_min_ratio;
 };
 
 /* `lg` is neither const nor __restrict__: every block writes it and the last one reads it back. */
@@ -329,7 +331,8 @@ __device__ __forceinline__ void router_gemm_topk_scatter_kernel_body(
     const r3dh_routertopk::SlotSink snk{sl.e, g.base, g.n_local, prot};
     for (uint32_t m = wave; m < g.M; m += NW)
         r3dh_routertopk::router_topk_row<MAXOWN>(lg, ids, w, m, g.n_expert, g.top_k, g.lg_ld,
-                                                g.norm, lane, snk);
+                                                g.norm, lane, snk,
+                                                g.skip_rank_from, g.skip_min_ratio, g.skip_renorm);
     lds_barrier();
     scatter_small_place(sorted, off, cnt, g.M * g.top_k, g.n_local, sl);
 }
@@ -589,6 +592,9 @@ extern "C" int r3dh_rad_router_gemm_topk_scatter(const RadArgs* a, RadStream s) 
     g.nrb = (uint32_t)nrb;           g.skg = wg ? (uint32_t)(m16 ? skg : cg.sk) : 0u;
     g.m16 = m16 ? 1u : 0u;           g.mt = mt;
     g.cpb = (uint32_t)cpb;
+    g.skip_rank_from = (int32_t)r3dh_geti_or(a, "route_tail_skip_rank_from", 0);
+    g.skip_min_ratio = (float)r3dh_getf(a, "route_tail_skip_min_ratio", 0.0);
+    g.skip_renorm    = (int32_t)r3dh_geti_or(a, "route_tail_skip_renorm", 0);
     const dim3 grid((unsigned)(nrb + (wg ? 1 : 0)), (unsigned)((M + 15) / 16));
     /* The row requests chaining; the engine resolves it with `chain` (chain_pays). M <= 64 is the
      * row's own bound. */

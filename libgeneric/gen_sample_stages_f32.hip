@@ -405,6 +405,74 @@ __global__ __launch_bounds__(TH) void argmax_kernel(
     tok[m] = (int32_t)(~(uint32_t)(lds[0] & 0xffffffffull));
 }
 
+/* Two-stage split-vocab argmax for M <= 8 on large vocabularies (152K-256K): spreads the
+ * reduction across kArgmaxSplits = 32 workgroups per row (32 CUs instead of 1 CU on 96-CU GPUs). */
+constexpr uint32_t kArgmaxSplits = 32u;
+
+template <uint32_t TH, bool VEC>
+__global__ __launch_bounds__(TH) void argmax_split_stage1_kernel(
+    const float* __restrict__ lg, unsigned long long* __restrict__ partials,
+    uint32_t n_vocab, uint32_t lg_ld) {
+    __shared__ unsigned long long lds[TH / kWave];
+    const uint32_t m = blockIdx.x;
+    const uint32_t sp = blockIdx.y;
+    const float* __restrict__ row = lg + (size_t)m * lg_ld;
+    unsigned long long best = 0;
+
+    if (VEC) {
+        const uint32_t n4 = n_vocab >> 2;
+        const uint32_t chunk = (n4 + kArgmaxSplits - 1u) / kArgmaxSplits;
+        const uint32_t j0 = sp * chunk;
+        const uint32_t j1 = (j0 + chunk < n4) ? (j0 + chunk) : n4;
+        const float4* __restrict__ r4 = (const float4*)row;
+        for (uint32_t j = j0 + threadIdx.x; j < j1; j += TH) {
+            const float4 v = r4[j];
+            const uint32_t i = j << 2;
+            unsigned long long e;
+            e = ((unsigned long long)fkey(v.x) << 32) | (unsigned long long)(~(i + 0u));
+            if (e > best) best = e;
+            e = ((unsigned long long)fkey(v.y) << 32) | (unsigned long long)(~(i + 1u));
+            if (e > best) best = e;
+            e = ((unsigned long long)fkey(v.z) << 32) | (unsigned long long)(~(i + 2u));
+            if (e > best) best = e;
+            e = ((unsigned long long)fkey(v.w) << 32) | (unsigned long long)(~(i + 3u));
+            if (e > best) best = e;
+        }
+        if (sp == kArgmaxSplits - 1u) {
+            for (uint32_t i = (n4 << 2) + threadIdx.x; i < n_vocab; i += TH) {
+                const unsigned long long e =
+                    ((unsigned long long)fkey(row[i]) << 32) | (unsigned long long)(~i);
+                if (e > best) best = e;
+            }
+        }
+    } else {
+        const uint32_t chunk = (n_vocab + kArgmaxSplits - 1u) / kArgmaxSplits;
+        const uint32_t i0 = sp * chunk;
+        const uint32_t i1 = (i0 + chunk < n_vocab) ? (i0 + chunk) : n_vocab;
+        for (uint32_t i = i0 + threadIdx.x; i < i1; i += TH) {
+            const unsigned long long e =
+                ((unsigned long long)fkey(row[i]) << 32) | (unsigned long long)(~i);
+            if (e > best) best = e;
+        }
+    }
+    best = wave_max_u64(best);
+    const uint32_t lane = threadIdx.x & (kWave - 1), wave = threadIdx.x / kWave;
+    if (lane == 0) lds[wave] = best;
+    __syncthreads();
+    if (threadIdx.x != 0) return;
+    for (uint32_t w = 1; w < TH / kWave; ++w) if (lds[w] > lds[0]) lds[0] = lds[w];
+    partials[(size_t)m * kArgmaxSplits + sp] = lds[0];
+}
+
+__global__ __launch_bounds__(kWave) void argmax_split_stage2_kernel(
+    const unsigned long long* __restrict__ partials, int32_t* __restrict__ tok) {
+    const uint32_t m = blockIdx.x;
+    const uint32_t lane = threadIdx.x;
+    unsigned long long best = (lane < kArgmaxSplits) ? partials[(size_t)m * kArgmaxSplits + lane] : 0ull;
+    best = wave_max_u64(best);
+    if (lane == 0) tok[m] = (int32_t)(~(uint32_t)(best & 0xffffffffull));
+}
+
 // ---------------------------------------------------------------------------- sample_topk
 //
 // The radix select: four passes over the row, most significant byte first, narrowing a prefix of
@@ -1432,6 +1500,14 @@ extern "C" int gen_rad_sample_penalties(const RadArgs* a, RadStream s) {
 }
 extern "C" int gen_rad_sample_dry(const RadArgs* a, RadStream s) { return penal(a, 1, s); }
 
+extern "C" int64_t gen_rad_sample_argmax_scratch(const RadArgs* a) {
+    long long M = 1;
+    if (a) (void)rad_args_geti(a, "M", &M);
+    if (M < 1) M = 1;
+    if (M > 8) return 0; /* >8 rows already fill enough CUs in 1 launch */
+    return (int64_t)M * (int64_t)kArgmaxSplits * (int64_t)sizeof(unsigned long long);
+}
+
 extern "C" int gen_rad_sample_argmax(const RadArgs* a, RadStream s) {
     const RadTensor* lg;
     long long M = 0, nv = 0, ld = 0;
@@ -1440,6 +1516,18 @@ extern "C" int gen_rad_sample_argmax(const RadArgs* a, RadStream s) {
     if (!tok) return GEN_NO(RAD_E_INVAL);
     GEN_NEED(dt_i32(tok));
     if (!gen_contig(tok) || gen_numel(tok) < M) return GEN_NO(RAD_E_SHAPE);
+    const int64_t need = M * (int64_t)kArgmaxSplits * (int64_t)sizeof(unsigned long long);
+    if (M <= 8 && nv >= 16384 && a->scratch && a->scratch_bytes >= need) {
+        const long lg_addr = gen_addr(lg);
+        const bool vec = ((uintptr_t)lg_addr % (4 * sizeof(float)) == 0) && ((uint32_t)ld % 4u == 0u);
+        auto* k1 = vec ? argmax_split_stage1_kernel<256, true> : argmax_split_stage1_kernel<256, false>;
+        const int rc1 = stage_rc(gen_emit(s, k1, dim3((uint32_t)M, kArgmaxSplits), dim3(256), 0,
+                                          (const float*)lg_addr, (unsigned long long*)a->scratch,
+                                          (uint32_t)nv, (uint32_t)ld));
+        if (rc1 != RAD_OK) return rc1;
+        return stage_rc(gen_emit(s, argmax_split_stage2_kernel, dim3((uint32_t)M), dim3(kWave), 0,
+                                 (const unsigned long long*)a->scratch, (int32_t*)gen_addr(tok)));
+    }
     return gen_sample_argmax_f32(gen_addr(lg), gen_addr(tok), (int)M, (int)nv, (int)ld,
                                  (long)(uintptr_t)s);
 }

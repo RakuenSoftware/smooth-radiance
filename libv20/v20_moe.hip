@@ -2747,3 +2747,479 @@ extern "C" int v20_rad_layout_moe_i8(const RadParam* p, int n_p, int operand,
 
     return RAD_E_UNSUPPORTED; /* keep container bytes row-major in place */
 }
+
+/* ================================================================== 6. Quantized MoE GEMM parity
+ *    (fp8a8 / fp8a8f32, w4a8, mxfp4a8) for Vega 20 (MI50/MI60, gfx906, wave64)
+ *
+ * All three share the exact run-aligned FM=4 blockmap (v20_moe_blockmap_kernel) and launch 4
+ * waves/WG x 4 cols/wave = 16 cols/WG (16 lanes per col, 8 elements per lane per 128-group),
+ * reusing each expert's weight fetch across up to 4 rows in a run with hardware sdot4 / fdot2. */
+
+namespace {
+
+inline int v20_moe_tab_of_4bit(const RadTensor* t, long long entries, long long rows,
+                               long long cols_elems, V20MoeTab* out) {
+    if (!t || !t->data || t->rank != 3 || (cols_elems & 1)) return V20_NO(RAD_E_SHAPE);
+    if (t->shape[0] < entries || t->shape[1] < rows || t->shape[2] < cols_elems)
+        return V20_NO(RAD_E_SHAPE);
+    if (t->stride[2] != 1 || t->stride[1] < cols_elems || (t->stride[1] & 1))
+        return V20_NO(RAD_E_STRIDE);
+    if (t->stride[0] < 0 || (t->stride[0] & 1)) return V20_NO(RAD_E_STRIDE);
+    out->tab = (const void* const*)t->data;
+    out->s0  = (unsigned long long)((uint64_t)t->stride[0] >> 1);
+    out->ld  = (int)(t->stride[1] >> 1); /* row stride in bytes */
+    out->pad = 0;
+    return RAD_OK;
+}
+
+__device__ __forceinline__ uint32_t v20_unpack_i4_lo(uint32_t pk) {
+    /* Low 4 nibbles (bits 0..15) -> 4 signed int8 bytes. */
+    const uint32_t n0 = (uint32_t)((int32_t)((pk & 0x0Fu) << 28) >> 28) & 0xFFu;
+    const uint32_t n1 = (uint32_t)((int32_t)(((pk >> 4) & 0x0Fu) << 28) >> 28) & 0xFFu;
+    const uint32_t n2 = (uint32_t)((int32_t)(((pk >> 8) & 0x0Fu) << 28) >> 28) & 0xFFu;
+    const uint32_t n3 = (uint32_t)((int32_t)(((pk >> 12) & 0x0Fu) << 28) >> 28) & 0xFFu;
+    return n0 | (n1 << 8) | (n2 << 16) | (n3 << 24);
+}
+
+template <bool A_SORTED>
+__global__ __launch_bounds__(256) void v20_moe_fp8a8_kernel(
+    const uint8_t* __restrict__ A, const float* __restrict__ AS,
+    V20MoeQTabs tabs, const int32_t* __restrict__ sorted, const uint32_t* __restrict__ bmap,
+    uint16_t* __restrict__ Y, int T, int arows, int N_out, int N_even, int N_odd,
+    int K_even, int K_odd, int top_k, int a_ld, int sa_ld, int y_ld)
+{
+    const uint32_t mb = (uint32_t)blockIdx.y + (uint32_t)blockIdx.z * 65535u;
+    (void)T;
+    const uint32_t n_blocks = bmap[0];
+    if (mb >= n_blocks) return;
+    const uint32_t e     = bmap[1u + mb * 3u + 0u];
+    const uint32_t r0    = bmap[1u + mb * 3u + 1u];
+    const uint32_t count = bmap[1u + mb * 3u + 2u];
+
+    const uint32_t tid   = (uint32_t)threadIdx.x;
+    const uint32_t wave  = tid >> 6;
+    const uint32_t lane  = tid & 63u;
+    const uint32_t c_loc = lane >> 4;   /* 0..3: 4 cols per wave */
+    const uint32_t kl    = lane & 15u;  /* 0..15: 16 lanes/col x 8 elems = 128 group */
+    const int n = (int)(blockIdx.x * 16u + wave * 4u + c_loc);
+    if (n >= N_out) return;
+
+    const int cls = (int)(e & 1u);
+    const int e2  = (int)(e >> 1);
+    const int Ne  = cls ? N_odd : N_even;
+    const int Ke  = cls ? K_odd : K_even;
+    if (n >= Ne) {
+        if (kl == 0u) {
+            for (uint32_t r = 0u; r < count; ++r)
+                Y[(size_t)(r0 + r) * (size_t)y_ld + (size_t)n] = 0u;
+        }
+        return;
+    }
+
+    int tok[4];
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        if ((uint32_t)r < count) {
+            const int32_t s = sorted[r0 + (uint32_t)r];
+            const int t = (s < 0) ? -1 : (A_SORTED ? (int)(r0 + (uint32_t)r) : (s / top_k));
+            tok[r] = (t >= 0 && t < arows) ? t : -1;
+        } else {
+            tok[r] = -1;
+        }
+    }
+
+    const uint8_t* wrow = v20_moe_tab_at(tabs.w[cls], e2) + (size_t)n * (size_t)tabs.w[cls].ld;
+    const uint8_t* ws_base = v20_moe_tab_at(tabs.s[cls], e2);
+    const int sdt = tabs.sdt[cls];
+    const int sb = (sdt == 2) ? 4 : 2;
+    const int ws_row = n >> 7; /* 128x128 block scale */
+    const uint8_t* ws_ptr = ws_base + (size_t)ws_row * (size_t)tabs.s[cls].ld * (size_t)sb;
+
+    float acc[4] = { 0.f, 0.f, 0.f, 0.f };
+    const int nb = Ke >> 7;
+    for (int b = 0; b < nb; ++b) {
+        const int ko = (b << 7) + (int)(kl << 3);
+        const uint32_t w0 = *(const uint32_t*)(wrow + ko);
+        const uint32_t w1 = *(const uint32_t*)(wrow + ko + 4);
+        uint32_t bh0, bh1, bh2, bh3;
+        e4m3x4_to_f16x4(w0, bh0, bh1);
+        e4m3x4_to_f16x4(w1, bh2, bh3);
+        const float sw = v20_moe_load_scale(ws_ptr + (size_t)b * (size_t)sb, sdt);
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            if (tok[r] < 0) continue;
+            const uint8_t* arow = A + (size_t)tok[r] * (size_t)a_ld + ko;
+            const uint32_t a0 = *(const uint32_t*)(arow);
+            const uint32_t a1 = *(const uint32_t*)(arow + 4);
+            uint32_t ah0, ah1, ah2, ah3;
+            e4m3x4_to_f16x4(a0, ah0, ah1);
+            e4m3x4_to_f16x4(a1, ah2, ah3);
+            float s = dot4_f16x4(ah0, ah1, bh0, bh1, 0.0f);
+            s = dot4_f16x4(ah2, ah3, bh2, bh3, s);
+            s = v20_xor_sum<16>(s);
+            const float sa = AS[(size_t)tok[r] * (size_t)sa_ld + b];
+            acc[r] += (s * sa) * sw;
+        }
+    }
+    if (kl == 0u) {
+        for (uint32_t r = 0u; r < count; ++r)
+            Y[(size_t)(r0 + r) * (size_t)y_ld + (size_t)n] =
+                (tok[r] >= 0) ? f32_to_bf16(acc[r]) : 0u;
+    }
+}
+
+template <bool A_SORTED>
+__global__ __launch_bounds__(256) void v20_moe_w4a8_kernel(
+    const int8_t* __restrict__ A, const float* __restrict__ AS,
+    V20MoeQTabs tabs, const int32_t* __restrict__ sorted, const uint32_t* __restrict__ bmap,
+    uint16_t* __restrict__ Y, int T, int arows, int N_out, int N_even, int N_odd,
+    int K_even, int K_odd, int top_k, int a_ld, int sa_ld, int y_ld)
+{
+    const uint32_t mb = (uint32_t)blockIdx.y + (uint32_t)blockIdx.z * 65535u;
+    (void)T;
+    if (mb >= bmap[0]) return;
+    const uint32_t e     = bmap[1u + mb * 3u + 0u];
+    const uint32_t r0    = bmap[1u + mb * 3u + 1u];
+    const uint32_t count = bmap[1u + mb * 3u + 2u];
+
+    const uint32_t tid   = (uint32_t)threadIdx.x;
+    const uint32_t wave  = tid >> 6;
+    const uint32_t lane  = tid & 63u;
+    const uint32_t c_loc = lane >> 4;
+    const uint32_t kl    = lane & 15u;
+    const int n = (int)(blockIdx.x * 16u + wave * 4u + c_loc);
+    if (n >= N_out) return;
+
+    const int cls = (int)(e & 1u);
+    const int e2  = (int)(e >> 1);
+    const int Ne  = cls ? N_odd : N_even;
+    const int Ke  = cls ? K_odd : K_even;
+    if (n >= Ne) {
+        if (kl == 0u)
+            for (uint32_t r = 0u; r < count; ++r)
+                Y[(size_t)(r0 + r) * (size_t)y_ld + (size_t)n] = 0u;
+        return;
+    }
+
+    int tok[4];
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        if ((uint32_t)r < count) {
+            const int32_t s = sorted[r0 + (uint32_t)r];
+            const int t = (s < 0) ? -1 : (A_SORTED ? (int)(r0 + (uint32_t)r) : (s / top_k));
+            tok[r] = (t >= 0 && t < arows) ? t : -1;
+        } else {
+            tok[r] = -1;
+        }
+    }
+
+    const uint8_t* wrow = v20_moe_tab_at(tabs.w[cls], e2) + (size_t)n * (size_t)tabs.w[cls].ld;
+    const uint8_t* ws_base = v20_moe_tab_at(tabs.s[cls], e2);
+    const int sdt = tabs.sdt[cls];
+    const int sb = (sdt == 2) ? 4 : 2;
+    const uint8_t* ws_ptr = ws_base + (size_t)n * (size_t)tabs.s[cls].ld * (size_t)sb;
+
+    float acc[4] = { 0.f, 0.f, 0.f, 0.f };
+    const int nb = Ke >> 7;
+    for (int b = 0; b < nb; ++b) {
+        const int ko = (b << 7) + (int)(kl << 3);
+        const uint32_t pk = *(const uint32_t*)(wrow + (ko >> 1));
+        const uint32_t b0 = v20_unpack_i4_lo(pk);
+        const uint32_t b1 = v20_unpack_i4_lo(pk >> 16);
+        const float sw = v20_moe_load_scale(ws_ptr + (size_t)b * (size_t)sb, sdt);
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            if (tok[r] < 0) continue;
+            const int8_t* arow = A + (size_t)tok[r] * (size_t)a_ld + ko;
+            const uint32_t a0 = *(const uint32_t*)(arow);
+            const uint32_t a1 = *(const uint32_t*)(arow + 4);
+            int32_t isum = sdot4_i8x4(a0, b0, 0);
+            isum = sdot4_i8x4(a1, b1, isum);
+            isum = v20_xor_sum_i32<16>(isum);
+            const float sa = AS[(size_t)tok[r] * (size_t)sa_ld + b];
+            acc[r] += ((float)isum * sa) * sw;
+        }
+    }
+    if (kl == 0u) {
+        for (uint32_t r = 0u; r < count; ++r)
+            Y[(size_t)(r0 + r) * (size_t)y_ld + (size_t)n] =
+                (tok[r] >= 0) ? f32_to_bf16(acc[r]) : 0u;
+    }
+}
+
+template <bool A_SORTED>
+__global__ __launch_bounds__(256) void v20_moe_mxfp4a8_kernel(
+    const uint8_t* __restrict__ A, const float* __restrict__ AS,
+    V20MoeQTabs tabs, const int32_t* __restrict__ sorted, const uint32_t* __restrict__ bmap,
+    uint16_t* __restrict__ Y, int T, int arows, int N_out, int N_even, int N_odd,
+    int K_even, int K_odd, int top_k, int a_ld, int sa_ld, int y_ld)
+{
+    const uint32_t mb = (uint32_t)blockIdx.y + (uint32_t)blockIdx.z * 65535u;
+    (void)T;
+    if (mb >= bmap[0]) return;
+    const uint32_t e     = bmap[1u + mb * 3u + 0u];
+    const uint32_t r0    = bmap[1u + mb * 3u + 1u];
+    const uint32_t count = bmap[1u + mb * 3u + 2u];
+
+    const uint32_t tid   = (uint32_t)threadIdx.x;
+    const uint32_t wave  = tid >> 6;
+    const uint32_t lane  = tid & 63u;
+    const uint32_t c_loc = lane >> 4;
+    const uint32_t kl    = lane & 15u; /* 16 lanes x 8 elems = 128 elems = 4 OCP 32-blocks */
+    const int n = (int)(blockIdx.x * 16u + wave * 4u + c_loc);
+    if (n >= N_out) return;
+
+    const int cls = (int)(e & 1u);
+    const int e2  = (int)(e >> 1);
+    const int Ne  = cls ? N_odd : N_even;
+    const int Ke  = cls ? K_odd : K_even;
+    if (n >= Ne) {
+        if (kl == 0u)
+            for (uint32_t r = 0u; r < count; ++r)
+                Y[(size_t)(r0 + r) * (size_t)y_ld + (size_t)n] = 0u;
+        return;
+    }
+
+    int tok[4];
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        if ((uint32_t)r < count) {
+            const int32_t s = sorted[r0 + (uint32_t)r];
+            const int t = (s < 0) ? -1 : (A_SORTED ? (int)(r0 + (uint32_t)r) : (s / top_k));
+            tok[r] = (t >= 0 && t < arows) ? t : -1;
+        } else {
+            tok[r] = -1;
+        }
+    }
+
+    const uint8_t* wrow = v20_moe_tab_at(tabs.w[cls], e2) + (size_t)n * (size_t)tabs.w[cls].ld;
+    const uint8_t* ws_ptr = v20_moe_tab_at(tabs.s[cls], e2) + (size_t)n * (size_t)tabs.s[cls].ld;
+
+    float acc[4] = { 0.f, 0.f, 0.f, 0.f };
+    const int nb = Ke >> 7;
+    const int sub32 = (int)(kl >> 2); /* 0..3: which 32-block inside the 128-group */
+    for (int b = 0; b < nb; ++b) {
+        const int ko = (b << 7) + (int)(kl << 3);
+        const uint32_t pk = *(const uint32_t*)(wrow + (ko >> 1));
+        uint32_t bh0, bh1, bh2, bh3;
+        fp4_e2m1x8_to_f16x8(pk, bh0, bh1, bh2, bh3);
+        const float sw = e8m0_to_f32(ws_ptr[(b << 2) + sub32]);
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            if (tok[r] < 0) continue;
+            const uint8_t* arow = A + (size_t)tok[r] * (size_t)a_ld + ko;
+            const uint32_t a0 = *(const uint32_t*)(arow);
+            const uint32_t a1 = *(const uint32_t*)(arow + 4);
+            uint32_t ah0, ah1, ah2, ah3;
+            e4m3x4_to_f16x4(a0, ah0, ah1);
+            e4m3x4_to_f16x4(a1, ah2, ah3);
+            float s = dot4_f16x4(ah0, ah1, bh0, bh1, 0.0f);
+            s = dot4_f16x4(ah2, ah3, bh2, bh3, s);
+            /* Multiply by this 32-block's E8M0 scale before summing across all 16 lanes. */
+            s = v20_xor_sum<16>(s * sw);
+            const float sa = AS[(size_t)tok[r] * (size_t)sa_ld + b];
+            acc[r] += s * sa;
+        }
+    }
+    if (kl == 0u) {
+        for (uint32_t r = 0u; r < count; ++r)
+            Y[(size_t)(r0 + r) * (size_t)y_ld + (size_t)n] =
+                (tok[r] >= 0) ? f32_to_bf16(acc[r]) : 0u;
+    }
+}
+
+enum class V20MoeQKind { Fp8A8, W4A8, MxFp4A8 };
+
+static int v20_moe_gemm_q_common(const RadArgs* a, RadStream stream, V20MoeQKind kind) {
+    if (!a || a->n_t < 9) return V20_NO(RAD_E_INVAL);
+    const RadTensor* A   = v20_opt(a, 0);
+    const RadTensor* AS  = v20_opt(a, 1);
+    const RadTensor* W0  = v20_opt(a, 2);
+    const RadTensor* WS0 = v20_opt(a, 3);
+    const RadTensor* ST  = v20_opt(a, 4);
+    const RadTensor* OF  = v20_opt(a, 5);
+    const RadTensor* W1  = v20_opt(a, 6);
+    const RadTensor* WS1 = v20_opt(a, 7);
+    const RadTensor* Y   = v20_opt(a, 8);
+    if (!A || !AS || !W0 || !WS0 || !ST || !OF || !Y) return V20_NO(RAD_E_INVAL);
+    if (!A->data || !AS->data || !W0->data || !WS0->data || !ST->data || !OF->data || !Y->data)
+        return V20_NO(RAD_E_INVAL);
+    if (!v20_is_f32(AS) || !v20_is_i32(ST) || !v20_is_i32(OF) || !v20_is_bf16(Y))
+        return V20_NO(RAD_E_DTYPE);
+    if (!v20_contig(ST) || !v20_contig(OF)) return V20_NO(RAD_E_STRIDE);
+
+    if (kind == V20MoeQKind::Fp8A8) {
+        if (A->dtype != RAD_F8E4M3 || W0->dtype != RAD_F8E4M3) return V20_NO(RAD_E_DTYPE);
+    } else if (kind == V20MoeQKind::W4A8) {
+        if (!v20_is_i8(A) || W0->dtype != RAD_I4) return V20_NO(RAD_E_DTYPE);
+    } else {
+        if (A->dtype != RAD_F8E4M3 || W0->dtype != RAD_FP4E2M1 || WS0->dtype != RAD_E8M0)
+            return V20_NO(RAD_E_DTYPE);
+    }
+
+    const char* ord = v20_gets(a, "a_order");
+    const bool a_sorted = ord && std::strcmp(ord, "sorted") == 0;
+    if (ord && !a_sorted && std::strcmp(ord, "token") != 0) return V20_NO(RAD_E_UNSUPPORTED);
+
+    const long long N_even = v20_geti_or(a, "N", W0->rank >= 3 ? W0->shape[1] : 0);
+    const long long K_even = v20_geti_or(a, "K", W0->rank >= 3 ? W0->shape[2] : 0);
+    const long long N_odd  = v20_geti_or(a, "N_odd", N_even);
+    const long long K_odd  = v20_geti_or(a, "K_odd", K_even);
+    const long long ne     = v20_geti_or(a, "n_expert", 0);
+    const long long top_k  = v20_geti_or(a, "top_k", 0);
+    if (N_even < 1 || N_odd < 1 || K_even < 128 || K_odd < 128 || (K_even % 128) != 0 ||
+        (K_odd % 128) != 0 || ne < 1 || ne > 65536 || top_k < 1)
+        return V20_NO(RAD_E_SHAPE);
+
+    const long long N_out = (N_even > N_odd) ? N_even : N_odd;
+    const long long K_max = (K_even > K_odd) ? K_even : K_odd;
+    long long T = 0, arows = 0, sarows = 0;
+    const long long y_ld  = v20_rows_pitch(Y, N_out, &T);
+    const long long a_ld  = v20_rows_pitch(A, K_max, &arows);
+    const long long sa_ld = v20_rows_pitch(AS, K_max / 128, &sarows);
+    if (y_ld < N_out || a_ld < K_max || (a_ld % 4) != 0 || sa_ld < K_max / 128)
+        return V20_NO(RAD_E_STRIDE);
+    if (T < 1 || T < top_k || (T % top_k) != 0 || arows < (a_sorted ? T : T / top_k) ||
+        sarows < arows || v20_numel(ST) < T || v20_numel(OF) < ne + 1)
+        return V20_NO(RAD_E_SHAPE);
+
+    auto scale_dt = [](const RadTensor* s, int* sdt, int* eb) -> bool {
+        if (v20_is_bf16(s)) { *sdt = 0; *eb = 2; return true; }
+        if (v20_is_f16(s))  { *sdt = 1; *eb = 2; return true; }
+        if (v20_is_f32(s))  { *sdt = 2; *eb = 4; return true; }
+        return false;
+    };
+
+    const long long n_even = (ne + 1) / 2;
+    const long long n_odd  = ne / 2;
+    V20MoeQTabs tabs{};
+    int rc = RAD_OK;
+    if (kind == V20MoeQKind::Fp8A8) {
+        int eb0 = 2;
+        if (!scale_dt(WS0, &tabs.sdt[0], &eb0)) return V20_NO(RAD_E_DTYPE);
+        rc = v20_moe_tab_of(W0, 1, n_even, N_even, K_even, 4, &tabs.w[0]);
+        if (rc != RAD_OK) return rc;
+        rc = v20_moe_tab_of(WS0, eb0, n_even, (N_even + 127) / 128, K_even / 128, 1, &tabs.s[0]);
+        if (rc != RAD_OK) return rc;
+    } else if (kind == V20MoeQKind::W4A8) {
+        int eb0 = 2;
+        if (!scale_dt(WS0, &tabs.sdt[0], &eb0)) return V20_NO(RAD_E_DTYPE);
+        rc = v20_moe_tab_of_4bit(W0, n_even, N_even, K_even, &tabs.w[0]);
+        if (rc != RAD_OK) return rc;
+        rc = v20_moe_tab_of(WS0, eb0, n_even, N_even, K_even / 128, 1, &tabs.s[0]);
+        if (rc != RAD_OK) return rc;
+    } else {
+        tabs.sdt[0] = 0;
+        rc = v20_moe_tab_of_4bit(W0, n_even, N_even, K_even, &tabs.w[0]);
+        if (rc != RAD_OK) return rc;
+        rc = v20_moe_tab_of(WS0, 1, n_even, N_even, K_even / 32, 1, &tabs.s[0]);
+        if (rc != RAD_OK) return rc;
+    }
+
+    if (n_odd > 0) {
+        if (!W1 || !WS1 || !W1->data || !WS1->data) return V20_NO(RAD_E_INVAL);
+        if (kind == V20MoeQKind::Fp8A8) {
+            if (W1->dtype != RAD_F8E4M3) return V20_NO(RAD_E_DTYPE);
+            int eb1 = 2;
+            if (!scale_dt(WS1, &tabs.sdt[1], &eb1)) return V20_NO(RAD_E_DTYPE);
+            rc = v20_moe_tab_of(W1, 1, n_odd, N_odd, K_odd, 4, &tabs.w[1]);
+            if (rc != RAD_OK) return rc;
+            rc = v20_moe_tab_of(WS1, eb1, n_odd, (N_odd + 127) / 128, K_odd / 128, 1, &tabs.s[1]);
+            if (rc != RAD_OK) return rc;
+        } else if (kind == V20MoeQKind::W4A8) {
+            if (W1->dtype != RAD_I4) return V20_NO(RAD_E_DTYPE);
+            int eb1 = 2;
+            if (!scale_dt(WS1, &tabs.sdt[1], &eb1)) return V20_NO(RAD_E_DTYPE);
+            rc = v20_moe_tab_of_4bit(W1, n_odd, N_odd, K_odd, &tabs.w[1]);
+            if (rc != RAD_OK) return rc;
+            rc = v20_moe_tab_of(WS1, eb1, n_odd, N_odd, K_odd / 128, 1, &tabs.s[1]);
+            if (rc != RAD_OK) return rc;
+        } else {
+            if (W1->dtype != RAD_FP4E2M1 || WS1->dtype != RAD_E8M0) return V20_NO(RAD_E_DTYPE);
+            tabs.sdt[1] = 0;
+            rc = v20_moe_tab_of_4bit(W1, n_odd, N_odd, K_odd, &tabs.w[1]);
+            if (rc != RAD_OK) return rc;
+            rc = v20_moe_tab_of(WS1, 1, n_odd, N_odd, K_odd / 32, 1, &tabs.s[1]);
+            if (rc != RAD_OK) return rc;
+        }
+    } else {
+        tabs.w[1]   = tabs.w[0];
+        tabs.s[1]   = tabs.s[0];
+        tabs.sdt[1] = tabs.sdt[0];
+    }
+
+    constexpr int FM = 4;
+    const int64_t cap  = v20_moe_map_cap(T, ne, FM);
+    const int64_t need = v20_moe_map_bytes(cap);
+    if (!a->scratch || a->scratch_bytes < need) return V20_NO(RAD_E_SCRATCH);
+    if (!v20_aligned(a->scratch, 4)) return V20_NO(RAD_E_ALIGN);
+
+    hipStream_t st = (hipStream_t)stream;
+    uint32_t* mp = (uint32_t*)a->scratch;
+    v20_moe_blockmap_kernel<<<1u, 256u, 0, st>>>(
+        (const int32_t*)OF->data, (uint32_t)ne, (uint32_t)T, (uint32_t)FM, (uint32_t)cap, mp);
+    if (hipGetLastError() != hipSuccess) return V20_NO(RAD_E_DEVICE);
+
+    const long long n_blks = (N_out + 15) / 16;
+    const unsigned gy = (unsigned)((cap <= 65535) ? cap : 65535);
+    const unsigned gz = (unsigned)((cap + 65534) / 65535);
+    const dim3 grid((unsigned)n_blks, gy, gz);
+
+    const float* ASp    = (const float*)AS->data;
+    const int32_t* STp  = (const int32_t*)ST->data;
+    uint16_t* Yp        = (uint16_t*)Y->data;
+
+    if (kind == V20MoeQKind::Fp8A8) {
+        const uint8_t* Ap = (const uint8_t*)A->data;
+        if (a_sorted)
+            v20_moe_fp8a8_kernel<true><<<grid, 256u, 0, st>>>(
+                Ap, ASp, tabs, STp, mp, Yp, (int)T, (int)arows, (int)N_out, (int)N_even, (int)N_odd,
+                (int)K_even, (int)K_odd, (int)top_k, (int)a_ld, (int)sa_ld, (int)y_ld);
+        else
+            v20_moe_fp8a8_kernel<false><<<grid, 256u, 0, st>>>(
+                Ap, ASp, tabs, STp, mp, Yp, (int)T, (int)arows, (int)N_out, (int)N_even, (int)N_odd,
+                (int)K_even, (int)K_odd, (int)top_k, (int)a_ld, (int)sa_ld, (int)y_ld);
+    } else if (kind == V20MoeQKind::W4A8) {
+        const int8_t* Ap = (const int8_t*)A->data;
+        if (a_sorted)
+            v20_moe_w4a8_kernel<true><<<grid, 256u, 0, st>>>(
+                Ap, ASp, tabs, STp, mp, Yp, (int)T, (int)arows, (int)N_out, (int)N_even, (int)N_odd,
+                (int)K_even, (int)K_odd, (int)top_k, (int)a_ld, (int)sa_ld, (int)y_ld);
+        else
+            v20_moe_w4a8_kernel<false><<<grid, 256u, 0, st>>>(
+                Ap, ASp, tabs, STp, mp, Yp, (int)T, (int)arows, (int)N_out, (int)N_even, (int)N_odd,
+                (int)K_even, (int)K_odd, (int)top_k, (int)a_ld, (int)sa_ld, (int)y_ld);
+    } else {
+        const uint8_t* Ap = (const uint8_t*)A->data;
+        if (a_sorted)
+            v20_moe_mxfp4a8_kernel<true><<<grid, 256u, 0, st>>>(
+                Ap, ASp, tabs, STp, mp, Yp, (int)T, (int)arows, (int)N_out, (int)N_even, (int)N_odd,
+                (int)K_even, (int)K_odd, (int)top_k, (int)a_ld, (int)sa_ld, (int)y_ld);
+        else
+            v20_moe_mxfp4a8_kernel<false><<<grid, 256u, 0, st>>>(
+                Ap, ASp, tabs, STp, mp, Yp, (int)T, (int)arows, (int)N_out, (int)N_even, (int)N_odd,
+                (int)K_even, (int)K_odd, (int)top_k, (int)a_ld, (int)sa_ld, (int)y_ld);
+    }
+    return hipGetLastError() == hipSuccess ? RAD_OK : V20_NO(RAD_E_DEVICE);
+}
+
+}  // namespace
+
+extern "C" int64_t v20_rad_moe_gemm_fp8a8_scratch(const RadArgs* a) {
+    return v20_moe_map_scratch_common(a, 8);
+}
+extern "C" int v20_rad_moe_gemm_fp8a8(const RadArgs* a, RadStream stream) {
+    return v20_moe_gemm_q_common(a, stream, V20MoeQKind::Fp8A8);
+}
+extern "C" int64_t v20_rad_moe_gemm_w4a8_scratch(const RadArgs* a) {
+    return v20_moe_map_scratch_common(a, 8);
+}
+extern "C" int v20_rad_moe_gemm_w4a8(const RadArgs* a, RadStream stream) {
+    return v20_moe_gemm_q_common(a, stream, V20MoeQKind::W4A8);
+}
+extern "C" int64_t v20_rad_moe_gemm_mxfp4a8_scratch(const RadArgs* a) {
+    return v20_moe_map_scratch_common(a, 8);
+}
+extern "C" int v20_rad_moe_gemm_mxfp4a8(const RadArgs* a, RadStream stream) {
+    return v20_moe_gemm_q_common(a, stream, V20MoeQKind::MxFp4A8);
+}

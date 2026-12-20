@@ -100,7 +100,7 @@ enum {
 #ifdef R4D_LOGITS_WMMA_PRIO
     R4D_PRIO_LOGITS_WMMA    = R4D_LOGITS_WMMA_PRIO,
 #else
-    R4D_PRIO_LOGITS_WMMA    = 40,
+    R4D_PRIO_LOGITS_WMMA    = 60,
 #endif
 
     /* Runtime LoRA: the tiled rows serve a subset of the scalar rows' dtypes at every M, so they

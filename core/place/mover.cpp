@@ -410,6 +410,7 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
 
     /* ---- allocate ------------------------------------------------------------------------- */
     int64_t total_shadow = 0, total_turn = 0, total_slab = 0, total_pool = 0;
+    std::vector<int64_t> pool_totals(plan.classes.size(), 0);
     for (size_t c = 0; c < plan.classes.size(); ++c) {
         const SlabClass& sc = plan.classes[c];
         ClassPools& cp = pools_[c];
@@ -531,6 +532,7 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
                 cp.pool_dev = cp.pool_base;
             }
         }
+        pool_totals[c] = pool_slots;
         for (int64_t g = n_pool[c]; g < pool_slots; ++g) cp.pool.add_free(g);
         /* The pool free list starts empty: every pooled unit occupies its slot. The engine primes
          * off the shadow slots and then alternates, a promotion freeing the pool slot a demotion
@@ -541,6 +543,28 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
          * if a host buffer ever needs clearing. The pool's cache cycle takes slots
          * on demand: a deposit with no free slot relabels the coldest idle unit back to the
          * file tier, copyless. */
+    }
+
+    /* Populate ExchangeSlotRotator for zero-memcpy same-size host swap rotation (--exchange-rotate). */
+    if (cfg_.exchange_rotate) {
+        rotator_.reset((int32_t)unit_.size());
+        for (int32_t u = 0; u < (int32_t)unit_.size(); ++u) {
+            const UnitState& us = unit_[(size_t)u];
+            if (us.klass < 0 || us.pool_slot < 0) continue;
+            const ClassPools& cp = pools_[(size_t)us.klass];
+            if (!cp.pool_base) continue;
+            const uint64_t dev_addr = (uint64_t)(uintptr_t)((char*)cp.pool_dev + us.pool_slot * cp.stride);
+            (void)rotator_.add_resident(u, cp.pool_ptr(us.pool_slot), dev_addr, cp.stride);
+        }
+        for (size_t c = 0; c < pools_.size(); ++c) {
+            const ClassPools& cp = pools_[c];
+            if (!cp.pool_base) continue;
+            const int64_t total_pool = pool_totals[c];
+            for (int64_t g = n_pool[c]; g < total_pool; ++g) {
+                const uint64_t dev_addr = (uint64_t)(uintptr_t)((char*)cp.pool_dev + g * cp.stride);
+                (void)rotator_.add_spare(cp.pool_ptr(g), dev_addr, cp.stride);
+            }
+        }
     }
 
     if (static_need > 0) {
@@ -1889,6 +1913,20 @@ int Mover::issue(const Swap& s, HeatEngine* heat) {
 
     const bool up = one(eff.promote, true);
     const bool down = one(eff.demote, false);
+    /* Record zero-memcpy host slot rotation when a same-class promote/demote pair runs together. */
+    if (cfg_.exchange_rotate && up && down && eff.promote >= 0 && eff.demote >= 0 &&
+        eff.promote != eff.demote) {
+        const UnitState& up_s = unit_[(size_t)eff.promote];
+        const UnitState& dn_s = unit_[(size_t)eff.demote];
+        if (up_s.klass >= 0 && up_s.klass == dn_s.klass) {
+            const int64_t stride = pools_[(size_t)up_s.klass].stride;
+            const int32_t sp = rotator_.acquire_spare(stride);
+            if (sp >= 0) {
+                if (!rotator_.commit_exchange(eff.promote, eff.demote, sp))
+                    rotator_.release_spare(sp);
+            }
+        }
+    }
     /* A half-issued swap is legal: the halves supply each other, so the missing one goes out on
      * a later dispatch. A unit no move will publish must not stay busy, or the heat engine would
      * never consider it again, with no counter showing why. */

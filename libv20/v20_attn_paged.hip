@@ -523,19 +523,22 @@ __global__ __launch_bounds__(256) void attn_paged_kernel(const AttnArgs A) {
                         const uint32_t d0 = lane * 2u;
                         const uint16_t k2 = ldg_u16_at((const uint16_t*)(row + d0), 0);
                         const uint16_t v2 = ldg_u16_at((const uint16_t*)(row + 128u + d0), 0);
-                        const float k0 = (float)(int8_t)(k2 & 0xffu);
-                        const float k1 = (float)(int8_t)(k2 >> 8);
-                        local_dot = qf[0] * k0 + qf[1] * k1;
+                        typedef _Float16 v20_h2 __attribute__((ext_vector_type(2)));
+                        const v20_h2 qh = { (_Float16)qf[0], (_Float16)qf[1] };
+                        const v20_h2 kh_v = { (_Float16)(int8_t)(k2 & 0xffu), (_Float16)(int8_t)(k2 >> 8) };
+                        local_dot = __builtin_amdgcn_fdot2(qh, kh_v, 0.0f, false);
                         vf[0] = (float)(int8_t)(v2 & 0xffu);
                         vf[1] = (float)(int8_t)(v2 >> 8);
                     } else if constexpr (HD == 256) {
                         const uint32_t d0 = lane * 4u;
                         const uint32_t k4 = ldg_u32((const uint32_t*)(row + d0));
                         const uint32_t v4 = ldg_u32((const uint32_t*)(row + 256u + d0));
-                        local_dot = (qf[0] * (float)(int8_t)(k4 & 0xffu) +
-                                     qf[1] * (float)(int8_t)((k4 >> 8) & 0xffu)) +
-                                    (qf[2] * (float)(int8_t)((k4 >> 16) & 0xffu) +
-                                     qf[3] * (float)(int8_t)(k4 >> 24));
+                        typedef _Float16 v20_h2 __attribute__((ext_vector_type(2)));
+                        const v20_h2 q0 = { (_Float16)qf[0], (_Float16)qf[1] };
+                        const v20_h2 q1 = { (_Float16)qf[2], (_Float16)qf[3] };
+                        const v20_h2 k0 = { (_Float16)(int8_t)(k4 & 0xffu), (_Float16)(int8_t)((k4 >> 8) & 0xffu) };
+                        const v20_h2 k1 = { (_Float16)(int8_t)((k4 >> 16) & 0xffu), (_Float16)(int8_t)(k4 >> 24) };
+                        local_dot = __builtin_amdgcn_fdot2(q1, k1, __builtin_amdgcn_fdot2(q0, k0, 0.0f, false), false);
                         vf[0] = (float)(int8_t)(v4 & 0xffu);
                         vf[1] = (float)(int8_t)((v4 >> 8) & 0xffu);
                         vf[2] = (float)(int8_t)((v4 >> 16) & 0xffu);
@@ -546,15 +549,17 @@ __global__ __launch_bounds__(256) void attn_paged_kernel(const AttnArgs A) {
                         const uint32_t k4b = ldg_u32((const uint32_t*)(row + 256u + d0));
                         const uint32_t v4a = ldg_u32((const uint32_t*)(row + 512u + d0));
                         const uint32_t v4b = ldg_u32((const uint32_t*)(row + 768u + d0));
-                        const float s0 = (qf[0] * (float)(int8_t)(k4a & 0xffu) +
-                                          qf[1] * (float)(int8_t)((k4a >> 8) & 0xffu)) +
-                                         (qf[2] * (float)(int8_t)((k4a >> 16) & 0xffu) +
-                                          qf[3] * (float)(int8_t)(k4a >> 24));
-                        const float s1 = (qf[4] * (float)(int8_t)(k4b & 0xffu) +
-                                          qf[5] * (float)(int8_t)((k4b >> 8) & 0xffu)) +
-                                         (qf[6] * (float)(int8_t)((k4b >> 16) & 0xffu) +
-                                          qf[7] * (float)(int8_t)(k4b >> 24));
-                        local_dot = s0 + s1;
+                        typedef _Float16 v20_h2 __attribute__((ext_vector_type(2)));
+                        const v20_h2 q0 = { (_Float16)qf[0], (_Float16)qf[1] };
+                        const v20_h2 q1 = { (_Float16)qf[2], (_Float16)qf[3] };
+                        const v20_h2 q2 = { (_Float16)qf[4], (_Float16)qf[5] };
+                        const v20_h2 q3 = { (_Float16)qf[6], (_Float16)qf[7] };
+                        const v20_h2 k0 = { (_Float16)(int8_t)(k4a & 0xffu), (_Float16)(int8_t)((k4a >> 8) & 0xffu) };
+                        const v20_h2 k1 = { (_Float16)(int8_t)((k4a >> 16) & 0xffu), (_Float16)(int8_t)(k4a >> 24) };
+                        const v20_h2 k2 = { (_Float16)(int8_t)(k4b & 0xffu), (_Float16)(int8_t)((k4b >> 8) & 0xffu) };
+                        const v20_h2 k3 = { (_Float16)(int8_t)((k4b >> 16) & 0xffu), (_Float16)(int8_t)(k4b >> 24) };
+                        float s0 = __builtin_amdgcn_fdot2(q1, k1, __builtin_amdgcn_fdot2(q0, k0, 0.0f, false), false);
+                        local_dot = __builtin_amdgcn_fdot2(q3, k3, __builtin_amdgcn_fdot2(q2, k2, s0, false), false);
                         vf[0] = (float)(int8_t)(v4a & 0xffu);
                         vf[1] = (float)(int8_t)((v4a >> 8) & 0xffu);
                         vf[2] = (float)(int8_t)((v4a >> 16) & 0xffu);

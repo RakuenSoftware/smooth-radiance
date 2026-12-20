@@ -18,6 +18,7 @@
 #pragma once
 #include "../rad_core.h"
 #include "arena.h"
+#include "graph_patch_site.h"
 #include "rank_barrier.h"
 #include "residency.h"
 #include "rowprefetch.h"
@@ -233,6 +234,12 @@ struct CtxDesc {
      * reference library's host rows. Null: the oracle checks a band only where the reference
      * library won its host row. */
     Registry*       registry    = nullptr;
+
+    /* Opt-in MoE cold-tail router skip (--route-tail-skip*): forwarded as extra RadParam
+     * entries to router_topk / router_topk_scatter / router_gemm_topk_scatter at prepare(). */
+    int             route_tail_skip_rank_from = 0;
+    double          route_tail_skip_min_ratio = 0.0;
+    bool            route_tail_skip_renorm    = false;
 };
 
 /* ------------------------------------------------------------------ Ctx */
@@ -729,6 +736,7 @@ private:
     static constexpr int64_t kAuditPlays = 1024;
 
     std::vector<PassTape> tapes_;
+    rad::graph_patch::ContextBucketSite ctx_bucket_site_;
     uint64_t              tape_clock_ = 0;
     /* Keys seen once, and keys recorded once and not yet verified. */
     uint64_t              tape_seen_[32] = {};
@@ -989,9 +997,12 @@ private:
     std::vector<uint32_t>               unflushed_;
     std::vector<int64_t>                band_table_;
     std::vector<IssuePlan>              issue_table_;
-    /* Parameter lists (geometry plus `link_gate`) for the launches that take the gate. A deque,
-     * so IssuePlan::gate_p stays valid as entries are added. */
+    /* Parameter lists (geometry plus `link_gate` / `route_tail_skip_*`) for launches needing
+     * extra runtime parameters. A deque, so IssuePlan pointers stay valid as entries are added. */
     std::deque<std::vector<RadParam>>   gate_params_;
+    int                                 route_tail_skip_rank_from_ = 0;
+    double                              route_tail_skip_min_ratio_ = 0.0;
+    bool                                route_tail_skip_renorm_    = false;
     std::vector<std::atomic<uint8_t>>   op_domain_;   /* sized once, never resized */
 
     std::vector<RouteSlot> route_;

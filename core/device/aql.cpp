@@ -1733,12 +1733,15 @@ struct PlayRun {
     uint64_t next = 0;        /* the write index after the last packet written */
     int      unrung = 0;
     bool     foreign = true;  /* the next packet's queue has packets this thread did not play */
+    bool     karg_dirty = false; /* true iff a chained record wrote into VRAM kernarg slots */
 
     void ring() {
         if (!unrung) return;
-        /* The chained records' argument slots (put) are VRAM the packets read as soon as they
-         * are announced. */
-        host_writes_out(s);
+        /* Only flush HDP / WC writes when chained records actually populated VRAM kernarg slots. */
+        if (karg_dirty) {
+            host_writes_out(s);
+            karg_dirty = false;
+        }
         hsa_queue_store_write_index_screlease(s->q, next);
         hsa_signal_store_relaxed(s->q->doorbell_signal, (hsa_signal_value_t)(next - 1));
         unrung = 0;
@@ -1816,6 +1819,7 @@ struct PlayRun {
                 /* An overlap waits for the blocks before the packet it runs beside, and adds its
                  * own, so the next dependent chained kernel waits for it too. */
                 chain_record(s, slot, true, dependent ? s->chain_issued : s->chain_frontier);
+                karg_dirty = true;
             }
         }
         bool asked = false;
@@ -1920,6 +1924,23 @@ uint64_t& seen_age(uint32_t ev) {
 
 int host_wait(hsa_signal_t sig) {
     if (hsa_signal_load_scacquire(sig) != 0) {
+        /* Bounded active spin before entering KFD ioctl: fast decode / draft syncs often finish
+         * within a few microseconds, avoiding the 15-40 us kernel interrupt wakeup overhead. */
+        static const uint64_t spin_ns = [] {
+            const char* v = std::getenv("RADIANCE_HOST_WAIT_SPIN_US");
+            const long us = (v && *v) ? std::strtol(v, nullptr, 10) : 25;
+            return us > 0 ? (uint64_t)us * 1000ull : 0ull;
+        }();
+        if (spin_ns > 0) {
+            const uint64_t t0 = rad_mono_ns();
+            do {
+                if (hsa_signal_load_scacquire(sig) == 0) return RAD_OK;
+                if (G().faulted.load(std::memory_order_acquire)) return RAD_E_DEVICE;
+#if defined(__x86_64__) || defined(_M_X64)
+                __builtin_ia32_pause();
+#endif
+            } while (rad_mono_ns() - t0 < spin_ns);
+        }
         if (!interrupts(sig)) {
             /* An interrupt signal the runtime made without a KFD event. ROCr hands these out
              * silently once the process's 4096 signal events (KFD_SIGNAL_EVENT_LIMIT) are taken,

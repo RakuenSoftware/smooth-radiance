@@ -1825,6 +1825,7 @@ int Engine::load_weights() {
         /* Copyless-resident experts: keep a host copy of every movable expert for life, so a
          * demotion is a copyless drop (no D2H). --copyless-residents. */
         mc.copyless_residents = cfg_.copyless_residents;
+        mc.exchange_rotate    = cfg_.exchange_rotate;
         RAD_TRY(r->mover.init(r->program, r->plan, mc, &r->pools));
         /* What the mover took, before the first copy. Its slabs are allocated in init, so the pool
          * is as full as it will get; a load stopping with zero free is a placement failure, not

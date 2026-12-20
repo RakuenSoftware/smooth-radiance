@@ -146,9 +146,11 @@ bool product_int_simd(const Mat& ma, const lq::ggml::PlaneKind* k, const uint8_t
     const int64_t nb = use_q8k ? (K >> 8) : (K >> 5);
     const int64_t ys_r = row_stride(Y, N), ys_c = laststride(Y);
 
-    std::vector<float> arow((size_t)K);
+    thread_local std::vector<float> arow;
+    if (arow.size() < (size_t)K) arow.resize((size_t)K);
     if (use_q8k) {
-        std::vector<rad_ggml_avx::BlockQ8_K> qx((size_t)(M * nb));
+        thread_local std::vector<rad_ggml_avx::BlockQ8_K> qx;
+        if (qx.size() < (size_t)(M * nb)) qx.resize((size_t)(M * nb));
         for (int64_t m = 0; m < M; ++m) {
             widen_cols(ma, m, 0, K, arow.data());
             rad_ggml_avx::quantize_q8_K_avx2(arow.data(), qx.data() + m * nb, K);
@@ -165,7 +167,8 @@ bool product_int_simd(const Mat& ma, const lq::ggml::PlaneKind* k, const uint8_t
             }
         }
     } else {
-        std::vector<rad_ggml_avx::BlockQ8_0> qx((size_t)(M * nb));
+        thread_local std::vector<rad_ggml_avx::BlockQ8_0> qx;
+        if (qx.size() < (size_t)(M * nb)) qx.resize((size_t)(M * nb));
         for (int64_t m = 0; m < M; ++m) {
             widen_cols(ma, m, 0, K, arow.data());
             rad_ggml_avx::quantize_q8_0_avx2(arow.data(), qx.data() + m * nb, K);
@@ -348,7 +351,72 @@ AVX_KERNEL(moe_gemm_ggml) {
         i0 = i1;
     }
     const int64_t y_rs = row_stride(&Y, N), y_cs = laststride(&Y);
-    if (!gemm_tile_f32_jobs(ma, atok.data(), T, nullptr, jobs.data(), (int64_t)jobs.size(), &Y, N)) {
+    bool done_fast = false;
+#if AVX_LEVEL >= 2
+    /* Direct AVX2 integer SIMD path for native GGML MoE experts: avoids scalar F32 dequant
+     * through TileJob/dequant_of and reuses each 4-row weight fetch across all tokens hitting
+     * that expert. */
+    if (native && ggml_fast_kind(k->type) && T <= 64) {
+        const bool use_q8k = ggml_uses_q8_k(k->type);
+        const int64_t nb = use_q8k ? (K >> 8) : (K >> 5);
+        thread_local std::vector<float> arow;
+        if (arow.size() < (size_t)K) arow.resize((size_t)K);
+        const int64_t n4 = (N + 3) / 4;
+        const int64_t n_jobs = (int64_t)jobs.size();
+        if (use_q8k) {
+            thread_local std::vector<rad_ggml_avx::BlockQ8_K> qx;
+            if (qx.size() < (size_t)(T * nb)) qx.resize((size_t)(T * nb));
+            for (int64_t i = 0; i < T; ++i) {
+                if (atok[(size_t)i] < 0) continue;
+                widen_cols(ma, atok[(size_t)i], 0, K, arow.data());
+                rad_ggml_avx::quantize_q8_K_avx2(arow.data(), qx.data() + i * nb, K);
+            }
+            AVX_PARALLEL_FOR_IF(T * N * K >= AVX_PAR_MIN)
+            for (int64_t idx = 0; idx < n_jobs * n4; ++idx) {
+                const int64_t ji = idx / n4;
+                const int64_t ng = idx % n4;
+                const TileJob& jb = jobs[(size_t)ji];
+                const uint8_t* wbase = (const uint8_t*)we[(size_t)aexp[(size_t)jb.a0]].data;
+                const int64_t n0 = ng * 4;
+                const int64_t cnt = std::min<int64_t>(4, N - n0);
+                float tmp[4];
+                for (int64_t r = 0; r < jb.M; ++r) {
+                    const int64_t i = jb.a0 + r;
+                    if (atok[(size_t)i] < 0) continue;
+                    ggml_dot_rows_q8_k(k->type, wbase + n0 * rb, rb, cnt, K, qx.data() + i * nb, tmp);
+                    for (int64_t c = 0; c < cnt; ++c) stt(&Y, i * y_rs + (n0 + c) * y_cs, tmp[c]);
+                }
+            }
+        } else {
+            thread_local std::vector<rad_ggml_avx::BlockQ8_0> qx;
+            if (qx.size() < (size_t)(T * nb)) qx.resize((size_t)(T * nb));
+            for (int64_t i = 0; i < T; ++i) {
+                if (atok[(size_t)i] < 0) continue;
+                widen_cols(ma, atok[(size_t)i], 0, K, arow.data());
+                rad_ggml_avx::quantize_q8_0_avx2(arow.data(), qx.data() + i * nb, K);
+            }
+            AVX_PARALLEL_FOR_IF(T * N * K >= AVX_PAR_MIN)
+            for (int64_t idx = 0; idx < n_jobs * n4; ++idx) {
+                const int64_t ji = idx / n4;
+                const int64_t ng = idx % n4;
+                const TileJob& jb = jobs[(size_t)ji];
+                const uint8_t* wbase = (const uint8_t*)we[(size_t)aexp[(size_t)jb.a0]].data;
+                const int64_t n0 = ng * 4;
+                const int64_t cnt = std::min<int64_t>(4, N - n0);
+                float tmp[4];
+                for (int64_t r = 0; r < jb.M; ++r) {
+                    const int64_t i = jb.a0 + r;
+                    if (atok[(size_t)i] < 0) continue;
+                    ggml_dot_rows_q8_0(k->type, wbase + n0 * rb, rb, cnt, K, qx.data() + i * nb, tmp);
+                    for (int64_t c = 0; c < cnt; ++c) stt(&Y, i * y_rs + (n0 + c) * y_cs, tmp[c]);
+                }
+            }
+        }
+        done_fast = true;
+    }
+#endif
+    if (!done_fast &&
+        !gemm_tile_f32_jobs(ma, atok.data(), T, nullptr, jobs.data(), (int64_t)jobs.size(), &Y, N)) {
         /* The driver declined: a dot per output, each weight row decoded once per expert run. */
         float* apack = (float*)scratch_raw((size_t)(T * K) * sizeof(float) + 64);
         for (int64_t i = 0; i < T; ++i)

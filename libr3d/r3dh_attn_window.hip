@@ -85,9 +85,8 @@ namespace r3dh_win {
 constexpr int kThreads = 256;
 constexpr int kWaves = kThreads / 32;
 
-/* Split-KV bookkeeping: at most kPartBudget (tile, kv head, split) triples carry partials and the
- * tile table holds at most kTinfoMax tiles. The launch stays under both; scratch is sized for them. */
-constexpr int kPartBudget = 192;
+/* Split-KV bookkeeping: sized for 48-WGP / 96-CU RDNA3 dGPUs (8x 48 WGPs). */
+constexpr int kPartBudget = 384;
 constexpr int kTinfoMax = 128;
 constexpr int kMaxSplit = 64;
 

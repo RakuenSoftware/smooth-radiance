@@ -142,6 +142,7 @@ __device__ __forceinline__ void r3d_router_apply_tail_skip(
     float myw = (lane < top_k) ? bf16_to_f32(w[(size_t)m * top_k + lane]) : 0.0f;
     if (lane < top_k && (int)lane >= skip_rank_from && myw < thresh) {
         myw = 0.0f;
+        ids[(size_t)m * top_k + lane] = -1;
         w[(size_t)m * top_k + lane] = 0u;
     }
     if (skip_renorm) {

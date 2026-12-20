@@ -5,6 +5,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <mutex>
 #include <string>
@@ -59,35 +60,46 @@ public:
         return reg;
     }
 
+    /* Fast lock-free check for the 99.99% common case where no /v1/answer_now is pending. */
+    bool has_pending() const {
+        return pending_count_.load(std::memory_order_relaxed) != 0;
+    }
+
     /* Request immediate transition out of <think> for `key`. Returns true if newly recorded. */
     bool request_abort(const std::string& key) {
         if (key.empty()) return false;
         std::lock_guard<std::mutex> lk(mu_);
-        return pending_.insert(key).second;
+        const bool inserted = pending_.insert(key).second;
+        if (inserted) pending_count_.store((uint32_t)pending_.size(), std::memory_order_release);
+        return inserted;
     }
 
     /* Poll (non-destructive) whether an abort has been requested for `key`. */
     bool is_requested(const std::string& key) const {
-        if (key.empty()) return false;
+        if (key.empty() || pending_count_.load(std::memory_order_acquire) == 0) return false;
         std::lock_guard<std::mutex> lk(mu_);
         return pending_.count(key) != 0;
     }
 
     /* Consume and clear the abort signal once </think> has been injected. */
     bool consume(const std::string& key) {
-        if (key.empty()) return false;
+        if (key.empty() || pending_count_.load(std::memory_order_acquire) == 0) return false;
         std::lock_guard<std::mutex> lk(mu_);
-        return pending_.erase(key) > 0;
+        const bool erased = pending_.erase(key) > 0;
+        if (erased) pending_count_.store((uint32_t)pending_.size(), std::memory_order_release);
+        return erased;
     }
 
     void clear() {
         std::lock_guard<std::mutex> lk(mu_);
         pending_.clear();
+        pending_count_.store(0u, std::memory_order_release);
     }
 
 private:
     mutable std::mutex mu_;
     std::unordered_set<std::string> pending_;
+    std::atomic<uint32_t> pending_count_{ 0 };
 };
 
 }  // namespace rad

@@ -2,6 +2,7 @@
  */
 #include "scheduler.h"
 #include "rad_gdn_anchor.h"
+#include "mem/kv_swap.h"
 #include "mem/parcel.h"
 #include "mm/processor.h"
 #include "sample/vocab_view.h"
@@ -1686,7 +1687,29 @@ bool Scheduler::should_skip_neural_draft(uint64_t id) const {
     auto it = by_id_.find(id);
     if (it == by_id_.end()) return false;
     const SchedReq& s = *reqs_[(size_t)it->second];
-    return s.draft_suffix && skip_draft_for_lookup(s.last_suffix_match);
+    return (s.draft_suffix || s.suffix_hot) && skip_draft_for_lookup(s.last_suffix_match);
+}
+
+bool Scheduler::all_skip_neural_draft(const uint64_t* ids, int n) const {
+    if (!ids || n <= 0) return false;
+    std::lock_guard<std::mutex> lk(mu_);
+    for (int i = 0; i < n; ++i) {
+        auto it = by_id_.find(ids[i]);
+        if (it == by_id_.end()) return false;
+        const SchedReq& s = *reqs_[(size_t)it->second];
+        if (!((s.draft_suffix || s.suffix_hot) && skip_draft_for_lookup(s.last_suffix_match)))
+            return false;
+    }
+    return true;
+}
+
+bool Scheduler::serial_has_history() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (serial_shared_) return false;
+    for (const SerialSeq& m : serial_) {
+        if (m.hist_n > 0) return true;
+    }
+    return false;
 }
 
 /* --draft-suffix: SuffixDecoding's chain for the sequence's committed history (suffix.h). */
@@ -1710,9 +1733,7 @@ int Scheduler::suffix_propose(SchedReq& s, int32_t* out, int* match) {
             s.sticky_suffix->append(seq[i]);
         const int sn = s.sticky_suffix->propose(out, max_spec);
         if (sn > 0) {
-            const int eff_match = s.sticky_suffix->cursor_next() >= 0
-                                      ? StickySuffixDrafter::kLongN
-                                      : StickySuffixDrafter::kShortN;
+            const int eff_match = s.sticky_suffix->last_match_len();
             if (eff_match >= cfg_.draft_suffix_min_match) {
                 s.last_suffix_match = eff_match;
                 if (match) *match = eff_match;
@@ -2213,6 +2234,8 @@ Scheduler::PreemptResult Scheduler::preempt_back() {
     const bool published = publish_prefix(s);
     /* Lost only when not published: published KV is the cache's now, counted if it gives it up. */
     if (!published) m_.preempted_tokens += r.n_computed;
+    /* Release fragmented glibc arenas after preempting large contexts so RSS drops promptly. */
+    if (r.n_computed >= 4096) release_park_heap();
     /* Its blocks go: a copy out of them stops here, and starts over once the recompute (which
      * adopts what was just published) is back at the prompt's end. */
     export_end(s);
@@ -2350,12 +2373,16 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
             return RAD_E_FULL;
         }
         s.restore_cut = rr == RestoreResult::Cut;
-        /* Byte-level prefix respelling (prefix_respell.h): before lookup, try splicing canonical
-         * cached tokens if a 1-byte BPE boundary shift would otherwise turn a prefix hit into a miss. */
-        (void)pc_->respell_prompt(r, ctx_limit_);
         HitCap cap;
         const bool capped = refill_cap(r, &cap);
-        const CacheHit h = pc_->lookup(r, &hit_blocks_, capped ? &cap : nullptr);
+        CacheHit h = pc_->lookup(r, &hit_blocks_, capped ? &cap : nullptr);
+        /* Byte-level prefix respelling (prefix_respell.h): run ONLY when exact lookup left at
+         * least one unhit block (>= 4 tokens remaining), avoiding up to 16 x 100K scans on exact hits. */
+        if ((int64_t)h.n_attn_tokens + 4 < (int64_t)r.prompt.size() &&
+            pc_->respell_prompt(r, ctx_limit_)) {
+            const CacheHit h2 = pc_->lookup(r, &hit_blocks_, capped ? &cap : nullptr);
+            if (h2.n_attn_tokens > h.n_attn_tokens) h = h2;
+        }
         if (h.given_back > 0) {
             m_.draft_refill_tokens += h.given_back;
             ++m_.draft_refills;
@@ -3109,17 +3136,25 @@ const RadBatch* Scheduler::step(int* status) {
         int64_t ckpt = -1;
         int64_t want;
         if (prefill && hold_prefill) { ++held_prefill_; ++i; continue; }
-        /* Basalt-style BYIELD skip-ahead: if a long chunked prefill has a shorter running
-         * prefill behind it (<= half its remaining prompt), yield up to 2 steps so the
-         * short interactive request gets its first token immediately without starving the long one. */
-        if (prefill && s.prefill_yields < 2) {
+        /* Cooperative short-prompt prefill yield (CoopPrefillYield): if a long chunked prefill has
+         * a shorter running OR waiting prompt behind it, yield up to max_yields_per_req steps so
+         * interactive short requests get low TTFT without starving the long prompt. */
+        if (prefill) {
             const int64_t my_rem = target - r.n_computed;
             bool shorter_behind = false;
-            for (size_t j = i + 1; j < running_.size(); ++j) {
+            for (size_t j = i + 1; j < running_.size() && !shorter_behind; ++j) {
                 const SchedReq& o = *reqs_[(size_t)running_[j]];
                 if (!o.req || !o.running) continue;
                 const int64_t o_rem = o.seq_len() - o.req->n_computed;
-                if (o_rem > 0 && o_rem * 2 <= my_rem) { shorter_behind = true; break; }
+                if (coop_yield_.should_yield(my_rem, s.prefill_yields, o_rem))
+                    shorter_behind = true;
+            }
+            for (size_t j = 0; j < waiting_.size() && !shorter_behind; ++j) {
+                const SchedReq& o = *reqs_[(size_t)waiting_[j]];
+                if (!o.req) continue;
+                const int64_t o_rem = o.seq_len() - o.req->n_computed;
+                if (coop_yield_.should_yield(my_rem, s.prefill_yields, o_rem))
+                    shorter_behind = true;
             }
             if (shorter_behind) {
                 ++s.prefill_yields;
@@ -3169,10 +3204,18 @@ const RadBatch* Scheduler::step(int* status) {
              * coupled state (Request::draft_suffix below), so each is the target's plain draw. */
             const bool can_spec = r.may_speculate && !kv_->has_runtime_window(r.id);
             if (cfg_.draft_suffix && can_spec) {
-                int32_t buf[RAD_SCHED_MAX_SPEC];
-                const int np = suffix_propose(s, buf);
+                int np = 0;
+                const int64_t cur_len = s.seq_len();
+                if (s.suffix_cached_len == cur_len) {
+                    np = s.suffix_cached_n;
+                    s.last_suffix_match = s.suffix_cached_match;
+                    if (np > 0) std::copy(s.suffix_cached_buf, s.suffix_cached_buf + np, s.draft);
+                } else {
+                    int32_t buf[RAD_SCHED_MAX_SPEC];
+                    np = suffix_propose(s, buf);
+                    if (np > 0) std::copy(buf, buf + np, s.draft);
+                }
                 if (np > 0) {
-                    std::copy(buf, buf + np, s.draft);
                     s.n_draft = np;
                     s.draft_tree = false;
                     suffix = true;
@@ -4315,6 +4358,14 @@ int Scheduler::commit(StepResult& res) {
             }
             step_decode_tok_ += 1 + a;
 
+            if (e.n_spec == 0 && draft_.adaptive() && draft_.is_zero_paused() &&
+                res.lp && res.first_row && res.first_row[i] >= 0) {
+                /* Zero-probe wake-up (SpecP1Tracker): feed ordinary-round top-1 probability so
+                 * --draft-depth0 wakes immediately when target entropy drops without blind probes. */
+                const float lp0 = res.lp[res.first_row[i]].logprob;
+                if (std::isfinite(lp0) && lp0 <= 0.0f)
+                    (void)draft_.observe_ordinary_p1(std::exp(lp0));
+            }
             if (e.n_spec > 0) {
                 draft_.observe(e.n_spec, a);
                 /* And this sequence's own estimate under the adaptive window, only when the head
@@ -4384,10 +4435,19 @@ int Scheduler::commit(StepResult& res) {
         r.draft_suffix = false;
         r.draft_ngram  = false;
         s.entry = -1;
-        /* --draft-suffix: does the history now end in a pattern that recurred? (step_next_locked) */
-        if (cfg_.draft_suffix && e.produces_token && r.state == ReqState::Running) {
-            int32_t buf[RAD_SCHED_MAX_SPEC];
-            s.suffix_hot = r.may_speculate && suffix_propose(s, buf) > 0;
+        /* --draft-suffix: cache the suffix proposal once at commit so step() reuses it without
+         * recomputing suffix_propose() on the same history. */
+        s.suffix_cached_n = 0;
+        s.suffix_cached_match = 0;
+        s.suffix_cached_len = -1;
+        if (cfg_.draft_suffix && e.produces_token && r.state == ReqState::Running &&
+            r.may_speculate) {
+            int sm = 0;
+            const int sn = suffix_propose(s, s.suffix_cached_buf, &sm);
+            s.suffix_cached_n = sn;
+            s.suffix_cached_match = sn > 0 ? sm : 0;
+            s.suffix_cached_len = s.seq_len();
+            s.suffix_hot = sn > 0;
         } else {
             s.suffix_hot = false;
         }

@@ -643,8 +643,8 @@ static int64_t attn_scratch(const RadArgs* a) {
     long long n_head = 0, max_seqs = 0;
     if (!a || !rad_args_geti(a, "n_head", &n_head) || n_head <= 0) return 0;
     if (!rad_args_geti(a, "max_seqs", &max_seqs) || max_seqs < 1) max_seqs = 1;
-    const long long want = 16 * max_seqs * n_head * 8 * 132 * (long long)sizeof(float);
-    const long long cap = 16LL << 20;
+    const long long want = 16 * max_seqs * n_head * 64 * 132 * (long long)sizeof(float);
+    const long long cap = 32LL << 20;
     return want < cap ? want : cap;
 }
 
@@ -1746,7 +1746,7 @@ static const RadConstraint cHaloGemmNtTiled[] = {
 };
 /* libhalo's bf16 logits_gemm (r3dh_logits_gemm_bf16.hip): a workgroup a vocabulary column; the native row stays. */
 extern "C" int r3dh_rad_logits_gemm(const RadArgs*, RadStream);
-static const RadConstraint cHaloLogitsGemm[] = { C_GE("M", 1), C_GE("n_vocab", 1), C_DIV("n_embd", 8),
+static const RadConstraint cHaloLogitsGemm[] = { C_GE("M", 1), C_LE("M", 4), C_GE("n_vocab", 1), C_DIV("n_embd", 8),
                                                  C_IN("dtype", "bf16") };
 /* libhalo's moe_scatter and moe_gather (../libhalo/halo_moe.hip); the native rows stay. */
 extern "C" int halo_rad_moe_scatter(const RadArgs*, RadStream);
@@ -3425,9 +3425,9 @@ ROW_DEV("logits_gemm_bf16", "logits_gemm", "vocab",
 
 ROW_DEV_NOTUNE("logits_gemm_bf16_halo", "logits_gemm", "vocab",
     "the lm_head projection: C[M, n_vocab] f32 = x[M, n_embd] @ lm_head[n_vocab, n_embd]^T",
-    "any M and any vocabulary; n_embd a multiple of 8. One workgroup a vocabulary column",
+    "M <= 4 fallback when n_embd is a multiple of 8 but not 32. One workgroup a vocabulary column",
     "bf16 x and lm_head, F32 LOGITS OUT, fp32 accumulate",
-    R3D_PRIO_VOCAB_M1 + 10, cHaloLogitsGemm, r3dh_rad_logits_gemm, nullptr, nullptr, nullptr, r3d_shape_logits_gemm_bf16),
+    R3D_PRIO_VOCAB_M1 - 1, cHaloLogitsGemm, r3dh_rad_logits_gemm, nullptr, nullptr, nullptr, r3d_shape_logits_gemm_bf16),
 
 ROW_DEV_NOTUNE("logits_gemm_i8", "logits_gemm", "vocab",
     "the lm_head projection over an int8 head: C[M, n_vocab] f32 = x[M, n_embd] @ dequant(W)^T, i8 codes and each row's own bf16 scale per 128 columns in the row's tail",

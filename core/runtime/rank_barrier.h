@@ -12,6 +12,7 @@
 #pragma once
 #include "../rad_core.h"
 
+#include <atomic>
 #include <condition_variable>
 #include <mutex>
 
@@ -19,7 +20,9 @@ namespace rad {
 
 class RankBarrier {
 public:
-    explicit RankBarrier(int n_ranks) : n_(n_ranks < 1 ? 1 : n_ranks), waiting_(0), gen_(0) {}
+    explicit RankBarrier(int n_ranks)
+        : n_(n_ranks < 1 ? 1 : n_ranks), waiting_(0), gen_(0),
+          spin_arrived_(0), spin_gen_(0), aborted_atomic_(false) {}
 
     RankBarrier(const RankBarrier&) = delete;
     RankBarrier& operator=(const RankBarrier&) = delete;
@@ -39,6 +42,12 @@ private:
     int                     waiting_;
     uint64_t                gen_;
     bool                    aborted_ = false;
+    /* Lock-free spin-before-futex fast path: avoids 4x futex round-trips per TP=2 step when
+     * peer ranks arrive within a few microseconds, falling back to cv_ if a peer is slow. */
+    alignas(64) std::atomic<int>      spin_arrived_;
+    alignas(64) std::atomic<uint64_t> spin_gen_;
+    std::atomic<int>                  parked_{ 0 };
+    std::atomic<bool>                 aborted_atomic_;
 };
 
 }  /* namespace rad */

@@ -622,12 +622,27 @@ int PrefixCache::insert(uint64_t session,
     }
     /* Deepest first, as in lookup: the first block ends most recent. */
     for (int64_t b = n_full - 1; b >= 0; --b) touch(*entries[(size_t)b], now);
-    /* Retain a small rolling set of recently published token chains for byte-level prefix
-     * respelling (prefix_respell.h) when a client echoes text with a 1-byte BPE boundary shift. */
+    /* Retain a small deduplicated rolling set of recently published token chains for byte-level
+     * prefix respelling (prefix_respell.h). Strict-prefix chains are merged in-place to avoid
+     * storing 16 redundant 131K copies of a growing conversation. */
     if (mm.empty() && n_full > 0 && n_full * block_size_ <= 131072) {
         const size_t keep_n = (size_t)(n_full * block_size_);
-        if (recent_chains_.size() >= 16) recent_chains_.pop_front();
-        recent_chains_.emplace_back(tokens.begin(), tokens.begin() + (std::ptrdiff_t)keep_n);
+        bool merged = false;
+        for (auto& existing : recent_chains_) {
+            const size_t cmn = std::min(existing.size(), keep_n);
+            if (cmn >= (size_t)block_size_ &&
+                std::equal(existing.begin(), existing.begin() + (std::ptrdiff_t)cmn,
+                           tokens.begin())) {
+                if (keep_n > existing.size())
+                    existing.assign(tokens.begin(), tokens.begin() + (std::ptrdiff_t)keep_n);
+                merged = true;
+                break;
+            }
+        }
+        if (!merged) {
+            if (recent_chains_.size() >= 16) recent_chains_.pop_front();
+            recent_chains_.emplace_back(tokens.begin(), tokens.begin() + (std::ptrdiff_t)keep_n);
+        }
     }
 
     /* The tiers learn the chain only here: insert() is the one call that knows a chain was
@@ -740,8 +755,16 @@ bool PrefixCache::respell_prompt(std::vector<int32_t>* tokens,
     for (auto it = recent_chains_.rbegin(); it != recent_chains_.rend(); ++it) {
         const auto& held = *it;
         if ((int64_t)held.size() < block_size_) continue;
-        lim.backed_cells = (int64_t)held.size();
-        const RespellMatch m = meet_held(held.data(), (int64_t)held.size(),
+        /* Verify how many blocks of this retained chain are still live in map_. */
+        const int64_t n_chk = (int64_t)held.size() / block_size_;
+        const std::vector<BlockHash> hs = chain_all(held, mm, n_chk);
+        int64_t live_blocks = 0;
+        for (; live_blocks < n_chk; ++live_blocks) {
+            if (map_.find(hs[(size_t)live_blocks]) == map_.end()) break;
+        }
+        if (live_blocks <= 0) continue;
+        lim.backed_cells = live_blocks * block_size_;
+        const RespellMatch m = meet_held(held.data(), lim.backed_cells,
                                          tokens->data(), n_prompt, lim, piece_fn);
         if (m.ok() && m.held > best_m.held) {
             best_m = m;

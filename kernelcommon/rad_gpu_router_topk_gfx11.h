@@ -92,7 +92,7 @@ template <uint32_t MAXOWN>
 __device__ __forceinline__ void router_topk_row(
     const uint16_t* __restrict__ lg, int32_t* __restrict__ ids, uint16_t* __restrict__ w,
     uint32_t m, uint32_t n_expert, uint32_t top_k, uint32_t lg_ld, int norm, uint32_t lane,
-    SlotSink snk) {
+    SlotSink snk, int skip_rank_from = 0, float skip_min_ratio = 0.0f, int skip_renorm = 0) {
 
     const uint16_t* row = lg + (size_t)m * lg_ld;
     uint16_t raw[MAXOWN];
@@ -163,14 +163,33 @@ __device__ __forceinline__ void router_topk_row(
     for (uint32_t r = 0; r < nsel; ++r)
         wsum += __builtin_bit_cast(float,
                     __builtin_amdgcn_readlane(__builtin_bit_cast(int, p), (int)r));
+    uint16_t out_wb = (norm && wsum > 0.0f)
+                    ? f32_to_bf16(bf16_to_f32(pb) * (1.0f / wsum)) : pb;
+    int32_t  out_id = (int32_t)(~mykey & 0xFFFFu);
+    bool     kept   = lane < nsel;
+    if (skip_rank_from > 0 && skip_min_ratio > 0.0f && top_k > 1u) {
+        float myw = kept ? bf16_to_f32(out_wb) : 0.0f;
+        const float top0 = __builtin_bit_cast(
+            float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, myw), 0));
+        if (kept && (int)lane >= skip_rank_from && myw < top0 * skip_min_ratio) {
+            kept = false;
+            myw = 0.0f;
+            out_id = -1;
+            out_wb = 0u;
+        }
+        if (skip_renorm) {
+            const float kept_sum = RAD_RT_WSUM(myw);
+            if (kept && myw > 0.0f && kept_sum > 0.0f)
+                out_wb = f32_to_bf16(myw * (1.0f / kept_sum));
+        }
+    }
     if (lane < nsel) {
-        ids[(size_t)m * top_k + lane] = (int32_t)(~mykey & 0xFFFFu);
-        w[(size_t)m * top_k + lane]   = (norm && wsum > 0.0f)
-                                      ? f32_to_bf16(bf16_to_f32(pb) * (1.0f / wsum)) : pb;
+        ids[(size_t)m * top_k + lane] = out_id;
+        w[(size_t)m * top_k + lane]   = out_wb;
     }
     if (snk.e && lane < top_k) {
-        const int32_t e  = (int32_t)(~mykey & 0xFFFFu) - snk.base;
-        const bool    ok = lane < nsel && e >= 0 && e < (int32_t)snk.n_local;
+        const int32_t e  = out_id - snk.base;
+        const bool    ok = kept && e >= 0 && e < (int32_t)snk.n_local;
         snk.e[m * top_k + lane] = ok ? sort_place(e, snk.n_local, snk.prot) : -1;
     }
 }

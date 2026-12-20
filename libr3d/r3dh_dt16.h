@@ -66,8 +66,10 @@ template <> struct DT16<0> {                     // bf16: exponent range of f32
 
 template <> struct DT16<1> {                     // f16: 3 more mantissa bits, 1 convert instead of 6
     typedef v16hf frag;
-    static constexpr float SHIFT = 0.0f;
-    static constexpr float GROW  = 14.0f;        // p <= 2^14 = 16384 < 65504
+    /* rad_attn_pv8_scale.h: SHIFT=14.0 + GROW=1.0 (sum=15.0 <= 65504 FP16 max) scales P by 2^14
+     * before FP16 MMA, preventing subnormal underflow at >32K context without FP16 overflow. */
+    static constexpr float SHIFT = 14.0f;
+    static constexpr float GROW  = 1.0f;
 
     __device__ __forceinline__ static frag mk(const uint32_t w[8]) {
         union { uint32_t u[8]; frag f; } q;

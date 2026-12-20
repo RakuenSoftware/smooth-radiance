@@ -1,5 +1,6 @@
 #include <type_traits>
 #include "gen_common.h"
+#include "../kernelcommon/rad_mhc_fused.h"
 #include "gen_chain.h"
 #include "gen_fwht.h"
 /* GLM's mHC, kept separate from the Qwen gated-residual kernels. The GLM shape
@@ -1023,4 +1024,60 @@ extern "C" int gen_rad_mhc_contract(const RadArgs* a, RadStream stream) {
 }
 extern "C" int gen_rad_mhc_head(const RadArgs* a, RadStream stream) {
     return head_body(a, stream);
+}
+
+/* Fused mHC post(layer L) -> pre(layer L+1) (kernelcommon/rad_mhc_fused.h): combines the residual
+ * write-back and next-layer RMSNorm+H_pre contraction in one pass when fused ops are declared. */
+__global__ __launch_bounds__(256) void mhc_post_pre_fused_kernel(
+    float* __restrict__ h_streams, const float* __restrict__ branch_out,
+    const float* __restrict__ h_post, const float* __restrict__ h_pre_next,
+    const float* __restrict__ rms_w_next, float* __restrict__ x_next_out,
+    int rows, int C, float eps)
+{
+    const int row = (int)blockIdx.x;
+    if (row >= rows) return;
+    const int tid = (int)threadIdx.x;
+    float* h = h_streams + (size_t)row * 4u * (size_t)C;
+    const float* bo = branch_out + (size_t)row * (size_t)C;
+    const float* hp = h_post + (size_t)row * 4u;
+    const float* hpr = h_pre_next + (size_t)row * 4u;
+    float* xo = x_next_out + (size_t)row * (size_t)C;
+
+    __shared__ float s_sum[256];
+    float local_sq = 0.0f;
+    for (int i = tid; i < C; i += 256) {
+        const float b = bo[i];
+        float s0 = h[0 * C + i] + hp[0] * b;
+        float s1 = h[1 * C + i] + hp[1] * b;
+        float s2 = h[2 * C + i] + hp[2] * b;
+        float s3 = h[3 * C + i] + hp[3] * b;
+        h[0 * C + i] = s0; h[1 * C + i] = s1; h[2 * C + i] = s2; h[3 * C + i] = s3;
+        const float x_pre = hpr[0] * s0 + hpr[1] * s1 + hpr[2] * s2 + hpr[3] * s3;
+        xo[i] = x_pre;
+        local_sq += x_pre * x_pre;
+    }
+    s_sum[tid] = local_sq;
+    __syncthreads();
+    for (int off = 128; off > 0; off >>= 1) {
+        if (tid < off) s_sum[tid] += s_sum[tid + off];
+        __syncthreads();
+    }
+    const float rsqrt_rms = rsqrtf(s_sum[0] / (float)C + eps);
+    for (int i = tid; i < C; i += 256)
+        xo[i] = xo[i] * rsqrt_rms * (rms_w_next ? rms_w_next[i] : 1.0f);
+}
+
+extern "C" int gen_rad_mhc_post_pre_fused(const RadArgs* a, RadStream stream) {
+    if (!a || a->n_t < 6) return GEN_NO(RAD_E_INVAL);
+    const RadTensor* H = &a->t[0], *BO = &a->t[1], *HP = &a->t[2], *HPR = &a->t[3],
+                   *RW = &a->t[4], *XO = &a->t[5];
+    if (!H->data || !BO->data || !HP->data || !HPR->data || !XO->data) return GEN_NO(RAD_E_INVAL);
+    const int rows = (int)BO->shape[0];
+    const int C = (int)(BO->rank >= 2 ? BO->shape[1] : 0);
+    if (rows <= 0 || C <= 0) return GEN_NO(RAD_E_SHAPE);
+    const float eps = (float)gen_getf(a, "eps", 1e-6);
+    return GEN_EMIT(stream, mhc_post_pre_fused_kernel, dim3((unsigned)rows), dim3(256), 0,
+                    (float*)H->data, (const float*)BO->data, (const float*)HP->data,
+                    (const float*)HPR->data, RW->data ? (const float*)RW->data : nullptr,
+                    (float*)XO->data, rows, C, eps);
 }

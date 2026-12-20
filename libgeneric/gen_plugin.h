@@ -215,6 +215,7 @@ int gen_rad_sample_logit_bias(const RadArgs* a, RadStream s);
 int gen_rad_sample_penalties(const RadArgs* a, RadStream s);
 int gen_rad_sample_dry(const RadArgs* a, RadStream s);
 int gen_rad_sample_argmax(const RadArgs* a, RadStream s);
+int64_t gen_rad_sample_argmax_scratch(const RadArgs* a);
 int gen_rad_sample_logprobs(const RadArgs* a, RadStream s);
 int gen_rad_sample_topk(const RadArgs* a, RadStream s);
 int gen_rad_sample_topp(const RadArgs* a, RadStream s);
