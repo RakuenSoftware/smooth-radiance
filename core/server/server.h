@@ -576,6 +576,9 @@ private:
     HttpResponse handle_reset_prefix_cache(const HttpRequest& req);
     HttpResponse handle_answer_now(const HttpRequest& req);
     HttpResponse handle_trace(const HttpRequest& req);
+    HttpResponse handle_response_get(const HttpRequest& req);
+    HttpResponse handle_response_input_items(const HttpRequest& req);
+    HttpResponse handle_response_delete(const HttpRequest& req);
     HttpResponse handle_max_in_flight(const HttpRequest& req);
     HttpResponse handle_prefix_cache_save(const HttpRequest& req);
 
