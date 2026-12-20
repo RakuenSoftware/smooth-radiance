@@ -4,6 +4,7 @@
 #include "json_partial.h"
 #include "rad_internal.h"
 #include "mm/processor.h"
+#include "sample/thinking_control.h"
 #include "server/adapters/nemotron35.h"
 
 #include "util/json.h"
@@ -2140,8 +2141,23 @@ static int parse_thinking_budget(const json& b, const OaiDeps& d, const OaiLimit
             min_named = "reasoning.min_tokens";
         }
     }
-    if (!named)
-        budget = has_range ? range.max_tokens : lim.default_thinking_budget;
+    if (!named) {
+        auto ar = b.find("answer_room");
+        if (ar != b.end() && !ar->is_null()) {
+            int64_t room = -1;
+            if (!get_int(b, "answer_room", &room, err)) return RAD_E_INVAL;
+            int64_t mt = lim.default_max_tokens > 0 ? lim.default_max_tokens : 2048;
+            if (b.contains("max_tokens") && b.at("max_tokens").is_number_integer())
+                mt = b.at("max_tokens").get<int64_t>();
+            else if (b.contains("max_completion_tokens") &&
+                     b.at("max_completion_tokens").is_number_integer())
+                mt = b.at("max_completion_tokens").get<int64_t>();
+            budget = compute_thinking_budget(mt, 16, room);
+            named = "answer_room";
+        } else {
+            budget = has_range ? range.max_tokens : lim.default_thinking_budget;
+        }
+    }
     if (budget > INT32_MAX) {
         *err = err_bad(named ? named : "reasoning.max_tokens",
                        "must be at most 2147483647");

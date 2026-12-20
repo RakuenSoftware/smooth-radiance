@@ -1019,6 +1019,12 @@ struct Request {
     /* The client's conversation id (OpenRouter's `session_id`), "" when absent. A label for the
      * prefix cache's session on /sessions and the dashboard; it does not affect serving. */
     std::string          session_label;
+    /* Client request id (`X-Request-Id` / `x-client-request-id` / generated OaiRequest::id),
+     * polled by Sampler against AnswerNowRegistry for live POST /v1/answer_now thinking abort. */
+    std::string          answer_now_key;
+    /* Optional sorted semantic checkpoint boundaries (from semantic_ckpt.h & Anthropic
+     * cache_control markers), honored alongside checkpoint_at in Scheduler::plan_chunk(). */
+    std::vector<int64_t> semantic_checkpoints;
 
     /* Disaggregated prefill (docs/DISAGG.md): a prompt computed by one engine and generated from
      * by another engine of the same model, the KV crossing in a parcel (core/mem/parcel.h).

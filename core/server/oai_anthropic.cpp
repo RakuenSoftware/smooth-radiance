@@ -754,11 +754,12 @@ const char* anthropic_stop_reason(const OaiRequest& r, Finish f, const std::stri
     }
 }
 
-static json anthropic_usage(const UsageOut& u) {
-    return json{ { "input_tokens", u.prompt - u.cached },
+static json anthropic_usage(const UsageOut& u, bool cache_created = false) {
+    const int64_t created = cache_created ? std::max<int64_t>(0, u.prompt - u.cached) : 0;
+    return json{ { "input_tokens", u.prompt - u.cached - created },
                  { "output_tokens", u.completion },
                  { "cache_read_input_tokens", u.cached },
-                 { "cache_creation_input_tokens", 0 } };
+                 { "cache_creation_input_tokens", created } };
 }
 
 std::string anthropic_message_body(const OaiRequest& r, const ChoiceOut& c, const UsageOut& u) {
@@ -791,7 +792,7 @@ std::string anthropic_message_body(const OaiRequest& r, const ChoiceOut& c, cons
     o["content"] = std::move(blocks);
     o["stop_reason"] = sr;
     o["stop_sequence"] = std::strcmp(sr, "stop_sequence") == 0 ? json(c.stop_word) : json(nullptr);
-    o["usage"] = anthropic_usage(u);
+    o["usage"] = anthropic_usage(u, !r.cache_control_cuts.empty());
     if (r.context_management)
         o["context_management"] = json{ { "applied_edits", json::array() } };
     return o.dump();
@@ -949,7 +950,8 @@ std::string AnthropicStream::final_chunk(Finish f, const TimingsOut&, const Usag
     json delta = { { "stop_reason", sr },
                    { "stop_sequence", std::strcmp(sr, "stop_sequence") == 0 ? json(stop_word_)
                                                                              : json(nullptr) } };
-    json md = { { "type", "message_delta" }, { "delta", delta }, { "usage", anthropic_usage(u) } };
+    json md = { { "type", "message_delta" }, { "delta", delta },
+                { "usage", anthropic_usage(u, r_ && !r_->cache_control_cuts.empty()) } };
     if (r_->context_management)
         md["context_management"] = json{ { "applied_edits", json::array() } };
     event(out, "message_delta", md);

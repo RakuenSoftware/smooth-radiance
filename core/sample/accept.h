@@ -103,4 +103,63 @@ inline int32_t accept_cut_at_eog(const int32_t* out, int32_t n_accepted, IsEog&&
     return n_accepted;
 }
 
+/* Exact-distribution speculative rejection sampling (Basalt qwen38-27b.md:107-120):
+ * For unseeded sampled requests (T > 0, top_k <= 64) with block drafters (DFlash2), accepts
+ * draft[k] with probability min(1, p_target[k] / q_draft[k]) using uniform u[k] in [0, 1).
+ * On first rejection at position k, draws the replacement token from the normalized residual
+ * distribution max(p_vec[v] - q_vec[v], 0) using uniform u_res in [0, 1), preserving the exact
+ * target distribution while raising acceptance rate over naive agreement. */
+inline int accept_rejection_exact(const int32_t* draft, int n_draft,
+                                  const float* p_draft_tok, const float* q_draft_tok,
+                                  const float* u_accept,
+                                  const float* p_res_probs, const float* q_res_probs,
+                                  int n_cand, const int32_t* cand_ids, float u_res,
+                                  int32_t bonus_token,
+                                  int32_t* out, int32_t* n_accepted) {
+    if (!draft || !p_draft_tok || !q_draft_tok || !u_accept || !out || !n_accepted || n_draft < 0)
+        return RAD_E_INVAL;
+    int32_t acc = 0;
+    bool rejected = false;
+    for (int k = 0; k < n_draft; ++k) {
+        const float p = p_draft_tok[k] > 0.0f ? p_draft_tok[k] : 0.0f;
+        const float q = q_draft_tok[k] > 1e-12f ? q_draft_tok[k] : 1e-12f;
+        const float ratio = p >= q ? 1.0f : (p / q);
+        if (u_accept[k] < ratio) {
+            out[acc++] = draft[k];
+        } else {
+            rejected = true;
+            break;
+        }
+    }
+    if (!rejected) {
+        out[acc] = bonus_token;
+        *n_accepted = acc;
+        return RAD_OK;
+    }
+    int32_t chosen = bonus_token;
+    if (p_res_probs && q_res_probs && cand_ids && n_cand > 0) {
+        double sum_res = 0.0;
+        for (int i = 0; i < n_cand; ++i) {
+            const double diff = (double)p_res_probs[i] - (double)q_res_probs[i];
+            if (diff > 0.0) sum_res += diff;
+        }
+        if (sum_res > 0.0) {
+            const double target_u =
+                (double)(u_res < 0.0f ? 0.0f : (u_res >= 1.0f ? 0.999999f : u_res)) * sum_res;
+            double cdf = 0.0;
+            chosen = cand_ids[n_cand - 1];
+            for (int i = 0; i < n_cand; ++i) {
+                const double diff = (double)p_res_probs[i] - (double)q_res_probs[i];
+                if (diff > 0.0) {
+                    cdf += diff;
+                    if (cdf >= target_u) { chosen = cand_ids[i]; break; }
+                }
+            }
+        }
+    }
+    out[acc] = chosen;
+    *n_accepted = acc;
+    return RAD_OK;
+}
+
 }  /* namespace rad */

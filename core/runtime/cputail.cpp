@@ -767,6 +767,14 @@ void ct_worker(CtState& x, int id) {
                     if (load_seq() != last) ++x.t0_late;
                 }
             };
+            if (x.last_expert_hint != 0 && x.last_expert_hint_bytes > 0 && load_seq() == last) {
+                /* Zen-5 safe volatile prefetch of next expert's weights while waiting on mailbox. */
+                std::atomic<uint32_t> ready_probe{ 0 };
+                (void)ct_prefetch_until_ready(reinterpret_cast<const void*>(x.last_expert_hint),
+                                              std::min<size_t>(x.last_expert_hint_bytes, 65536u),
+                                              ready_probe, 1u);
+                x.last_expert_hint = 0;
+            }
             if (!ct_wait(&b->seq, [&] { return load_seq() != last; }, idle, x.stop)) {
                 wake_helpers_stop();
                 return;
@@ -1149,8 +1157,27 @@ void ct_worker(CtState& x, int id) {
             x.bytes_tot += layer_bytes;
             const double layer_us = (double)(t1 - t0) * 1e-3;
             x.busy_us += layer_us;
+            x.hybrid_tuner.observe(layer_us);
+            if (x.n_jobs > 0) {
+                const uint64_t p0 = x.jobs[0].gu;
+                for (int pi = 0; pi < x.pools.n; ++pi) {
+                    if (p0 >= x.pools.lo[pi] && p0 < x.pools.hi[pi]) {
+                        x.last_expert_hint = p0;
+                        x.last_expert_hint_bytes = (size_t)std::min<uint64_t>(
+                            x.pools.hi[pi] - p0, 65536ull);
+                        break;
+                    }
+                }
+            }
             if (x.dynamic_split && x.done) {
                 const int reg = ct_regime_for_rows(x.rows);
+                /* Per-format PCIe share cap (Strata NVFP4.md:64-70): 4-bit FP4 blobs are ~1.8x
+                 * larger than 2-bit packs, so cap share to 0.25 unless overridden. */
+                if (x.kind == kCtKindMxFp4Relu2 && x.n_layers == 1 &&
+                    !std::getenv("RADIANCE_CPU_TAIL_SHARE_MAX")) {
+                    x.split.configure_bw(24.0, 0.25, true,
+                                         env_int("RADIANCE_CPU_TAIL_FAST_LINK", 0) != 0);
+                }
                 const uint32_t q16 = x.split.observe_bw(reg, layer_bytes, layer_us);
                 __atomic_store_n(&x.done[1 + reg], q16, __ATOMIC_RELAXED);
             }
@@ -1207,6 +1234,11 @@ void Ctx::ct_open(const uint64_t* lo, const uint64_t* hi, int n) {
         if (quota_cpus > 0) dflt_thr = ct_clamp_threads_for_quota(dflt_thr, quota_cpus);
     }
     x->nthr = std::clamp(env_int("RADIANCE_CPU_TAIL_THREADS", dflt_thr), 1, 32);
+    if (!std::getenv("RADIANCE_CPU_TAIL_THREADS") && x->nthr >= 4) {
+        x->hybrid_tuner.init(x->nthr, std::max(2, x->nthr - x->nthr / 4), 8);
+    } else {
+        x->hybrid_tuner.init(x->nthr, x->nthr, 1);
+    }
     x->cap = std::clamp(env_int("RADIANCE_CPU_TAIL_MAX", kCtMaxJobs), 0, kCtMaxJobs);
     const bool user_fixed_cap = std::getenv("RADIANCE_CPU_TAIL_MAX") != nullptr;
     /* Closed-form bandwidth split (Strata PcieAuto): opt-in via RADIANCE_CPU_TAIL_DYNAMIC=1. */

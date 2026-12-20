@@ -228,6 +228,11 @@ struct IPrefixCache {
      * null, ends the hit early (HitCap, core/mem/prefix.h). */
     virtual CacheHit lookup(const Request& r, std::vector<std::vector<int32_t>>* blocks_out,
                             const HitCap* cap) const = 0;
+    /* Attempt byte-level prefix respelling (prefix_respell.h) on `r.prompt` before lookup. */
+    virtual bool respell_prompt(Request& r, int64_t max_ctx) const {
+        (void)r; (void)max_ctx;
+        return false;
+    }
     /* For ordering the waiting queue (--sched-policy throughput): the hit a lookup would find now,
      * and in *off_device how many tokens past it the idle tiers would bring back. Takes nothing
      * over and asks for no blocks; an estimate, so it ignores the caps admission applies. */
@@ -677,6 +682,10 @@ struct PCBinding final : IPrefixCache {
     void release(const Request& r) override { m->release(r.id); }
     const std::vector<int32_t>& cached_groups() const override { return m->cached_groups(); }
     void set_drafter_floor(int64_t tokens) override { m->set_drafter_floor(tokens); }
+    bool respell_prompt(Request& r, int64_t max_ctx) const override {
+        media_keys(r, &mm_, salt_id);
+        return m->respell_prompt(&r.prompt, mm_, max_ctx);
+    }
 
     /* Indexes prompt ++ output: the next turn sends the reply back in its prompt, so indexing the
      * prompt alone would stop hitting at the first assistant token. */

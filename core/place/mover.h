@@ -33,6 +33,7 @@
 #include "../device/device.h"
 #include "../device/directio.h"
 #include "../mem/pools.h"
+#include "exchange_rotate.h"
 #include "heat.h"
 #include "planner.h"
 #include "residency_iface.h"
@@ -1221,6 +1222,7 @@ private:
      * taken, so starting there keeps the search short when lent slots put many in flight. */
     mutable size_t       rec_cursor_ = 0;
     uint64_t             pool_ranges_epoch_ = 1;
+    ExchangeSlotRotator  rotator_;
 
     int  retire(HeatEngine* heat);
     int  record_gate();

@@ -1,4 +1,5 @@
 #include "text/chatparse.h"
+#include "sample/schema_free_text.h"
 #include "text/chatfmt.h"
 #include "rad_internal.h"
 
@@ -1047,7 +1048,23 @@ static bool loose_argument(std::string_view s, size_t at, size_t end, std::strin
     name.assign(sub.substr(q + 6, e - (q + 6)));
     const size_t close = sub.find('>', e);
     if (close == std::string_view::npos) return false;
-    const size_t tail1 = sub.find("</parameter", close + 1);
+    size_t tail1 = std::string_view::npos;
+    for (size_t scan = close + 1; scan < sub.size();) {
+        const size_t cand = sub.find("</parameter", scan);
+        if (cand == std::string_view::npos) break;
+        const size_t gt_c = sub.find('>', cand);
+        if (gt_c != std::string_view::npos && gt_c + 1 < sub.size() &&
+            sub.compare(cand, gt_c - cand + 1, "</parameter>") == 0) {
+            const int cls = classify_qwen_param_close(sub.substr(gt_c + 1));
+            if (cls == -1) {
+                /* Literal "</parameter>" inside code/HTML content, not an actual XML close tag. */
+                scan = gt_c + 1;
+                continue;
+            }
+        }
+        tail1 = cand;
+        break;
+    }
     const size_t tail2 = sub.find("</" + std::string(kDsml) + " parameter", close + 1);
     size_t tail = std::string_view::npos;
     if (tail1 != std::string_view::npos) tail = tail1;

@@ -124,16 +124,49 @@ __device__ __forceinline__ void r3d_router_topk_row(
     }
 }
 
+/* Optional cold-tail route skip post-pass (Strata INKLING_TURBO / route_tail_skip.h):
+ * drops low-weight trailing experts at rank >= skip_rank_from when w[rank] < min_ratio * w[0]
+ * (and optional renorm), leaving rank < skip_rank_from untouched. */
+__device__ __forceinline__ void r3d_router_apply_tail_skip(
+    int32_t* __restrict__ ids, unsigned short* __restrict__ w,
+    uint32_t m, uint32_t top_k, uint32_t lane,
+    int skip_rank_from, float skip_min_ratio, int skip_renorm,
+    __shared__ uint32_t* scratch)
+{
+    if (skip_min_ratio <= 0.0f || top_k <= 1u) return;
+    const float w0 = (lane == 0u) ? bf16_to_f32(w[(size_t)m * top_k]) : 0.0f;
+    if (lane == 0u) scratch[0] = __builtin_bit_cast(uint32_t, w0);
+    R3D_BARRIER();
+    const float top0 = __builtin_bit_cast(float, scratch[0]);
+    const float thresh = top0 * skip_min_ratio;
+    float myw = (lane < top_k) ? bf16_to_f32(w[(size_t)m * top_k + lane]) : 0.0f;
+    if (lane < top_k && (int)lane >= skip_rank_from && myw < thresh) {
+        myw = 0.0f;
+        w[(size_t)m * top_k + lane] = 0u;
+    }
+    if (skip_renorm) {
+        scratch[lane] = __builtin_bit_cast(uint32_t, myw);
+        R3D_BARRIER();
+        float kept_sum = 0.0f;
+        for (uint32_t i = 0; i < top_k; ++i) kept_sum += __builtin_bit_cast(float, scratch[i]);
+        if (lane < top_k && myw > 0.0f && kept_sum > 0.0f)
+            w[(size_t)m * top_k + lane] = f32_to_bf16(myw * (1.0f / kept_sum));
+    }
+}
+
 template <int MAXOWN>
 __global__ __launch_bounds__(kW) void r3d_router_topk_kernel(
     const unsigned short* __restrict__ lg, int32_t* __restrict__ ids,
     unsigned short* __restrict__ w, uint32_t M, uint32_t n_expert, uint32_t top_k,
-    uint32_t lg_ld, int norm)
+    uint32_t lg_ld, int norm, int skip_rank_from, float skip_min_ratio, int skip_renorm)
 {
     __shared__ uint32_t wmin[r3d_router::kScratch];
     const uint32_t lane = threadIdx.x;
     const uint32_t m = blockIdx.x;             // one block per row
     r3d_router_topk_row<MAXOWN>(lg, ids, w, m, n_expert, top_k, lg_ld, norm, lane, wmin);
+    if (skip_min_ratio > 0.0f)
+        r3d_router_apply_tail_skip(ids, w, m, top_k, lane, skip_rank_from, skip_min_ratio,
+                                   skip_renorm, wmin);
 }
 
 }  // namespace
@@ -258,15 +291,21 @@ int r3d_rad_moe_router_topk_bf16(const RadArgs* a, RadStream s)
     const unsigned short* lg = (const unsigned short*)r3d_p(L);
     int32_t* ip = (int32_t*)r3d_wp(I);
     unsigned short* wp = (unsigned short*)r3d_wp(W);
+    const int skip_rank_from = (int)r3d_geti_or(a, "route_tail_skip_rank_from", 1);
+    const float skip_min_ratio = (float)r3d_getf(a, "route_tail_skip_min_ratio", 0.0);
+    const int skip_renorm = (int)r3d_geti_or(a, "route_tail_skip_renorm", 0);
     if (ne <= (long long)2 * kW)
         R3D_KLAUNCH(r3d_router_topk_kernel<2>, grid, blk, (hipStream_t)s, lg, ip, wp,
-                    (uint32_t)M, (uint32_t)ne, (uint32_t)tk, lg_ld, norm);
+                    (uint32_t)M, (uint32_t)ne, (uint32_t)tk, lg_ld, norm,
+                    skip_rank_from, skip_min_ratio, skip_renorm);
     else if (ne <= (long long)8 * kW)
         R3D_KLAUNCH(r3d_router_topk_kernel<8>, grid, blk, (hipStream_t)s, lg, ip, wp,
-                    (uint32_t)M, (uint32_t)ne, (uint32_t)tk, lg_ld, norm);
+                    (uint32_t)M, (uint32_t)ne, (uint32_t)tk, lg_ld, norm,
+                    skip_rank_from, skip_min_ratio, skip_renorm);
     else
         R3D_KLAUNCH(r3d_router_topk_kernel<16>, grid, blk, (hipStream_t)s, lg, ip, wp,
-                    (uint32_t)M, (uint32_t)ne, (uint32_t)tk, lg_ld, norm);
+                    (uint32_t)M, (uint32_t)ne, (uint32_t)tk, lg_ld, norm,
+                    skip_rank_from, skip_min_ratio, skip_renorm);
     return hipGetLastError() == hipSuccess ? RAD_OK : R3D_NO(RAD_E_DEVICE);
 }
 
@@ -310,15 +349,21 @@ int r3d_rad_router_topk_scatter(const RadArgs* a, RadStream s)
     const unsigned short* lg = (const unsigned short*)r3d_p(L);
     int32_t* ip = (int32_t*)r3d_wp(I);
     unsigned short* wp = (unsigned short*)r3d_wp(W);
+    const int skip_rank_from = (int)r3d_geti_or(a, "route_tail_skip_rank_from", 1);
+    const float skip_min_ratio = (float)r3d_getf(a, "route_tail_skip_min_ratio", 0.0);
+    const int skip_renorm = (int)r3d_geti_or(a, "route_tail_skip_renorm", 0);
     if (ne <= (long long)2 * kW)
         R3D_KLAUNCH(r3d_router_topk_kernel<2>, grid, blk, (hipStream_t)s, lg, ip, wp,
-                    (uint32_t)M, (uint32_t)ne, (uint32_t)tk, lg_ld, norm);
+                    (uint32_t)M, (uint32_t)ne, (uint32_t)tk, lg_ld, norm,
+                    skip_rank_from, skip_min_ratio, skip_renorm);
     else if (ne <= (long long)8 * kW)
         R3D_KLAUNCH(r3d_router_topk_kernel<8>, grid, blk, (hipStream_t)s, lg, ip, wp,
-                    (uint32_t)M, (uint32_t)ne, (uint32_t)tk, lg_ld, norm);
+                    (uint32_t)M, (uint32_t)ne, (uint32_t)tk, lg_ld, norm,
+                    skip_rank_from, skip_min_ratio, skip_renorm);
     else
         R3D_KLAUNCH(r3d_router_topk_kernel<16>, grid, blk, (hipStream_t)s, lg, ip, wp,
-                    (uint32_t)M, (uint32_t)ne, (uint32_t)tk, lg_ld, norm);
+                    (uint32_t)M, (uint32_t)ne, (uint32_t)tk, lg_ld, norm,
+                    skip_rank_from, skip_min_ratio, skip_renorm);
     if (hipGetLastError() != hipSuccess) return R3D_NO(RAD_E_INVAL);
 
     // Phase 2: the counting sort over this rank's slice (n_local), via moe_scatter's dispatch.

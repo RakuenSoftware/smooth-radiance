@@ -579,6 +579,7 @@ private:
     HttpResponse handle_response_get(const HttpRequest& req);
     HttpResponse handle_response_input_items(const HttpRequest& req);
     HttpResponse handle_response_delete(const HttpRequest& req);
+    HttpResponse handle_openapi(const HttpRequest& req);
     HttpResponse handle_max_in_flight(const HttpRequest& req);
     HttpResponse handle_prefix_cache_save(const HttpRequest& req);
 

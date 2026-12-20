@@ -4,6 +4,7 @@
 #include "engine.h"
 #include "device/device.h"
 #include "device/kfd_guard.h"
+#include "diag/doctor_json.h"
 #include "fleet/config.h"
 #include "fleet/fleet.h"
 #include "hf_model.h"
@@ -30,14 +31,29 @@ int main(int argc, char** argv) {
     rad::kfd::apply_early_env();
     std::string path;
     bool check = false;
+    bool doctor = false;
+    bool json_out = false;
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--help") || !std::strcmp(argv[i], "-h")) {
             rad::fleet::print_reference(stdout);
             return 0;
         }
         if (!std::strcmp(argv[i], "--check")) { check = true; continue; }
+        if (!std::strcmp(argv[i], "--doctor") || !std::strcmp(argv[i], "doctor")) { doctor = true; continue; }
+        if (!std::strcmp(argv[i], "--json")) { json_out = true; continue; }
         if (!std::strcmp(argv[i], "--config") && i + 1 < argc && path.empty()) { path = argv[++i]; continue; }
         return refuse_flags(argc, argv);
+    }
+    if (doctor) {
+        const auto rep = rad::diag::run_host_doctor(".");
+        if (json_out) {
+            std::printf("%s\n", rep.to_json().c_str());
+        } else {
+            for (const auto& c : rep.checks)
+                std::printf("[%s] %s: %s\n", rad::diag::severity_str(c.status),
+                            c.name.c_str(), c.detail.c_str());
+        }
+        return rep.exit_code();
     }
     if (path.empty()) {
         if (argc > 1) return refuse_flags(argc, argv);

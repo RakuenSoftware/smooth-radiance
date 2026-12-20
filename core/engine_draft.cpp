@@ -706,6 +706,21 @@ int Engine::issue_serial_drafter(int step, StepOut& so) {
      * mid-prompt sequence has hidden states the head needs but no token to propose from). */
     const int n = sched_.serial_begin(&rounds, serial_row_.data(), (int)serial_row_.size());
     if (rounds <= 0) return RAD_OK;
+    /* Neural-drafter skip rule (suffix_sticky.h): if every drafting sequence already has a
+     * high-confidence >=8-token suffix match and no history pass is pending, skip GPU drafting. */
+    if (!history_only && n > 0) {
+        bool all_skip = true;
+        for (int i = 0; i < n; ++i) {
+            if (!sched_.should_skip_neural_draft(serial_row_[(size_t)i].seq)) {
+                all_skip = false;
+                break;
+            }
+        }
+        if (all_skip) {
+            sched_.serial_end(0);
+            return RAD_OK;
+        }
+    }
     serial_rounds_ = rounds;
     serial_rows_   = n;
     /* Before any serial pass reads a draw; round 1 is the history pass below. */

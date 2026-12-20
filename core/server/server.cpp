@@ -1,6 +1,8 @@
 #include "server.h"
 #include "loras.h"
+#include "responses_store.h"
 #include "server_priv.h"
+#include "mem/semantic_ckpt.h"
 
 #include <cstdio>
 #include "adapters/clef.h"
@@ -215,16 +217,20 @@ void Server::register_routes() {
     };
     router_.post("/v1/chat/completions/input_tokens", chat_tokens);
     router_.post("/chat/completions/input_tokens", chat_tokens);
-    /* Anthropic's Messages API, translated onto the chat path (anthropic_to_chat). */
+    /* Anthropic's Messages API, translated onto the chat path (anthropic_to_chat).
+     * Also expose /v1/v1/messages aliases for Anthropic SDKs configured with ANTHROPIC_BASE_URL=.../v1. */
     router_.post("/v1/messages",         [this](const HttpRequest& q) { return handle_messages(q); });
-    router_.post("/v1/messages/count_tokens", [this](const HttpRequest& q) {
+    router_.post("/v1/v1/messages",      [this](const HttpRequest& q) { return handle_messages(q); });
+    auto anthropic_count = [this](const HttpRequest& q) {
         return count_tokens(q,
                             [](const std::string& b, const OaiLimits& l, std::string* c,
                                std::string* lb, ApiError* e) {
                                 return anthropic_to_chat(b, l, c, lb, e);
                             },
                             ApiShape::Anthropic, nullptr);
-    });
+    };
+    router_.post("/v1/messages/count_tokens",    anthropic_count);
+    router_.post("/v1/v1/messages/count_tokens", anthropic_count);
     /* OpenAI's Responses API, translated the same way (responses_to_chat). */
     router_.post("/v1/responses",        [this](const HttpRequest& q) { return handle_responses(q); });
     router_.post("/responses",           [this](const HttpRequest& q) { return handle_responses(q); });
@@ -251,6 +257,7 @@ void Server::register_routes() {
     router_.post("/ping",                [this](const HttpRequest& q) { return handle_ping(q); });
     router_.get ("/load",                [this](const HttpRequest& q) { return handle_load(q); });
     router_.get ("/version",             [this](const HttpRequest& q) { return handle_version(q); });
+    router_.get ("/openapi.json",        [this](const HttpRequest& q) { return handle_openapi(q); });
     router_.get ("/server_info",         [this](const HttpRequest& q) { return handle_server_info(q); });
     router_.get ("/props",               [this](const HttpRequest& q) { return handle_props(q); });
     router_.get_guarded ("/diagnostics",         [this](const HttpRequest& q) { return handle_diagnostics(q); });
@@ -722,6 +729,29 @@ int Server::submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiEr
             rq.media = r.prompts[p].media;
             rq.history_end = r.prompts[p].history_end;
             rq.session_label = r.session_label;
+            rq.answer_now_key = !r.answer_now_key.empty() ? r.answer_now_key : r.id;
+            /* Wire semantic prefix checkpoints (semantic_ckpt.h + Anthropic cache_control). */
+            {
+                const int64_t plen = (int64_t)rq.prompt.size();
+                const int64_t blk = std::max<int64_t>(opt_.kv_block_size > 0 ? opt_.kv_block_size : 16, 16);
+                SemanticBoundaries sb{};
+                if (rq.history_end > 0 && rq.history_end < plen) sb.turn_at = rq.history_end;
+                if (plen >= 1024)
+                    sb.near_tail_at = compute_near_tail_checkpoint(plen, 512, 0, 0);
+                rq.semantic_checkpoints = sb.cut_points(plen, blk);
+                for (int64_t cc : r.cache_control_cuts) {
+                    const int64_t aligned = (cc / blk) * blk;
+                    if (aligned > 0 && aligned < plen) rq.semantic_checkpoints.push_back(aligned);
+                }
+                if (rq.semantic_checkpoints.size() > 1) {
+                    std::sort(rq.semantic_checkpoints.begin(), rq.semantic_checkpoints.end());
+                    rq.semantic_checkpoints.erase(
+                        std::unique(rq.semantic_checkpoints.begin(), rq.semantic_checkpoints.end()),
+                        rq.semantic_checkpoints.end());
+                }
+                if (rq.semantic_checkpoints.size() > 6)
+                    rq.semantic_checkpoints.resize(6);
+            }
             rq.lora_slot = lora_slot;
             rq.lora_uid = lora_uid;
             rq.parcel_in = parcel;
@@ -1395,6 +1425,42 @@ HttpResponse Server::blocking_completion(const HttpRequest& req, OaiRequest& r) 
                        : r.endpoint == Endpoint::Chat
                            ? chat_completion_body(r, choices, usage, timings)
                            : text_completion_body(r, choices, usage, timings);
+    if (r.shape == ApiShape::Responses && r.responses_store) {
+        std::vector<ResponseItem> delta;
+        if (!r.responses_raw_input.empty()) {
+            ResponseItem in_item{};
+            in_item.type = "message";
+            in_item.role = "user";
+            in_item.content = r.responses_raw_input;
+            delta.push_back(std::move(in_item));
+        }
+        const ChoiceOut& ch = choices.front();
+        if (!ch.msg.reasoning.empty()) {
+            ResponseItem ri{};
+            ri.type = "reasoning";
+            ri.role = "assistant";
+            ri.content = ch.msg.reasoning;
+            delta.push_back(std::move(ri));
+        }
+        if (!ch.msg.content.empty()) {
+            ResponseItem mi{};
+            mi.type = "message";
+            mi.role = "assistant";
+            mi.content = ch.msg.content;
+            delta.push_back(std::move(mi));
+        }
+        for (const ToolCall& tc : ch.msg.tool_calls) {
+            ResponseItem ci{};
+            ci.type = "function_call";
+            ci.role = "assistant";
+            ci.call_id = tc.id;
+            ci.name = tc.name;
+            ci.content = tc.arguments;
+            delta.push_back(std::move(ci));
+        }
+        OpenAIResponsesStore::instance().put(r.id, r.responses_prev_id, r.model, body,
+                                             std::move(delta), r.responses_preserve_thinking);
+    }
     metrics_.observe_http(200);
     return HttpResponse::json_body(200, std::move(body));
 }
@@ -1790,6 +1856,29 @@ HttpResponse Server::streaming_completion(const HttpRequest& req, OaiRequest& r)
             /* Anthropic's stream ends with message_stop and the Responses API's with
              * response.completed, which final_chunk wrote; chat completions' with [DONE]. */
             if (st->r.shape == ApiShape::OpenAI) out += SSE_DONE;
+            if (st->r.shape == ApiShape::Responses && st->r.responses_store &&
+                overall != Finish::Error && overall != Finish::Cancelled && !st->gens.empty()) {
+                std::vector<ResponseItem> delta;
+                if (!st->r.responses_raw_input.empty()) {
+                    ResponseItem in_item{};
+                    in_item.type = "message";
+                    in_item.role = "user";
+                    in_item.content = st->r.responses_raw_input;
+                    delta.push_back(std::move(in_item));
+                }
+                if (!st->gens.front().text.empty()) {
+                    ResponseItem mi{};
+                    mi.type = "message";
+                    mi.role = "assistant";
+                    mi.content = st->gens.front().text;
+                    delta.push_back(std::move(mi));
+                }
+                const ChoiceOut ch_snap{};
+                OpenAIResponsesStore::instance().put(
+                    st->r.id, st->r.responses_prev_id, st->r.model,
+                    responses_body(st->r, ch_snap, u), std::move(delta),
+                    st->r.responses_preserve_thinking);
+            }
             st->done_sent = true;
             self->record(st->r, st->gens, overall);
             self->retire(st->gens);
@@ -2102,11 +2191,48 @@ HttpResponse Server::handle_messages(const HttpRequest& req) {
     r.context_management = cm;
     r.id = random_id("msg_");
     if (r.session_label.empty()) r.session_label = label;
+    /* Anthropic cache_control prefix pinning: detect cache_control markers on system, tools, or
+     * messages and pin an explicit prefix-cache checkpoint at the prompt's history/tail boundary. */
+    {
+        json ab = json::parse(req.body, nullptr, false);
+        bool has_cc = false;
+        if (!ab.is_discarded() && ab.is_object()) {
+            if (ab.contains("cache_control") && !ab["cache_control"].is_null()) has_cc = true;
+            auto scan_arr = [&](const char* key) {
+                if (!ab.contains(key) || !ab[key].is_array()) return;
+                for (const json& item : ab[key]) {
+                    if (!item.is_object()) continue;
+                    if (item.contains("cache_control") && !item["cache_control"].is_null()) has_cc = true;
+                    if (item.contains("content") && item["content"].is_array()) {
+                        for (const json& part : item["content"]) {
+                            if (part.is_object() && part.contains("cache_control") &&
+                                !part["cache_control"].is_null())
+                                has_cc = true;
+                        }
+                    }
+                }
+            };
+            scan_arr("system");
+            scan_arr("tools");
+            scan_arr("messages");
+        }
+        if (has_cc && !r.prompts.empty()) {
+            const int64_t plen = (int64_t)r.prompts[0].tokens.size();
+            const int64_t cut = r.prompts[0].history_end > 0 ? r.prompts[0].history_end
+                                                             : (plen > 32 ? plen - 16 : plen);
+            if (cut > 0) r.cache_control_cuts.push_back(cut);
+        }
+    }
     return serve(req, r);
 }
 
 HttpResponse Server::serve(const HttpRequest& req, OaiRequest& r) {
     r.peer = req.peer;
+    if (r.answer_now_key.empty()) {
+        std::string hdr_id = req.header("x-request-id");
+        if (hdr_id.empty()) hdr_id = req.header("x-client-request-id");
+        if (!hdr_id.empty()) r.answer_now_key = std::move(hdr_id);
+    }
     if (auto no = admit(r.n_choices(), req.peer, r.shape, r.prompts.size() > 1 ? "prompt" : "n"))
         return *no;
     log_admitted(r);
@@ -2295,6 +2421,22 @@ HttpResponse Server::handle_responses(const HttpRequest& req) {
     r.tool_namespace = std::move(ns);
     r.id = random_id("resp_");
     r.echo_json = std::move(echo);
+    {
+        std::string hdr_id = req.header("x-request-id");
+        if (hdr_id.empty()) hdr_id = req.header("x-client-request-id");
+        if (!hdr_id.empty()) r.answer_now_key = std::move(hdr_id);
+        json rb = json::parse(req.body, nullptr, false);
+        if (!rb.is_discarded() && rb.is_object()) {
+            if (rb.contains("previous_response_id") && rb["previous_response_id"].is_string())
+                r.responses_prev_id = rb["previous_response_id"].get<std::string>();
+            r.responses_store = !rb.contains("store") || !rb["store"].is_boolean() ||
+                                rb["store"].get<bool>();
+            if (rb.contains("preserve_thinking") && rb["preserve_thinking"].is_boolean())
+                r.responses_preserve_thinking = rb["preserve_thinking"].get<bool>() ? 1 : 0;
+            if (rb.contains("input") && rb["input"].is_string())
+                r.responses_raw_input = rb["input"].get<std::string>();
+        }
+    }
     return serve(req, r);
 }
 

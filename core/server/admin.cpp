@@ -790,6 +790,34 @@ HttpResponse Server::handle_response_delete(const HttpRequest& req) {
     return HttpResponse::json_body(200, json_dump(resp));
 }
 
+HttpResponse Server::handle_openapi(const HttpRequest& /*req*/) {
+    json spec;
+    spec["openapi"] = "3.1.0";
+    spec["info"] = {
+        { "title", "smooth-radiance inference API" },
+        { "version", opt_.version.empty() ? "1.0.0" : opt_.version },
+    };
+    json paths = json::object();
+    paths["/v1/chat/completions"]       = { { "post", { { "summary", "OpenAI Chat Completions" } } } };
+    paths["/v1/completions"]            = { { "post", { { "summary", "OpenAI Legacy Completions" } } } };
+    paths["/v1/responses"]              = { { "post", { { "summary", "OpenAI Responses API" } } } };
+    paths["/v1/responses/{id}"]         = { { "get", { { "summary", "Get stored response" } } },
+                                            { "delete", { { "summary", "Delete stored response" } } } };
+    paths["/v1/responses/{id}/input_items"] = { { "get", { { "summary", "List response input items" } } } };
+    paths["/v1/messages"]               = { { "post", { { "summary", "Anthropic Messages API" } } } };
+    paths["/v1/messages/count_tokens"]  = { { "post", { { "summary", "Anthropic Token Count" } } } };
+    paths["/v1/embeddings"]             = { { "post", { { "summary", "OpenAI Embeddings" } } } };
+    paths["/v1/models"]                 = { { "get", { { "summary", "List served models" } } } };
+    paths["/v1/answer_now"]             = { { "post", { { "summary", "Abort active thinking block" } } } };
+    paths["/v1/trace"]                  = { { "get", { { "summary", "Perfetto trace ring JSON" } } },
+                                            { "post", { { "summary", "Toggle/dump Perfetto trace ring" } } } };
+    paths["/health"]                    = { { "get", { { "summary", "Health and readiness probe" } } } };
+    paths["/metrics"]                   = { { "get", { { "summary", "Prometheus metrics" } } } };
+    spec["paths"] = std::move(paths);
+    metrics_.observe_http(200);
+    return HttpResponse::json_body(200, json_dump(spec));
+}
+
 HttpResponse Server::handle_max_in_flight(const HttpRequest& req) {
     if (!deps_.sched)
         return error_response(err_not_implemented("the server has no engine attached"), req.peer);

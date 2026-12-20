@@ -124,6 +124,15 @@ struct OaiRequest {
     /* The Responses API request fields its response object echoes (instructions, tools,
      * tool_choice, text, reasoning, ...), as a JSON object; "" for the other shapes. */
     std::string     echo_json;
+    /* Client request id from X-Request-Id / x-client-request-id (for POST /v1/answer_now). */
+    std::string     answer_now_key;
+    /* Stateful OpenAI Responses Store metadata (responses_store.h). */
+    std::string     responses_prev_id;
+    bool            responses_store = false;
+    int             responses_preserve_thinking = -1;
+    std::string     responses_raw_input;
+    /* Explicit Anthropic cache_control token cut points (if any). */
+    std::vector<int64_t> cache_control_cuts;
     /* The Responses API's namespaced function tools, flattened for the chat path: the flattened
      * name ("<namespace>__<name>") to its namespace and name, which a function_call item reports
      * apart. Empty for the other shapes. */

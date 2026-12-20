@@ -14,10 +14,12 @@
 #pragma once
 #include "batch.h"
 #include "draft.h"
+#include "itl_cap.h"
 #include "lookup.h"
 #include "metrics.h"
 #include "ngram.h"
 #include "suffix.h"
+#include "suffix_sticky.h"
 #include "diag/diagnose.h"
 
 #include <atomic>
@@ -29,6 +31,8 @@
 #include <unordered_map>
 
 namespace rad {
+
+class VocabView;
 
 /* The scheduler's own per-request state. Request (rad_core.h) is shared across components and
  * frozen; state only the scheduler needs lives here. */
@@ -113,7 +117,10 @@ struct SchedReq {
      * commit, where the lookup can run). */
     bool        draft_suffix = false;
     bool        suffix_hot = false;
+    int         last_suffix_match = 0;
     SuffixIndex suffix_ix;
+    std::unique_ptr<StickySuffixDrafter> sticky_suffix;
+    uint64_t    sticky_owner = 0;
     /* Prompt lookup's index over prompt ++ output (ngram.h), built at the sequence's first lookup
      * and extended by each later one. It depends on the tokens alone, so preemption keeps it; it
      * is keyed by request id, so a recycled slot starts over, and a closed request frees it. */
@@ -240,6 +247,10 @@ public:
     int  init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCache* pc,
               const std::vector<BatchBuilder::RankIO>& ranks,
               const ChunkGeometry* geo = nullptr);
+    /* Bind vocabulary view so suffix numeric progression resolves contiguous '0'..'9' ids. */
+    void set_vocab(const VocabView* v);
+    /* Whether a running sequence's suffix lookup matched deeply enough to skip neural drafting. */
+    bool should_skip_neural_draft(uint64_t id) const;
 
     /* The batch the last build produced for one rank; see BatchBuilder::batch_for. */
     const RadBatch* batch_for(int rank) const { return builder_.batch_for(rank); }
@@ -1077,6 +1088,10 @@ private:
     static constexpr double  kInterleaveEma = 0.25;
     static constexpr int64_t kInterleaveAutoMax = 64;
     double  ema_chunk_s_ = 0.0, ema_decode_s_ = 0.0;
+    int32_t digit0_ = -1;            /* contiguous ASCII '0'..'9' base token id, or -1 */
+    ItlChunkCap      itl_cap_;       /* busy-aware prefill chunk cap (--prefill-itl-target-ms) */
+    CoopPrefillYield coop_yield_;    /* cooperative short-prompt prefill yield & SJF helper */
+    bool    any_decoding_ = false;   /* snapshot for plan_chunk ITL cap */
     bool    has_decoding_locked() const;
     void    step_cost_locked(bool chunk, double seconds);
     /* --mixed-step-target-ms: learned mixed-step cap and whether this planning pass has a decoder

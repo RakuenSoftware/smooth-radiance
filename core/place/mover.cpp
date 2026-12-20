@@ -6,6 +6,7 @@
  */
 #include "mover.h"
 #include "../device/device.h"
+#include "../diag/trace_ring.h"
 #include "../runtime/wtab.h"
 
 #include <algorithm>
@@ -3111,6 +3112,10 @@ int Mover::balance(HeatEngine* heat) {
 }
 
 void Mover::swap_demand(int64_t proposed) {
+    if (rad::diag::TraceRing::instance().enabled()) {
+        rad::diag::TraceRing::instance().record(
+            3, "mover.swap_demand", rad_mono_ns(), 0u, 'i', (uint64_t)std::max<int64_t>(proposed, 0));
+    }
     if (!cfg_.turnover_adaptive) return;
     demand_mean_ += ((float)std::max<int64_t>(proposed, 0) - demand_mean_) / kTurnMean;
     if (turn_boost_ > 0) --turn_boost_;

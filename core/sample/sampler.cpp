@@ -3,6 +3,7 @@
  */
 #include "sampler.h"
 #include "gbnf.h"
+#include "schema_free_text.h"
 #include "../sched/draft.h"   /* RAD_SCHED_MAX_SPEC */
 #include "../util/simd.h"
 
@@ -613,6 +614,10 @@ int Sampler::begin_request(uint64_t req_id, const SamplingParams& sp, std::strin
     SeqState st;
 
     if (!sp.grammar.empty()) {
+        if (gbnf_exceeds_nesting_cap(sp.grammar)) {
+            if (err) *err = "grammar exceeds maximum group nesting depth (100)";
+            return RAD_E_INVAL;
+        }
         if (!vocab_) {
             if (err) *err = "no vocabulary attached";
             return RAD_E_STATE;
@@ -657,7 +662,16 @@ int Sampler::begin_request(uint64_t req_id, const SamplingParams& sp, std::strin
     return RAD_OK;
 }
 
-void Sampler::end_request(uint64_t req_id) { seqs_.erase(req_id); }
+void Sampler::end_request(uint64_t req_id) {
+    auto it = seqs_.find(req_id);
+    if (it != seqs_.end()) {
+        auto& reg = AnswerNowRegistry::instance();
+        if (!it->second.answer_now_key.empty()) reg.consume(it->second.answer_now_key);
+        if (!it->second.session_label.empty()) reg.consume(it->second.session_label);
+        reg.consume(std::to_string(req_id));
+        seqs_.erase(it);
+    }
+}
 bool Sampler::has_request(uint64_t req_id) const { return seqs_.find(req_id) != seqs_.end(); }
 
 std::vector<uint64_t> Sampler::take_failed() {
@@ -677,8 +691,11 @@ static bool reasoning_token(ReasoningCount& c, const ReasoningSpan& s, int32_t t
 int Sampler::accept_token(uint64_t req_id, int32_t token) {
     auto it = seqs_.find(req_id);
     if (it == seqs_.end()) return RAD_OK;      /* no grammar, nothing to advance */
-    if (!it->second.grammar) return RAD_OK;
     SeqState& sq = it->second;
+    if (sq.span.known() && (sq.think.inside() || sq.gthink.inside())) {
+        if (sq.think_loop.observe(token)) sq.think_aborted = true;
+    }
+    if (!sq.grammar) return RAD_OK;
     if (sq.gate && reasoning_token(sq.gthink, sq.span, token) && !sq.grammar->constrains())
         return RAD_OK;
     /* Timed at Debug, like build_step: runs once per accepted token per rank on the step thread,
@@ -824,12 +841,30 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
         bool dead = false;
         ReasoningCount gwalk = st ? st->gthink : ReasoningCount{};
 
-        /* The reasoning budget is walked over the window like the grammar: position k is
-         * judged by the committed reply plus drafts 0..k-1. */
-        const bool bounded = st && (sp.thinking_min_tokens > 0 || sp.thinking_budget >= 0) &&
-                             sp.reasoning.known();
+        /* The reasoning budget (and live /v1/answer_now + loop guard) is walked over the window
+         * like the grammar: position k is judged by the committed reply plus drafts 0..k-1. */
+        const bool track_think = st && sp.reasoning.known();
+        const bool bounded = track_think && (sp.thinking_min_tokens > 0 || sp.thinking_budget >= 0);
+        bool force_abort_think = false;
+        if (st) {
+            if (st->answer_now_key.empty() && !r->answer_now_key.empty())
+                st->answer_now_key = r->answer_now_key;
+            if (st->session_label.empty() && !r->session_label.empty())
+                st->session_label = r->session_label;
+            if (track_think) {
+                auto& reg = AnswerNowRegistry::instance();
+                const std::string id_key = std::to_string(r->id);
+                if (st->think_aborted ||
+                    (!st->answer_now_key.empty() && reg.is_requested(st->answer_now_key)) ||
+                    (!st->session_label.empty() && reg.is_requested(st->session_label)) ||
+                    reg.is_requested(id_key)) {
+                    st->think_aborted = true;
+                    force_abort_think = true;
+                }
+            }
+        }
         ReasoningCount think;
-        if (bounded) {
+        if (track_think) {
             if (st->think_seen > (size_t)n_out) {
                 st->think.start(sp.reasoning);
                 st->think_seen = 0;
@@ -837,6 +872,15 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
             for (; st->think_seen < (size_t)n_out; ++st->think_seen)
                 st->think.push(sp.reasoning, r->output[st->think_seen]);
             think = st->think;
+            /* Once we have exited the reasoning block, consume any queued /v1/answer_now signal. */
+            if (force_abort_think && !think.inside()) {
+                auto& reg = AnswerNowRegistry::instance();
+                if (!st->answer_now_key.empty()) reg.consume(st->answer_now_key);
+                if (!st->session_label.empty()) reg.consume(st->session_label);
+                reg.consume(std::to_string(r->id));
+                st->think_aborted = false;
+                force_abort_think = false;
+            }
         }
         const ReasoningCount think0 = think;
         /* --draft-verify block: the chain rows bound from round 1 on, consecutively, are one block
@@ -1114,17 +1158,21 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
             }
             if (pushed) RAD_TRY(gr->rollback());   /* back to the committed state for the next row */
 
-            if (bounded && think.inside()) {
-                if (think.body < sp.thinking_min_tokens) {
-                    if (sp.reasoning.n_close <= 1) {
-                        suppress_token(p, row, sp.reasoning.close);
-                    } else if (think.close_pos + 1 == sp.reasoning.n_close) {
-                        suppress_token(p, row, sp.reasoning.close_seq[sp.reasoning.n_close - 1]);
-                        if (sp.reasoning.close_alt_last >= 0)
-                            suppress_token(p, row, sp.reasoning.close_alt_last);
-                    }
-                } else if (sp.thinking_budget >= 0 && think.body >= sp.thinking_budget) {
+            if (track_think && think.inside()) {
+                if (force_abort_think) {
                     force_close(p, row, think.next_close(sp.reasoning));
+                } else if (bounded) {
+                    if (think.body < sp.thinking_min_tokens) {
+                        if (sp.reasoning.n_close <= 1) {
+                            suppress_token(p, row, sp.reasoning.close);
+                        } else if (think.close_pos + 1 == sp.reasoning.n_close) {
+                            suppress_token(p, row, sp.reasoning.close_seq[sp.reasoning.n_close - 1]);
+                            if (sp.reasoning.close_alt_last >= 0)
+                                suppress_token(p, row, sp.reasoning.close_alt_last);
+                        }
+                    } else if (sp.thinking_budget >= 0 && think.body >= sp.thinking_budget) {
+                        force_close(p, row, think.next_close(sp.reasoning));
+                    }
                 }
             }
             if (!sp.suppress_tokens.empty()) suppress(p, row, sp.suppress_tokens);

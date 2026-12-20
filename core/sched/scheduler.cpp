@@ -4,6 +4,7 @@
 #include "rad_gdn_anchor.h"
 #include "mem/parcel.h"
 #include "mm/processor.h"
+#include "sample/vocab_view.h"
 
 #include "server/sink.h"
 
@@ -406,6 +407,9 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
                  debug_oracle_.size(), f, 100.0 * kDebugMiss);
     }
     draft_gate_off_ = false;
+    itl_cap_ = ItlChunkCap{};
+    itl_cap_.target_itl_ms = cfg.prefill_itl_target_ms;
+    itl_cap_.align = std::max<int64_t>(256, geo_.quantum > 0 ? geo_.quantum : 256);
     if (cfg.draft_max_lanes > 0) {
         if (prog.drafter.kind != RAD_DRAFT_BLOCK || prog.drafter.depth <= 0 || cfg.n_spec <= 0)
             RAD_WARN("--draft-max-lanes %lld: this deployment runs no block drafter, so there is "
@@ -1661,18 +1665,68 @@ int Scheduler::draft_ngram(SchedReq& s, int depth, int* match) const {
                               LookupGate::kLongMatch);
 }
 
+/* Resolve contiguous ASCII '0'..'9' token ids once at startup for suffix numeric progression. */
+void Scheduler::set_vocab(const VocabView* v) {
+    digit0_ = -1;
+    if (!v) return;
+    const int32_t nv = v->n_tokens();
+    for (int32_t id = 0; id + 9 < nv; ++id) {
+        if (v->token_piece(id) != "0") continue;
+        bool ok = true;
+        for (int d = 1; d <= 9; ++d) {
+            const std::string& pc = v->token_piece(id + d);
+            if (pc.size() != 1 || pc[0] != (char)('0' + d)) { ok = false; break; }
+        }
+        if (ok) { digit0_ = id; break; }
+    }
+}
+
+bool Scheduler::should_skip_neural_draft(uint64_t id) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = by_id_.find(id);
+    if (it == by_id_.end()) return false;
+    const SchedReq& s = *reqs_[(size_t)it->second];
+    return s.draft_suffix && skip_draft_for_lookup(s.last_suffix_match);
+}
+
 /* --draft-suffix: SuffixDecoding's chain for the sequence's committed history (suffix.h). */
 int Scheduler::suffix_propose(SchedReq& s, int32_t* out, int* match) {
     if (match) *match = -1;
+    s.last_suffix_match = 0;
     if (!s.req) return 0;
     const Request& r = *s.req;
     const TokenSeq seq = history_of(r);
+    const int max_spec = std::min({ cfg_.draft_suffix_max, (int)RAD_SCHED_MAX_SPEC,
+                                    verify_rows_ - 1 });
+    if (max_spec <= 0) return 0;
+    /* Try O(dirty) sticky suffix drafter first for fast continuation on code/RAG/tables. */
+    if (seq.size() >= StickySuffixDrafter::kLongN) {
+        if (!s.sticky_suffix) s.sticky_suffix = std::make_unique<StickySuffixDrafter>();
+        if (s.sticky_owner != r.id || s.sticky_suffix->size() > (size_t)seq.size()) {
+            s.sticky_suffix->reset();
+            s.sticky_owner = r.id;
+        }
+        for (int64_t i = (int64_t)s.sticky_suffix->size(); i < seq.size(); ++i)
+            s.sticky_suffix->append(seq[i]);
+        const int sn = s.sticky_suffix->propose(out, max_spec);
+        if (sn > 0) {
+            const int eff_match = s.sticky_suffix->cursor_next() >= 0
+                                      ? StickySuffixDrafter::kLongN
+                                      : StickySuffixDrafter::kShortN;
+            if (eff_match >= cfg_.draft_suffix_min_match) {
+                s.last_suffix_match = eff_match;
+                if (match) *match = eff_match;
+                return sn;
+            }
+        }
+    }
     const SuffixIndex::Out o =
         s.suffix_ix.propose(seq, r.id, cfg_.draft_suffix_min_match,
-                            std::min({ cfg_.draft_suffix_max, (int)RAD_SCHED_MAX_SPEC,
-                                       verify_rows_ - 1 }),
-                            cfg_.draft_suffix_min_score, out);
-    if (match && o.n > 0) *match = o.match;
+                            max_spec, cfg_.draft_suffix_min_score, out, digit0_);
+    if (o.n > 0) {
+        s.last_suffix_match = o.match;
+        if (match) *match = o.match;
+    }
     return o.n;
 }
 
@@ -1711,6 +1765,11 @@ int64_t Scheduler::plan_chunk(int64_t n_computed, int64_t n_target, int64_t budg
     if (remaining <= 0 || budget <= 0) return 0;
 
     int64_t want = remaining < budget ? remaining : budget;
+    /* Busy-aware ITL prefill chunk capping (itl_cap.h / --prefill-itl-target-ms): bounds
+     * prefill chunk duration while sequences are actively decoding without throttling idle runs. */
+    if (cfg_.prefill_itl_target_ms > 0.0 && any_decoding_) {
+        want = itl_cap_.chunk_for(want, 1);
+    }
 
     if (geo_.checkpoints() && geo_.exact) {
         /* --prefix-resume exact: checkpoints only where an idle cold prefill of this prompt starts
@@ -1867,6 +1926,17 @@ int64_t Scheduler::plan_chunk(int64_t n_computed, int64_t n_target, int64_t budg
             if (at > n_computed && at <= n_computed + want && at <= n_target) {
                 want = at - n_computed;
                 if (checkpoint_pos) *checkpoint_pos = at;
+            }
+        }
+        /* Honor semantic prefix checkpoint boundaries (semantic_ckpt.h & Anthropic cache_control). */
+        if (r && !r->semantic_checkpoints.empty() && geo_.quantum > 0) {
+            for (int64_t raw_at : r->semantic_checkpoints) {
+                const int64_t at = (raw_at / geo_.quantum) * geo_.quantum;
+                if (at > n_computed && at <= n_computed + want && at <= n_target) {
+                    want = at - n_computed;
+                    if (checkpoint_pos) *checkpoint_pos = at;
+                    break;
+                }
             }
         }
     }
@@ -2109,6 +2179,8 @@ int64_t Scheduler::busy_cap(int64_t n_computed, int64_t n_target, int64_t budget
 void Scheduler::step_cost_locked(bool chunk, double seconds) {
     double& ema = chunk ? ema_chunk_s_ : ema_decode_s_;
     ema = ema > 0.0 ? ema + kInterleaveEma * (seconds - ema) : seconds;
+    if (chunk && step_prefill_tok_ > 0 && seconds > 0.0)
+        itl_cap_.observe_prefill(step_prefill_tok_, seconds * 1000.0);
 }
 
 void Scheduler::note_step_cost(bool chunk, double seconds) {
@@ -2278,6 +2350,9 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
             return RAD_E_FULL;
         }
         s.restore_cut = rr == RestoreResult::Cut;
+        /* Byte-level prefix respelling (prefix_respell.h): before lookup, try splicing canonical
+         * cached tokens if a 1-byte BPE boundary shift would otherwise turn a prefix hit into a miss. */
+        (void)pc_->respell_prompt(r, ctx_limit_);
         HitCap cap;
         const bool capped = refill_cap(r, &cap);
         const CacheHit h = pc_->lookup(r, &hit_blocks_, capped ? &cap : nullptr);
@@ -2882,7 +2957,8 @@ const RadBatch* Scheduler::step(int* status) {
     bool any_decoding = false;
     bool hold_prefill = false;
     held_prefill_ = 0;
-    if (cfg_.prefill_interleave != 0 || cfg_.mixed_step_target_ms > 0) {
+    if (cfg_.prefill_interleave != 0 || cfg_.mixed_step_target_ms > 0 ||
+        cfg_.prefill_itl_target_ms > 0.0) {
         for (int32_t slot : running_) {
             const SchedReq& s = *reqs_[(size_t)slot];
             if (!s.req || !s.running) continue;
@@ -2894,6 +2970,7 @@ const RadBatch* Scheduler::step(int* status) {
         if (!any_decoding) interleave_left_ = 0;
         hold_prefill = cfg_.prefill_interleave != 0 && interleave_left_ > 0;
     }
+    any_decoding_ = any_decoding;
     mixed_target_active_ = cfg_.mixed_step_target_ms > 0 && any_decoding;
 
     /* A span is for a prefill alone in its step (ChunkGeometry::span). A spanned step takes as

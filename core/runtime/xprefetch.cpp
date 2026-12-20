@@ -422,6 +422,12 @@ int Ctx::xp_predict_run(const RadPrefetchNext& nx, rad_buf h, int64_t r0, int64_
     const RadStream cs = cur_stream();
     /* A new pass waits for the prefetch stream's work from the last pass, so that stream is never a
      * pass behind: the records and mailboxes a request reuses are three layers old. */
+    if (!x.dedup_ready && !x.layers.empty() && nx.n_expert > 0 && x.slot > 0) {
+        x.dedup.init((int)x.layers.size(), nx.n_expert, kXpSlots,
+                     (uint64_t)(uintptr_t)x.ring, x.slot, /*depth=*/4,
+                     /*budget=*/kXpSlots, /*wait_inflight=*/true);
+        x.dedup_ready = true;
+    }
     if (layer <= x.last_layer) {
         if (x.tail_live) {
             RAD_TRY(rad_event_record(x.tail, x.stream));
@@ -429,6 +435,7 @@ int Ctx::xp_predict_run(const RadPrefetchNext& nx, rad_buf h, int64_t r0, int64_
             x.tail_live = false;
         }
         ++x.passes;
+        if (x.dedup_ready) x.dedup.complete_window();
     }
     x.last_layer = layer;
     if (x.passes < x.rest_until) return RAD_OK;

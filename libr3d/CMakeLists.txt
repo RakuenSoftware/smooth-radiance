@@ -240,6 +240,7 @@ list(APPEND R3D_SRC "${CMAKE_CURRENT_SOURCE_DIR}/r3dh_moe_gemm_iqr.hip")
 list(APPEND R3D_SRC "${CMAKE_CURRENT_SOURCE_DIR}/r3dh_gemm_iqr.hip")
 list(APPEND R3D_DECLARATION r3d_iqr_layout.cpp r3dh_moe_iqr_layout.cpp r3dh_iqr_layout.cpp)
 list(APPEND R3D_SRC "${CMAKE_CURRENT_SOURCE_DIR}/r3dh_logits_vocab.hip")
+list(APPEND R3D_SRC "${CMAKE_CURRENT_SOURCE_DIR}/r3d_vhead_screen.hip")
 
 set(R3D_GGML_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../libquant)
 if(EXISTS ${R3D_GGML_DIR}/lq_ggml_planes.cpp)

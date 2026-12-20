@@ -1,6 +1,7 @@
 /* xp_state.h -- the expert prefetch's host state, held by the Ctx (Ctx::xp_). See xprefetch.h. */
 #pragma once
 #include "xprefetch.h"
+#include "xprefetch_dedup.h"
 #include "rad_runtime.h"
 #include "../device/device.h"
 
@@ -78,6 +79,8 @@ struct XpState {
     std::deque<std::pair<void*, int64_t>> marks;   /* thread only: a mark and the list that polls it */
     int64_t                  lists = 0;            /* thread only: lists handed over */
     std::atomic<int64_t>     dropped{0};           /* requests the queue was too far behind for */
+    ForesightDedup           dedup;                /* in-flight (layer, expert) DMA deduplicator */
+    bool                     dedup_ready = false;
 };
 
 }  /* namespace rad */

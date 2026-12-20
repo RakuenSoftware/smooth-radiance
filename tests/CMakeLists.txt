@@ -30,7 +30,8 @@ set(RAD_SUITE_STANDALONE_TESTS
     wave2_kernels_test
     wave2_serving_kv_test
     wave2_spec_diag_test
-    wave3_ninfer_test)
+    wave3_ninfer_test
+    wave4_wiring_residual_test)
 
 # Shared core/util/rad_util.cpp object compiled once for all no-core tests and standalone GPU helpers.
 add_library(rad_test_util OBJECT ${CMAKE_SOURCE_DIR}/core/util/rad_util.cpp)
