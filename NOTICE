@@ -459,10 +459,11 @@ license text is in the file named beside each.
 
   llama.cpp       Copyright (c) 2023-2026 The ggml authors          vendor/llama/LICENSE
                   vendor/llama/, and the code lifted or ported from it: core/sample/gbnf.*, the
-                  host samplers in core/sample/host_ref.*, the tokenisers in core/text/, and
-                  libquant/lq_ggml_*
+                  host samplers in core/sample/host_ref.*, the tokenisers in core/text/,
+                  libquant/lq_ggml_*, and kernelcommon/rad_ggml_tables.h
   yyjson          Copyright (c) 2020 YaoYuan                       vendor/yyjson/LICENSE
   cpp-httplib     Copyright (c) 2017 yhirose                        vendor/cpp-httplib/LICENSE
+  rapidyaml       Copyright (c) 2018 Joao Paulo Magalhaes           vendor/rapidyaml/LICENSE.txt
 
 The dashboard's page, compiled into the server from core/server/dashboard_page.h, carries
 third-party software built into it: React, Base UI and Floating UI, uPlot, shadcn/ui's components
@@ -562,3 +563,30 @@ manager (cuMemAddressReserve/cuMemCreate/cuMemMap via cudaGetDriverEntryPointByV
 the dynamic dlopen cuBLAS/cuBLASLt loader (libcuda/cu_cublas.cpp), warp-per-row BF16
 GEMV decode tiling (libcuda/cu_gemm_bf16.cu), and MoE routing/expert-plan designs
 (libcuda/cu_moe.cu).
+
+Strata
+------
+
+Selected runtime, scheduling, memory, and kernel optimizations are ported or adapted from
+Strata (https://github.com/Niko1221/Strata, MIT License): QSA scatter, hi4 WMMA vhead,
+PcieAuto dynamic CPU-tail bandwidth balance, KFD lifecycle guards, numeric suffix drafting,
+exchange rotation, semantic prefix checkpoints, SSD spill policies, split-GPU guards,
+speculative batch planning, and GGML SWAR/v_perm helpers.
+
+NInfer
+------
+
+Selected serving, placement, KV-cache, and speculative-decoding components are ported or
+adapted from NInfer (https://github.com/Neroued/ninfer, Apache License 2.0): OpenAI
+Responses store, ADP2 context placement, CSF32 scale selection, K8V4 floating-point KV
+format, context machine cost model, unified context pool, DFlash Q8 codebook, DSpark
+Markov head, and decode graph patch sites.
+
+smooth-radiance
+---------------
+
+Copyright 2026 Rakuen Software
+
+smooth-radiance is a derivative distribution of radiance licensed under the Apache License,
+Version 2.0 (see LICENSE), except where separate third-party licenses apply as listed in
+this NOTICE file and debian/copyright.

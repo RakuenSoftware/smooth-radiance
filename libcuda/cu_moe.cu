@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 /* cu_moe.cu -- MoE grouped GEMM and fused router kernels for libcuda (sm_80+ / Blackwell).
  *
  * Implements:

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 /* r3d_ggml_wmma.hip -- RDNA3 (gfx11) hardware wmma_i8 prefill & verify/decode kernels for
  * gemm_nt_ggml, logits_gemm_ggml, and moe_gemm_ggml over all 18 integer-code & I-quant lattice
  * GGUF block formats:

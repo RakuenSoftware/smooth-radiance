@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 /* cu_gdn.cu -- Gated DeltaNet (GDN) kernels for libcuda (sm_80+ / Blackwell sm_120+).
  *
  * Implements:

@@ -205,4 +205,6 @@ ctest --preset full   # host + gpu + out-of-tree plugin rebuild (oot)
 
 ## License
 
-[Apache-2.0](LICENSE), copyright Deadcode and the radiance contributors. Keep [`NOTICE`](NOTICE) with any copy or derivative. Model weights retain their respective upstream licenses.
+`smooth-radiance` is licensed under the [Apache License, Version 2.0](LICENSE) (Copyright 2026 Rakuen Software for `smooth-radiance` modifications and additions; Copyright 2026 Deadcode and the radiance contributors for upstream `radiance`), except where separate third-party licenses apply (including MIT, LFM Open License v1.0, OpenMDW-1.1, ISC, and SIL OFL-1.1) as documented in [`NOTICE`](NOTICE) and [`debian/copyright`](debian/copyright).
+
+Keep [`NOTICE`](NOTICE) with any copy or derivative. Model weights retain their respective upstream licenses.

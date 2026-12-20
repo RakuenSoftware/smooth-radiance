@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 /* rad_ggml_tables.h -- device __constant__ I-quant/IQ4 lookup tables (ggml-common.h verbatim).
  * Generated from libquant/lq_ggml_tables.cpp so HIP and CUDA device kernels share the exact
  * llama.cpp grids without duplicating hex tables across plugins (~33 KiB total).

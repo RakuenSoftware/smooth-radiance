@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 /* cdna_ggml_mfma.hip -- CDNA1 (gfx908, MI100) hardware mfma_i8 prefill kernels for gemm_nt_ggml,
  * logits_gemm_ggml, and moe_gemm_ggml over all 12 integer-code GGUF block formats.
  *

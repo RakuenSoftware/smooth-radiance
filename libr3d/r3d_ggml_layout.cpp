@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 /* r3d_ggml_layout.cpp -- shared GGML native-block layout/relayout/unrelayout hooks for libr3d.
  * Uses the canonical "ggml_<type>" tag from libquant/lq_ggml_layout.h so weights are shared
  * zero-copy with libgeneric, libref, and libavx. Pure host. */

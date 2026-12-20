@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 /* cu_rows.cpp -- Kernel row table and ABI-51 plugin exports for libcuda (NVIDIA CUDA).
  *
  * Op schemas are pulled from abi/rad_op_schemas.h via rad_build_kernel_schema_subset().

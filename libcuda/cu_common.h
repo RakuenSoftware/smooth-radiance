@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 /* cu_common.h -- CUDA device primitives shared across libcuda kernels (sm_80+ and Blackwell sm_120+).
  *
  * Numeric contract: IEEE FP32 accumulation with RTNE bf16/fp16/fp8 conversions matching libref

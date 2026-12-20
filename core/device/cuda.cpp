@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 /* cuda.cpp -- native NVIDIA CUDA device backend for smooth-radiance.
  *
  * Implements the vendor-neutral DeviceBackend vtable (core/device/device.h) over the CUDA Runtime

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 /* cu_attn_paged.cu -- Paged, dense, and SAM attention kernels for libcuda (sm_80+ / Blackwell).
  *
  * Implements:

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 /* cu_args.h -- pure host argument, stride, and tensor-view helpers for libcuda.
  *
  * Includes zero CUDA headers so host declaration units (cu_rows.cpp, cu_shapes.cpp, cu_layout.cpp)

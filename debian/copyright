@@ -3,9 +3,69 @@ Upstream-Name: smooth-radiance
 Source: https://github.com/RakuenSoftware/smooth-radiance
 
 Files: *
-Copyright: Deadcode and the radiance contributors
-           Rakuen Software
+Copyright: 2026 Deadcode and the radiance contributors
+           2026 Rakuen Software
 License: Apache-2.0
+
+Files: vendor/llama/*
+       core/sample/gbnf.*
+       core/sample/host_ref.*
+       core/text/*
+       libquant/lq_ggml_*
+       kernelcommon/rad_ggml_tables.h
+Copyright: 2023-2026 The ggml authors
+License: MIT
+
+Files: vendor/yyjson/*
+Copyright: 2020 YaoYuan
+License: MIT
+
+Files: vendor/cpp-httplib/*
+Copyright: 2017 yhirose
+License: MIT
+
+Files: vendor/rapidyaml/*
+Copyright: 2018 Joao Paulo Magalhaes
+License: MIT
+
+Files: libcuda/*
+       core/device/cuda.cpp
+Copyright: 2026 Rakuen Software
+           2026 Jesús Gulfo (Basalt runtime and kernel designs)
+License: Apache-2.0 and MIT
+
+Files: core/place/exchange_rotate.h
+       core/device/split_gpu_guard.h
+       core/device/kfd_guard.h
+       core/mem/semantic_ckpt.h
+       core/mem/spill_policy.h
+       core/runtime/xprefetch_dedup.h
+       core/sched/suffix_sticky.h
+       core/sched/spec_planner.h
+Copyright: 2026 Rakuen Software
+           Strata contributors
+License: Apache-2.0 and MIT
+
+Files: core/server/adapters/systemone.cpp
+Copyright: 2026 Deadcode and the radiance contributors
+           Liquid AI, Inc.
+License: Apache-2.0 and LFM-Open-1.0
+Comment: Carries prompt text, option codes, and answer spellings from Liquid AI's d1
+ under the LFM Open License v1.0; see core/server/adapters/LICENSE.lfm.
+
+Files: tests/data/chat/nemotron35/*
+Copyright: 2026 NVIDIA CORPORATION & AFFILIATES
+License: OpenMDW-1.1
+Comment: Retained from NVIDIA Nemotron-3.5 checkpoints under OpenMDW-1.1; see
+ tests/data/chat/nemotron35/LICENSE.
+
+Files: dashboard/*
+       core/server/dashboard_page.h
+Copyright: 2026 Deadcode and the radiance contributors
+           Third-party dashboard package authors
+License: Apache-2.0 and MIT and ISC and OFL-1.1
+Comment: Full third-party package list and license texts are in
+ dashboard/THIRD-PARTY-LICENSES.txt.
 
 License: Apache-2.0
  Licensed under the Apache License, Version 2.0 (the "License");
@@ -22,3 +82,22 @@ License: Apache-2.0
  .
  On Debian systems, the complete text of the Apache version 2.0 license
  can be found in `/usr/share/common-licenses/Apache-2.0'.
+
+License: MIT
+ Permission is hereby granted, free of charge, to any person obtaining a copy
+ of this software and associated documentation files (the "Software"), to deal
+ in the Software without restriction, including without limitation the rights
+ to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ copies of the Software, and to permit persons to whom the Software is
+ furnished to do so, subject to the following conditions:
+ .
+ The above copyright notice and this permission notice shall be included in all
+ copies or substantial portions of the Software.
+ .
+ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ SOFTWARE.

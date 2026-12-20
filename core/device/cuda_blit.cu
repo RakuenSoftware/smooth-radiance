@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 /* cuda_blit.cu -- CUDA copy-convert and ranged-copy kernels for the CUDA device backend.
  *
  * Plain 1D/2D copies and fills use cudaMemcpyAsync / cudaMemcpy2DAsync / cudaMemsetAsync directly

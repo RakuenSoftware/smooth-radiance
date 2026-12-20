@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 /* cu_gemm_q.cu -- Quantized GEMM kernels for libcuda (sm_80+ and Blackwell sm_120+).
  *
  * Implements gemm_nt_q for:

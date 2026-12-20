@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 /* cu_logits.cu -- LM-head logits_gemm (BF16 and int8 r4d.i8lm.r128) for NVIDIA GPUs.
  *
  * BF16 decode (M <= 8): coalesced warp-per-row GEMV adapted from Basalt's bf16_gemv.cu.

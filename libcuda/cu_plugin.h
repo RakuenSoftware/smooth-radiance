@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 /* cu_plugin.h -- C entry-point declarations shared by libcuda's row table and CUDA units. */
 #ifndef CU_PLUGIN_H
 #define CU_PLUGIN_H

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 /* cu_ggml_mma.cu -- NVIDIA CUDA INT8 Tensor Core (mma.sync) prefill kernels for gemm_nt_ggml,
  * logits_gemm_ggml, and moe_gemm_ggml over all 19 llama.cpp GGUF block formats + f32 logical.
  *
