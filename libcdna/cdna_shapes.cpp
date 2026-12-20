@@ -139,4 +139,60 @@ int cdna_shape_gemm_nt_q_i8a8(const RadParam* p, int n_p, int operand, RadOpdDes
     RAD_SHAPE_PICK(list);
 }
 
+#ifdef CDNA_HAVE_GGML
+static int64_t cdna_ggml_blk(const RadParam* p, int n_p) {
+    const char* s = cdna_pgets(p, n_p, "type");
+    if (!s) return 0;
+    if (!std::strcmp(s, "q4_0") || !std::strcmp(s, "q4_1") || !std::strcmp(s, "q5_0") ||
+        !std::strcmp(s, "q5_1") || !std::strcmp(s, "q8_0") || !std::strcmp(s, "iq4_nl"))
+        return 32;
+    if (!std::strcmp(s, "q2_K") || !std::strcmp(s, "q3_K") || !std::strcmp(s, "q4_K") ||
+        !std::strcmp(s, "q5_K") || !std::strcmp(s, "q6_K") || !std::strcmp(s, "iq4_xs"))
+        return 256;
+    return 0;
+}
+
+int cdna_shape_gemm_nt_ggml(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t blk = cdna_ggml_blk(p, n_p);
+    const int64_t M = pi(p, n_p, "M", 0), N = pi(p, n_p, "N", 0), K = pi(p, n_p, "K", 0);
+    if (blk <= 0 || M <= 0 || N <= 0 || K <= 0 || K % blk) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc list[] = {
+        opd((uint32_t)RAD_BF16, M, K),
+        opd((uint32_t)RAD_F32, N, K),
+        opd((uint32_t)RAD_BF16, M, N),
+    };
+    RAD_SHAPE_PICK(list);
+}
+
+int cdna_shape_logits_gemm_ggml(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t blk = cdna_ggml_blk(p, n_p);
+    const int64_t M = pi(p, n_p, "M", 0), nv = pi(p, n_p, "n_vocab", 0), ne = pi(p, n_p, "n_embd", 0);
+    if (blk <= 0 || M <= 0 || nv <= 0 || ne <= 0 || ne % blk) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc list[] = {
+        opd((uint32_t)RAD_BF16, M, ne),
+        opd((uint32_t)RAD_F32, nv, ne),
+        opd((uint32_t)RAD_F32, M, nv),
+    };
+    RAD_SHAPE_PICK(list);
+}
+
+int cdna_shape_moe_gemm_ggml(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t blk = cdna_ggml_blk(p, n_p);
+    const int64_t M = pi(p, n_p, "M", 0), N = pi(p, n_p, "N", 0), K = pi(p, n_p, "K", 0);
+    const int64_t ne = pi(p, n_p, "n_expert", 0), k = pi(p, n_p, "top_k", 0);
+    if (blk <= 0 || M <= 0 || N <= 0 || K <= 0 || K % blk || ne <= 0 || k <= 0)
+        return RAD_E_UNSUPPORTED;
+    const char* ord = cdna_pgets(p, n_p, "a_order");
+    const int64_t AR = (ord && !std::strcmp(ord, "sorted")) ? M * k : M;
+    const RadOpdDesc list[] = {
+        opd((uint32_t)RAD_BF16, AR, K),
+        opd((uint32_t)RAD_F32, ne, N, K),
+        opd_idx(M * k, 0, M * k, -1, (uint32_t)RAD_OPD_F_IDX_UNIQUE),
+        opd_idx(ne + 1, 0, M * k + 1, -1, (uint32_t)RAD_OPD_F_IDX_PREFIX),
+        opd((uint32_t)RAD_BF16, M * k, N),
+    };
+    RAD_SHAPE_PICK(list);
+}
+#endif
+
 }  // extern "C"

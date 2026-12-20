@@ -2615,7 +2615,8 @@ TEST(a_gguf_q8_0_q4_k_or_q6_k_tensor_is_imported_as_its_planes) {
     const GTensor g = k_blocks("g", 12, 2, 512, 1), u = k_blocks("u", 12, 3, 512, 2);
     const GTensor s = k_blocks("s", 12, 2, 256, 3), k6 = k_blocks("k6", 14, 2, 256, 4);
     const GTensor q5{ "t.q5_k", 13, { 256, 1 }, std::vector<uint8_t>(176, 0) };
-    write_gguf(path, llama_kvs(15), { q8, q51, g, u, s, k6, q5 });
+    const GTensor tq1{ "t.tq1", 34, { 256, 1 }, std::vector<uint8_t>(54, 0) };
+    write_gguf(path, llama_kvs(15), { q8, q51, g, u, s, k6, q5, tq1 });
     Checkpoint ck;
     REQUIRE_EQ(ck.open(path), RAD_OK);
     Program prog;
@@ -2626,6 +2627,7 @@ TEST(a_gguf_q8_0_q4_k_or_q6_k_tensor_is_imported_as_its_planes) {
     prog.name_map.push_back(map("mix", RAD_MAP_CONCAT, { "s", "k6" }));
     prog.name_map.push_back(map("across", RAD_MAP_CONCAT, { "g", "s" }, {}, 1));
     prog.name_map.push_back(map("t.q5_k", RAD_MAP_COPY, { "t.q5_k" }));
+    prog.name_map.push_back(map("t.tq1", RAD_MAP_COPY, { "t.tq1" }));
     prog.name_map.push_back(map("t.q5_1", RAD_MAP_COPY, { "t.q5_1" }));
     std::string why;
 
@@ -2717,6 +2719,35 @@ TEST(a_gguf_q8_0_q4_k_or_q6_k_tensor_is_imported_as_its_planes) {
         check_planes_decode_by_definition(w);
     }
 
+    /* Q5_K is now imported as one of the 19 supported GGML block formats. */
+    {
+        CkptWeight w;
+        REQUIRE_EQ(ckpt_resolve(ck, prog, "t.q5_k", false, &w, &why), RAD_OK);
+        CHECK(w.imported && w.ggml_blocks);
+        CHECK(!w.trivial);
+        REQUIRE(rad_enc_valid(&w.enc));
+    }
+
+    /* Direct raw GGML block copy fast path (no unpack/repack): exact bytes across rows,
+     * concatenated pieces, and block-aligned column slices. */
+    {
+        CkptWeight w;
+        REQUIRE_EQ(ckpt_resolve(ck, prog, "gu", false, &w, &why), RAD_OK);
+        const int64_t rb = (512 / 256) * 144;
+        std::vector<uint8_t> raw((size_t)(5 * rb));
+        REQUIRE_EQ(ckpt_ggml_block_rows(w, 0, 5, 0, 512, raw.data(), &why), RAD_OK);
+        CHECK_EQ(std::memcmp(raw.data(), g.bytes.data(), g.bytes.size()), 0);
+        CHECK_EQ(std::memcmp(raw.data() + g.bytes.size(), u.bytes.data(), u.bytes.size()), 0);
+
+        /* Column slice [256, 512) for rows [1, 4) spanning g row 1 and u rows 0..1. */
+        const int64_t half_rb = (256 / 256) * 144;
+        std::vector<uint8_t> col((size_t)(3 * half_rb));
+        REQUIRE_EQ(ckpt_ggml_block_rows(w, 1, 3, 256, 256, col.data(), &why), RAD_OK);
+        CHECK_EQ(std::memcmp(col.data(), g.bytes.data() + rb + half_rb, (size_t)half_rb), 0);
+        CHECK_EQ(std::memcmp(col.data() + half_rb, u.bytes.data() + half_rb, (size_t)half_rb), 0);
+        CHECK_EQ(std::memcmp(col.data() + 2 * half_rb, u.bytes.data() + rb + half_rb, (size_t)half_rb), 0);
+    }
+
     /* What it does not import keeps the GGUF reason. */
     {
         CkptWeight w;
@@ -2726,7 +2757,7 @@ TEST(a_gguf_q8_0_q4_k_or_q6_k_tensor_is_imported_as_its_planes) {
         REQUIRE_EQ(ckpt_resolve(ck, prog, "across", false, &w, &why), RAD_OK);
         CHECK(!w.imported && !w.ggml_blocks && !w.trivial);
         CHECK(has(w.why, "joined along a column"));
-        REQUIRE_EQ(ckpt_resolve(ck, prog, "t.q5_k", false, &w, &why), RAD_OK);
+        REQUIRE_EQ(ckpt_resolve(ck, prog, "t.tq1", false, &w, &why), RAD_OK);
         CHECK(!w.imported && !w.ggml_blocks && !w.trivial);
         CHECK(has(w.why, "GGUF"));
     }

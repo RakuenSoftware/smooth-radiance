@@ -110,6 +110,64 @@ void dq_q8_0(const void* v, float* y, int64_t k) {
     }
 }
 
+void dq_q2_K(const void* v, float* y, int64_t k) {
+    const block_q2_K* x = (const block_q2_K*)v;
+    const int64_t nb = k / QK_K;
+    for (int64_t i = 0; i < nb; ++i) {
+        const float d = f16_to_f32(x[i].d);
+        const float min = f16_to_f32(x[i].dmin);
+        const uint8_t* q = x[i].qs;
+        int is = 0;
+        for (int n = 0; n < QK_K; n += 128) {
+            int shift = 0;
+            for (int j = 0; j < 4; ++j) {
+                uint8_t sc = x[i].scales[is++];
+                float dl = d * (sc & 0xF);
+                float ml = min * (sc >> 4);
+                for (int l = 0; l < 16; ++l) *y++ = dl * (int8_t)((q[l] >> shift) & 3) - ml;
+                sc = x[i].scales[is++];
+                dl = d * (sc & 0xF);
+                ml = min * (sc >> 4);
+                for (int l = 0; l < 16; ++l) *y++ = dl * (int8_t)((q[l + 16] >> shift) & 3) - ml;
+                shift += 2;
+            }
+            q += 32;
+        }
+    }
+}
+
+void dq_q3_K(const void* v, float* y, int64_t k) {
+    const block_q3_K* x = (const block_q3_K*)v;
+    const int64_t nb = k / QK_K;
+    for (int64_t i = 0; i < nb; ++i) {
+        const float d_all = f16_to_f32(x[i].d);
+        int8_t scales[16];
+        for (int j = 0; j < 16; ++j) {
+            const int lo = j < 8 ? (x[i].scales[j] & 0xF) : (x[i].scales[j - 8] >> 4);
+            const int sc = lo | (((x[i].scales[8 + j % 4] >> (2 * (j / 4))) & 3) << 4);
+            scales[j] = (int8_t)(sc - 32);
+        }
+        const uint8_t* q = x[i].qs;
+        const uint8_t* hm = x[i].hmask;
+        uint8_t m = 1;
+        int is = 0;
+        for (int n = 0; n < QK_K; n += 128) {
+            int shift = 0;
+            for (int j = 0; j < 4; ++j) {
+                float dl = d_all * scales[is++];
+                for (int l = 0; l < 16; ++l)
+                    *y++ = dl * ((int8_t)((q[l] >> shift) & 3) - ((hm[l] & m) ? 0 : 4));
+                dl = d_all * scales[is++];
+                for (int l = 0; l < 16; ++l)
+                    *y++ = dl * ((int8_t)((q[l + 16] >> shift) & 3) - ((hm[l + 16] & m) ? 0 : 4));
+                shift += 2;
+                m <<= 1;
+            }
+            q += 32;
+        }
+    }
+}
+
 void dq_q4_K(const void* v, float* y, int64_t k) {
     const block_q4_K* x = (const block_q4_K*)v;
     const int64_t nb = k / QK_K;
@@ -202,6 +260,25 @@ void dq_iq4_nl(const void* v, float* y, int64_t k) {
     }
 }
 
+void dq_iq4_xs(const void* v, float* y, int64_t k) {
+    const block_iq4_xs* x = (const block_iq4_xs*)v;
+    const int64_t nb = k / QK_K;
+    for (int64_t i = 0; i < nb; ++i) {
+        const float d = f16_to_f32(x[i].d);
+        for (int ib = 0; ib < QK_K / 32; ++ib) {
+            const int ls = ((x[i].scales_l[ib / 2] >> (4 * (ib % 2))) & 0xf) |
+                           (((x[i].scales_h >> (2 * ib)) & 3) << 4);
+            const float dl = d * (ls - 32);
+            const uint8_t* qs = x[i].qs + 16 * ib;
+            for (int j = 0; j < 16; ++j) {
+                y[j + 0] = dl * kvalues_iq4nl[qs[j] & 0xf];
+                y[j + 16] = dl * kvalues_iq4nl[qs[j] >> 4];
+            }
+            y += 32;
+        }
+    }
+}
+
 void dq_iq2_xxs(const void* v, float* y, int64_t k) {
     const block_iq2_xxs* x = (const block_iq2_xxs*)v;
     const int64_t nb = k / QK_K;
@@ -216,6 +293,55 @@ void dq_iq2_xxs(const void* v, float* y, int64_t k) {
                 const uint8_t* grid = (const uint8_t*)(iq2xxs_grid + aux8[l]);
                 const uint8_t signs = ksigns_iq2xs[(aux32[1] >> 7 * l) & 127];
                 for (int j = 0; j < 8; ++j) y[j] = db * grid[j] * (signs & kmask_iq2xs[j] ? -1.f : 1.f);
+                y += 8;
+            }
+        }
+    }
+}
+
+void dq_iq2_xs(const void* v, float* y, int64_t k) {
+    const block_iq2_xs* x = (const block_iq2_xs*)v;
+    const int64_t nb = k / QK_K;
+    for (int64_t i = 0; i < nb; ++i) {
+        const float d = f16_to_f32(x[i].d);
+        for (int ib32 = 0; ib32 < QK_K / 32; ++ib32) {
+            const float db[2] = {
+                d * (0.5f + (x[i].scales[ib32] & 0xf)) * 0.25f,
+                d * (0.5f + (x[i].scales[ib32] >> 4)) * 0.25f,
+            };
+            for (int l = 0; l < 4; ++l) {
+                const float dl = db[l / 2];
+                const uint16_t q = x[i].qs[4 * ib32 + l];
+                const uint8_t* grid = (const uint8_t*)(iq2xs_grid + (q & 511));
+                const uint8_t signs = ksigns_iq2xs[q >> 9];
+                for (int j = 0; j < 8; ++j)
+                    y[j] = dl * grid[j] * (signs & kmask_iq2xs[j] ? -1.f : 1.f);
+                y += 8;
+            }
+        }
+    }
+}
+
+void dq_iq2_s(const void* v, float* y, int64_t k) {
+    const block_iq2_s* x = (const block_iq2_s*)v;
+    const int64_t nb = k / QK_K;
+    for (int64_t i = 0; i < nb; ++i) {
+        const float d = f16_to_f32(x[i].d);
+        const uint8_t* qs = x[i].qs;
+        const uint8_t* qh = x[i].qh;
+        const uint8_t* signs = qs + QK_K / 8;
+        for (int ib32 = 0; ib32 < QK_K / 32; ++ib32) {
+            const float db[2] = {
+                d * (0.5f + (x[i].scales[ib32] & 0xf)) * 0.25f,
+                d * (0.5f + (x[i].scales[ib32] >> 4)) * 0.25f,
+            };
+            for (int l = 0; l < 4; ++l) {
+                const float dl = db[l / 2];
+                const uint32_t idx = qs[4 * ib32 + l] | ((qh[ib32] << (8 - 2 * l)) & 0x300u);
+                const uint8_t* grid = (const uint8_t*)(iq2s_grid + idx);
+                const uint8_t s = signs[4 * ib32 + l];
+                for (int j = 0; j < 8; ++j)
+                    y[j] = dl * grid[j] * (s & kmask_iq2xs[j] ? -1.f : 1.f);
                 y += 8;
             }
         }
@@ -248,6 +374,34 @@ void dq_iq3_xxs(const void* v, float* y, int64_t k) {
     }
 }
 
+void dq_iq3_s(const void* v, float* y, int64_t k) {
+    const block_iq3_s* x = (const block_iq3_s*)v;
+    const int64_t nb = k / QK_K;
+    for (int64_t i = 0; i < nb; ++i) {
+        const float d = f16_to_f32(x[i].d);
+        const uint8_t* qs = x[i].qs;
+        const uint8_t* qh = x[i].qh;
+        const uint8_t* signs = x[i].signs;
+        for (int ib32 = 0; ib32 < QK_K / 32; ++ib32) {
+            const float dl = d * (1 + 2 * ((x[i].scales[ib32 / 2] >> (4 * (ib32 % 2))) & 0xf));
+            for (int l = 0; l < 4; ++l) {
+                const int g0 = 8 * ib32 + 2 * l;
+                const int g1 = g0 + 1;
+                const uint32_t i0 = qs[g0] | (((uint32_t)(qh[g0 / 8] >> (g0 % 8)) & 1u) << 8);
+                const uint32_t i1 = qs[g1] | (((uint32_t)(qh[g1 / 8] >> (g1 % 8)) & 1u) << 8);
+                const uint8_t* grid1 = (const uint8_t*)(iq3s_grid + i0);
+                const uint8_t* grid2 = (const uint8_t*)(iq3s_grid + i1);
+                const uint8_t s = signs[4 * ib32 + l];
+                for (int j = 0; j < 4; ++j) {
+                    y[j + 0] = dl * grid1[j] * (s & kmask_iq2xs[j + 0] ? -1.f : 1.f);
+                    y[j + 4] = dl * grid2[j] * (s & kmask_iq2xs[j + 4] ? -1.f : 1.f);
+                }
+                y += 8;
+            }
+        }
+    }
+}
+
 void dq_iq1_s(const void* v, float* y, int64_t k) {
     const block_iq1_s* x = (const block_iq1_s*)v;
     const int64_t nb = k / QK_K;
@@ -268,6 +422,45 @@ void dq_iq1_s(const void* v, float* y, int64_t k) {
     }
 }
 
+void dq_iq1_m(const void* v, float* y, int64_t k) {
+    const block_iq1_m* x = (const block_iq1_m*)v;
+    const int64_t nb = k / QK_K;
+    for (int64_t i = 0; i < nb; ++i) {
+        uint16_t sc[4];
+        for (int s = 0; s < 4; ++s)
+            sc[s] = (uint16_t)(x[i].scales[2 * s] | (x[i].scales[2 * s + 1] << 8));
+        const uint16_t d_u16 = (uint16_t)((sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0) |
+                                          ((sc[2] >> 4) & 0x0f00) | (sc[3] & 0xf000));
+        const float d = f16_to_f32(d_u16);
+        for (int ib = 0; ib < QK_K / 32; ++ib) {
+            const float dl1 = d * (2 * ((sc[ib / 2] >> (6 * (ib % 2) + 0)) & 7) + 1);
+            const float dl2 = d * (2 * ((sc[ib / 2] >> (6 * (ib % 2) + 3)) & 7) + 1);
+            const uint8_t* qs = x[i].qs + 4 * ib;
+            const uint8_t h0 = x[i].qh[2 * ib + 0];
+            const uint8_t h1 = x[i].qh[2 * ib + 1];
+            const uint32_t idxs[4] = {
+                (uint32_t)(qs[0] | ((h0 << 8) & 0x700u)),
+                (uint32_t)(qs[1] | ((h0 << 4) & 0x700u)),
+                (uint32_t)(qs[2] | ((h1 << 8) & 0x700u)),
+                (uint32_t)(qs[3] | ((h1 << 4) & 0x700u)),
+            };
+            const float deltas[4] = {
+                (h0 & 0x08) ? -IQ1M_DELTA : IQ1M_DELTA,
+                (h0 & 0x80) ? -IQ1M_DELTA : IQ1M_DELTA,
+                (h1 & 0x08) ? -IQ1M_DELTA : IQ1M_DELTA,
+                (h1 & 0x80) ? -IQ1M_DELTA : IQ1M_DELTA,
+            };
+            for (int l = 0; l < 4; ++l) {
+                const float dl = l < 2 ? dl1 : dl2;
+                const float delta = deltas[l];
+                const int8_t* grid = (const int8_t*)(iq1s_grid + idxs[l]);
+                for (int j = 0; j < 8; ++j) y[j] = dl * (grid[j] + delta);
+                y += 8;
+            }
+        }
+    }
+}
+
 struct Entry { ggml_type type; DequantFn fn; };
 const Entry kDequant[] = {
     { GGML_TYPE_Q4_0,    dq_q4_0 },
@@ -275,13 +468,20 @@ const Entry kDequant[] = {
     { GGML_TYPE_Q5_0,    dq_q5_0 },
     { GGML_TYPE_Q5_1,    dq_q5_1 },
     { GGML_TYPE_Q8_0,    dq_q8_0 },
+    { GGML_TYPE_Q2_K,    dq_q2_K },
+    { GGML_TYPE_Q3_K,    dq_q3_K },
     { GGML_TYPE_Q4_K,    dq_q4_K },
     { GGML_TYPE_Q5_K,    dq_q5_K },
     { GGML_TYPE_Q6_K,    dq_q6_K },
     { GGML_TYPE_IQ4_NL,  dq_iq4_nl },
+    { GGML_TYPE_IQ4_XS,  dq_iq4_xs },
     { GGML_TYPE_IQ2_XXS, dq_iq2_xxs },
+    { GGML_TYPE_IQ2_XS,  dq_iq2_xs },
+    { GGML_TYPE_IQ2_S,   dq_iq2_s },
     { GGML_TYPE_IQ3_XXS, dq_iq3_xxs },
+    { GGML_TYPE_IQ3_S,   dq_iq3_s },
     { GGML_TYPE_IQ1_S,   dq_iq1_s },
+    { GGML_TYPE_IQ1_M,   dq_iq1_m },
 };
 
 }  /* namespace */

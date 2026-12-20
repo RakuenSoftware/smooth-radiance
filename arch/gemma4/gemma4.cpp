@@ -593,10 +593,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         return RAD_E_UNSUPPORTED;
     }
     const char* q = meta->quant ? meta->quant : "";
-    if (*q) {
+    if (*q && std::strncmp(q, "gguf_", 5) != 0) {
         fprintf(stderr, "radiance: gemma4 serves a container converted from the bf16 checkpoint "
-                        "(google/gemma-4-*-it), with the recipe choosing what is fp8, and this one "
-                        "declares '%s'.\n", q);
+                        "(google/gemma-4-*-it) or GGUF, with the recipe choosing what is fp8, "
+                        "and this one declares '%s'.\n", q);
         return RAD_E_UNSUPPORTED;
     }
 
@@ -1058,20 +1058,19 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     /* ---- the vocabulary edges: one table, row-sharded with the vocabulary, read as the embedding
      * by `embed_lookup` and as the head by `logits_gemm`. Gemma ties them; a second copy would be
      * 1.4 GiB. */
-    m.tok_src = nm.ckpt("%s.embed_tokens.weight", L);
+    const bool gguf = rad_meta_geti(meta, "gguf_source", 0) != 0;
+    m.tok_src = gguf ? nm.ckpt("token_embd.weight") : nm.ckpt("%s.embed_tokens.weight", L);
     RAD_ARCH_TRY(map_copy(b, nm.f("token_embd.weight"), m.tok_src));
-    RAD_ARCH_TRY(map_copy(b, nm.f("output_norm.weight"), nm.ckpt("%s.norm.weight", L)));
-    m.w_tok   = decl_w(b, nm.f("token_embd.weight"), RAD_BF16, {g.n_vocab, E}, RAD_ACCESS_VOCAB,
-                       RAD_SHARD_ROW, grp_model());
+    RAD_ARCH_TRY(map_copy(b, nm.f("output_norm.weight"),
+                          gguf ? nm.ckpt("output_norm.weight") : nm.ckpt("%s.norm.weight", L)));
+    const char* tok_ggml = nullptr;
+    m.w_tok   = decl_w_ggml_or(b, nm.f("token_embd.weight"), RAD_BF16, {g.n_vocab, E},
+                               RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model(), &tok_ggml);
     m.w_onorm = decl_w(b, nm.f("output_norm.weight"), RAD_F32, {E}, RAD_ACCESS_PER_TOKEN,
                        RAD_SHARD_NONE, grp_model());
 
-    m.op_embed = rw(b, RAD_OP(b, "embed_lookup",
-                        RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n_embd", E),
-                                   RAD_INT("n_vocab", g.n_vocab), RAD_STR("dtype", "bf16"),
-                                   RAD_INT("vocab_offset", g.vocab_off), RAD_F64("mult", m.escale)),
-                        RAD_WEIGHTS(m.w_tok)),
-                    {}, {m.b_x});
+    m.op_embed = decl_embed_ggml_or(b, T, E, g.n_vocab, g.vocab_off, "bf16",
+                                    m.w_tok, tok_ggml, m.b_x, m.escale);
     const bool vision = ctx->max_enc_patches > 0 && Gemma4Vision::present(meta);
     const char* bidi = meta_text_gets(meta, "use_bidirectional_attention", "");
     m.vis.bidirectional = vision && bidi && !std::strcmp(bidi, "vision");
@@ -1869,12 +1868,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                      RAD_STR("dtype", "bf16")),
                           RAD_NOWEIGHTS),
                       {m.b_h}, {m.b_hout});
-    m.op_logits = rw(b, RAD_OP(b, "logits_gemm",
-                          RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
-                                     RAD_INT("n_vocab", g.n_vocab), RAD_INT("n_embd", E),
-                                     RAD_STR("dtype", "bf16")),
-                          RAD_WEIGHTS(m.w_tok)),
-                      {m.b_hout}, {m.b_logits});
+    m.op_logits = decl_logits_ggml_or(b, g.max_logit_rows, g.n_vocab, E, "bf16",
+                                      m.w_tok, tok_ggml, m.b_hout, m.b_logits);
     /* Final logit softcapping, cap * tanh(x / cap) over the f32 logits (`logit_softcap`, served by
      * libref, libavx and libr4d). Without it greedy decoding is unchanged (the cap is strictly
      * increasing) but sampling draws from a sharper distribution, so the startup log warns. */

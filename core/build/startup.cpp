@@ -487,7 +487,7 @@ int CheckpointSources::answer(const std::string& name, const Program& prog, Weig
         it = got_.emplace(name, std::move(w)).first;
     }
     const CkptWeight& w = it->second;
-    if (!w.trivial) {
+    if (!w.trivial && !w.ggml_blocks) {
         refused_[name] = w.why;
         return RAD_E_UNSUPPORTED;
     }
@@ -500,7 +500,7 @@ int CheckpointSources::answer(const std::string& name, const Program& prog, Weig
 const CkptWeight* CheckpointSources::find(const std::string& name) const {
     std::lock_guard<std::mutex> lk(mu_);
     auto it = got_.find(name);
-    return it == got_.end() || !it->second.trivial ? nullptr : &it->second;
+    return it == got_.end() || (!it->second.trivial && !it->second.ggml_blocks) ? nullptr : &it->second;
 }
 
 std::string CheckpointSources::missing(const std::string& name) const {

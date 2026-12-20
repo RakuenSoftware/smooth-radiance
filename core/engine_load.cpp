@@ -106,6 +106,9 @@ struct StagedWeight {
     /* A checkpoint weight has no sweep: the worker fills its input from the mapped tensors
      * itself, so reads run on all workers in parallel. */
     std::function<int(uint8_t* in)> fill;
+    /* Direct-stored fast path (e.g. GGUF native blocks copied straight into the kernel's stored
+     * layout without allocating plane inputs or running unpack+repack). */
+    std::function<int(uint8_t* out, int64_t out_bytes)> fill_stored;
     /* A refill's: only the parts of the stored form inside these sorted [lo, hi) ranges are
      * written (the rest of the weight lies in memory that is not this refill's); null writes it
      * whole. */
@@ -740,7 +743,7 @@ private:
                 continue;
             }
             StagedWeight& s = items_[(size_t)i];
-            if (!failed_) input(i);
+            if (!failed_ && s.in_bytes > 0) input(i);
             const uint8_t* src[RAD_ENC_MAX_PLANES] = {};
             if (s.in)
                 for (int k = 0; k < s.prog->weights[s.wi].n_sel; ++k) src[k] = s.in + s.plane_off[k];
@@ -946,7 +949,10 @@ private:
 
         int st = RAD_OK;
         const char* who = "the loader";
-        if (w.widen || w.narrow) {
+        if (s.fill_stored) {
+            who = "direct gguf loader";
+            st = s.fill_stored(out, n);
+        } else if (w.widen || w.narrow) {
             /* Exact: every bf16 and f16 value is representable in f32, and f32 rounds to bf16 to
              * nearest even. */
             const int64_t cnt = w.sel_rows[0] * w.sel_cols[0];
@@ -1535,6 +1541,66 @@ static int sweep_container(RadFile* file, std::vector<LoadRun>& runs,
 #ifdef RAD_LOADER_INTERNALS_TEST
 } /* namespace loader_test */
 #else
+/* Direct zero-unpack GGUF block fill: copies raw llama.cpp block bytes for each rectangle of
+ * plane 0's share straight into the kernel's stored buffer `out`. Returns false if the weight
+ * cannot use the direct path (e.g. misaligned column slice or non-native layout). */
+struct GgufBlockRect {
+    int64_t row0, rows, col0, cols, slice_rb;
+};
+
+static bool plan_direct_gguf_blocks(const CkptWeight& cw, const WeightInfo& w,
+                                    const PlaneShare& sh0, std::vector<GgufBlockRect>* rects) {
+    if (!cw.ggml_blocks || cw.pieces.empty() || w.widen || w.narrow) return false;
+    const GgufDtype* gdt = gguf_dtype(cw.pieces[0]->ggml);
+    if (!gdt || gdt->blck <= 0 || gdt->block_bytes <= 0) return false;
+    if (w.layout_tag != std::string("ggml_") + gdt->name) return false;
+    if (cw.cols % gdt->blck) return false;
+    const RadEncPlane& p0 = cw.enc.plane[w.sel[0]];
+    if (p0.kind == RAD_PLANE_TABLE || p0.block[0] != 1) return false;
+    const int64_t bits = rad_dtype_bits(p0.dtype);
+    const int64_t bc = p0.block[1] > 0 ? p0.block[1] : 1;
+    if (bits <= 0) return false;
+
+    rects->clear();
+    int64_t total_bytes = 0;
+    for (const PlaneShare::Rect& q : sh0.rects) {
+        int64_t col0 = 0, ncols = cw.cols;
+        if (q.byte0 != 0 || q.bytes != sh0.row_bytes) {
+            if ((q.byte0 * 8) % bits || (q.bytes * 8) % bits) return false;
+            col0 = ((q.byte0 * 8) / bits) * bc;
+            ncols = ((q.bytes * 8) / bits) * bc;
+        }
+        if (col0 < 0 || ncols <= 0 || col0 + ncols > cw.cols) return false;
+        if (col0 % gdt->blck || ncols % gdt->blck) return false;
+        const int64_t srb = (ncols / gdt->blck) * gdt->block_bytes;
+        rects->push_back({ q.row0, q.rows, col0, ncols, srb });
+        total_bytes += q.rows * srb;
+    }
+    return total_bytes == w.stored_bytes;
+}
+
+static int fill_ggml_blocks_direct(const CkptWeight& cw, const std::vector<GgufBlockRect>& rects,
+                                   const std::string& name, uint8_t* out, int64_t out_bytes) {
+    uint8_t* at = out;
+    int64_t written = 0;
+    std::string why;
+    for (const GgufBlockRect& q : rects) {
+        const int64_t bytes = q.rows * q.slice_rb;
+        if (written + bytes > out_bytes) {
+            RAD_ERR("load: '%s': direct GGUF block fill overflow (%lld > %lld)", name.c_str(),
+                    (long long)(written + bytes), (long long)out_bytes);
+            return RAD_E_SHAPE;
+        }
+        if (ckpt_ggml_block_rows(cw, q.row0, q.rows, q.col0, q.cols, at, &why) != RAD_OK) {
+            RAD_ERR("load: '%s': %s", name.c_str(), why.c_str());
+            return RAD_E_FORMAT;
+        }
+        at += bytes;
+        written += bytes;
+    }
+    return RAD_OK;
+}
+
 static int fill_from_checkpoint(const CkptWeight& cw, const std::vector<PlaneShare>& shares,
                                 const std::vector<int>& sel, const std::vector<int64_t>& offs,
                                 const std::string& name, uint8_t* in) {
@@ -2005,6 +2071,20 @@ int Engine::load_weights() {
                 sw.device = r->device;
                 sw.dst = (uint8_t*)slot->ptr;
                 sw.dev = dev;
+                std::vector<GgufBlockRect> direct_rects;
+                if (!se && cw && plan_direct_gguf_blocks(*cw, w, sh[0], &direct_rects)) {
+                    sw.in_bytes = 0;
+                    sw.remaining = 0;
+                    total += w.stored_bytes;
+                    const std::string name = w.name;
+                    sw.fill_stored = [cw, rects = std::move(direct_rects), name](
+                                         uint8_t* out, int64_t out_bytes) -> int {
+                        return fill_ggml_blocks_direct(*cw, rects, name, out, out_bytes);
+                    };
+                    staged.push_back(std::move(sw));
+                    ++n_loaded;
+                    continue;
+                }
                 total += sw.lay_out_planes(sh, w.n_sel);
                 if (w.identity && !w.widen && !w.narrow &&
                     sh[0].dense_bytes() != w.stored_bytes) {

@@ -709,19 +709,16 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     RAD_ARCH_TRY(map_copy(b, nm.f("output.weight"), nm.ckpt("lm_head.weight")));
     RAD_ARCH_TRY(
         map_copy(b, nm.f("output_norm.weight"), nm.ckpt("model.language_model.norm.weight")));
-    m.token = decl_w(b, nm.f("token_embd.weight"), RAD_BF16, { g.n_vocab, 4096 }, RAD_ACCESS_VOCAB,
-                     RAD_SHARD_ROW, grp_model());
-    m.head = decl_w(b, nm.f("output.weight"), RAD_BF16, { g.n_vocab, 4096 }, RAD_ACCESS_VOCAB,
-                    RAD_SHARD_ROW, grp_model());
+    const char* tok_ggml = nullptr;
+    const char* head_ggml = nullptr;
+    m.token = decl_w_ggml_or(b, nm.f("token_embd.weight"), RAD_BF16, { g.n_vocab, 4096 },
+                             RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model(), &tok_ggml);
+    m.head = decl_w_ggml_or(b, nm.f("output.weight"), RAD_BF16, { g.n_vocab, 4096 },
+                            RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model(), &head_ggml);
     m.final_gain = decl_w(b, nm.f("output_norm.weight"), RAD_F32, { 4096 }, RAD_ACCESS_PER_TOKEN,
                           RAD_SHARD_NONE, grp_model());
-    m.embed = rw(b,
-                 RAD_OP(b, "embed_lookup",
-                        RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n_embd", 4096),
-                                   RAD_INT("n_vocab", g.n_vocab), RAD_STR("dtype", "bf16"),
-                                   RAD_INT("vocab_offset", g.vocab_off)),
-                        RAD_WEIGHTS(m.token)),
-                 {}, { m.x });
+    m.embed = decl_embed_ggml_or(b, g.max_tok, 4096, g.n_vocab, g.vocab_off, "bf16",
+                                 m.token, tok_ggml, m.x);
     // The encoder's rows overwrite the lookup before its reduction (MediaRows).
     m.media = GlmVision::present(meta) && ctx->max_enc_patches > 0;
     if (m.media) RAD_ARCH_TRY(m.mrows.declare(b, g.max_tok, 4096, m.x));
@@ -746,13 +743,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                     RAD_STR("dtype", "bf16")),
                          RAD_NOWEIGHTS),
                   { m.final_hidden }, { m.logit_input });
-    m.head_op =
-        rw(b,
-           RAD_OP(b, "logits_gemm",
-                  RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows), RAD_INT("n_vocab", g.n_vocab),
-                             RAD_INT("n_embd", 4096), RAD_STR("dtype", "bf16")),
-                  RAD_WEIGHTS(m.head)),
-           { m.logit_input }, { m.logits });
+    m.head_op = decl_logits_ggml_or(b, g.max_logit_rows, g.n_vocab, 4096, "bf16",
+                                    m.head, head_ggml, m.logit_input, m.logits);
     if (rad_ctx_draft_head(ctx)) {
         GlmMtp::Wire tw{ m.final_hidden, m.logits, m.token, m.head };
         RAD_ARCH_TRY(m.mtp.declare_inputs(b, g, tw, m.media));

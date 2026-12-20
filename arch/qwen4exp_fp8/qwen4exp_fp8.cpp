@@ -1382,11 +1382,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                               m.gguf ? nm.ckpt("output.weight") : nm.ckpt("lm_head.weight"),
                               m.gguf ? nm.ckpt("token_embd.weight")
                                      : nm.ckpt("model.language_model.embed_tokens.weight")));
-    m.w_tok = decl_w(b, nm.f("token_embd.weight"), RAD_BF16, {g.n_vocab, g.n_embd},
-                     RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
-    m.w_lm_head = decl_w(b, nm.f("output.weight"),
-                         weight_codes_dtype(b, nm.f("output.weight"), RAD_BF16),
-                         {g.n_vocab, g.n_embd}, RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
+    const char* tok_ggml = nullptr;
+    const char* head_ggml = nullptr;
+    m.w_tok = decl_w_ggml_or(b, nm.f("token_embd.weight"), RAD_BF16, {g.n_vocab, g.n_embd},
+                             RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model(), &tok_ggml);
+    m.w_lm_head = decl_w_ggml_or(b, nm.f("output.weight"),
+                                 weight_codes_dtype(b, nm.f("output.weight"), RAD_BF16),
+                                 {g.n_vocab, g.n_embd}, RAD_ACCESS_VOCAB, RAD_SHARD_ROW,
+                                 grp_model(), &head_ggml);
     if (!m.w_tok || !m.w_lm_head) return RAD_E_INVAL;
     /* The rank's rows, stated explicitly: a vocabulary the world does not divide (248320 at three
      * ranks) is split by rad_arch.h's rule (ceil to a 128-row block, last rank short), not the
@@ -1396,12 +1399,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         RAD_ARCH_TRY(rad_weight_shard_span(b, m.w_lm_head, g.vocab_off, g.vocab_off + g.n_vocab));
     }
 
-    m.op_embed = rw(b, RAD_OP(b, "embed_lookup",
-                       RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n_embd", g.n_embd),
-                                  RAD_INT("n_vocab", g.n_vocab), RAD_STR("dtype", g.dtype),
-                                  RAD_INT("vocab_offset", g.vocab_off)),
-                       RAD_WEIGHTS(m.w_tok)),
-                   {}, {m.a_x.x});
+    m.op_embed = decl_embed_ggml_or(b, T, g.n_embd, g.n_vocab, g.vocab_off, g.dtype,
+                                    m.w_tok, tok_ggml, m.a_x.x);
     /* The encoder's rows overwrite the lookup before its reduction (see MediaRows). */
     m.media = VisionTower::present(meta) && ctx->max_enc_patches > 0;
     if (m.media) RAD_ARCH_TRY(m.mrows.declare(b, T, g.n_embd, m.a_x.x));
@@ -1866,12 +1865,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                    RAD_INT("n", g.n_embd), RAD_STR("dtype", g.dtype)),
                         RAD_NOWEIGHTS),
                     {m.a_x.x}, {m.b_hout});
-    m.op_logits = rw(b, RAD_OP(b, "logits_gemm",
-                        RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
-                                   RAD_INT("n_vocab", g.n_vocab), RAD_INT("n_embd", g.n_embd),
-                                   RAD_STR("dtype", g.dtype)),
-                        RAD_WEIGHTS(m.w_lm_head)),
-                    {m.b_hout}, {m.b_logits});
+    m.op_logits = decl_logits_ggml_or(b, g.max_logit_rows, g.n_vocab, g.n_embd, g.dtype,
+                                      m.w_lm_head, head_ggml, m.b_hout, m.b_logits);
     if (!m.op_embed || !m.op_gather || !m.op_logits) return RAD_E_INVAL;
 
     /* ---- the multi-token-prediction head (arch/common/rad_block_mtp_hc.h).

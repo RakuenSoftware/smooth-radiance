@@ -84,6 +84,7 @@ struct Model {
     int64_t n_loops = 1;
     int64_t n_main = 0;
     bool    loop_final_norm = false;
+    bool    gguf = false;
 
     rad_kvgroup kv_full = 0;
 
@@ -97,6 +98,7 @@ struct Model {
     ActQ  a_h{};
     rad_buf b_qkv = 0;
     rad_buf b_q   = 0;
+    rad_buf b_k   = 0, b_v = 0;
     ActQ  a_attn{};
     rad_buf b_gate_up = 0;
     ActQ  a_ffn{};
@@ -155,9 +157,9 @@ static int check_window(const RadModelMeta* meta, const Geom& g) {
  * half disagrees rather than fail at a name map. */
 static int check_format(const RadModelMeta* meta) {
     const char* q = meta->quant ? meta->quant : "";
-    if (*q && std::strncmp(q, "fp8", 3) != 0) {
-        fprintf(stderr, "radiance: llama_fp8 serves an unquantised or block-scaled fp8 checkpoint "
-                        "and this one declares '%s'\n", q);
+    if (*q && std::strncmp(q, "fp8", 3) != 0 && std::strncmp(q, "gguf_", 5) != 0) {
+        fprintf(stderr, "radiance: llama_fp8 serves an unquantised, block-scaled fp8 or GGUF "
+                        "checkpoint and this one declares '%s'\n", q);
         return RAD_E_UNSUPPORTED;
     }
     if (meta->n_expert > 0) {
@@ -397,6 +399,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     Model& m = g_model[rad_build_slot(ctx)];
     m = Model{};
     m.nm = Names(ctx->scope);
+    m.gguf = rad_meta_geti(meta, "gguf_source", 0) != 0;
     RAD_ARCH_TRY(check_format(meta));
     /* "bf16" is the activation dtype: everything but the two GEMM operands runs at it. */
     RAD_ARCH_TRY(geom_from(m.g, meta, ctx, "bf16", RAD_BF16));
@@ -445,7 +448,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * resize before the layer loop keeps the layers sized here. */
     const int64_t q_dim = g.q_dim(), kv_dim = g.kv_dim();
     m.layers.resize((size_t)m.n_phys);
-    if (m.n_phys > 0) {
+    if (m.n_phys > 0 && !m.gguf) {
         const char* pre = "model.layers";
         RAD_ARCH_TRY(m.layers[0].attn.qkv.probe(
             b, nm, g, nm.f("blk.0.attn_qkv"),
@@ -484,6 +487,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                  m.trunk_g8));
     m.b_qkv    = decl_b(b, nm.f("attn_qkv"), g.act_dtype, {g.max_tok, q_dim + 2 * kv_dim});
     m.b_q      = decl_b(b, nm.f("attn_q"),   g.act_dtype, {g.max_tok, q_dim});
+    if (m.gguf) {
+        m.b_k  = decl_b(b, nm.f("attn_k"),   g.act_dtype, {g.max_tok, kv_dim});
+        m.b_v  = decl_b(b, nm.f("attn_v"),   g.act_dtype, {g.max_tok, kv_dim});
+    }
     m.a_attn.x = decl_b(b, nm.f("attn_out"), g.act_dtype, {g.max_tok, q_dim});
     RAD_ARCH_TRY(m.a_attn.declare_qs(b, nm, g, "attn_out", q_dim, 0, m.trunk_i8,
                                     !m.a_attn.q8_fed, m.trunk_g8));
@@ -526,31 +533,33 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * alternative source: without `lm_head.weight` the embedding table serves as both, as in small
      * LLaMA derivatives. The head is declared at its codes' dtype (bf16, or E4M3 where a recipe
      * made it block fp8), queried after its name map entry. */
-    RAD_ARCH_TRY(map_copy(b, nm.f("token_embd.weight"), nm.ckpt("model.embed_tokens.weight")));
-    RAD_ARCH_TRY(map_copy(b, nm.f("output_norm.weight"), nm.ckpt("model.norm.weight")));
-    RAD_ARCH_TRY(map_copy_alt(b, nm.f("output.weight"), nm.ckpt("lm_head.weight"),
-                              nm.ckpt("model.embed_tokens.weight")));
-    m.w_tok = decl_w(b, nm.f("token_embd.weight"), RAD_BF16, {g.n_vocab, g.n_embd},
-                     RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
+    RAD_ARCH_TRY(map_copy(b, nm.f("token_embd.weight"),
+                          m.gguf ? nm.ckpt("token_embd.weight") : nm.ckpt("model.embed_tokens.weight")));
+    RAD_ARCH_TRY(map_copy(b, nm.f("output_norm.weight"),
+                          m.gguf ? nm.ckpt("output_norm.weight") : nm.ckpt("model.norm.weight")));
+    RAD_ARCH_TRY(map_copy_alt(b, nm.f("output.weight"),
+                              m.gguf ? nm.ckpt("output.weight") : nm.ckpt("lm_head.weight"),
+                              m.gguf ? nm.ckpt("token_embd.weight") : nm.ckpt("model.embed_tokens.weight")));
+    const char* tok_ggml = nullptr;
+    const char* head_ggml = nullptr;
+    m.w_tok = decl_w_ggml_or(b, nm.f("token_embd.weight"), RAD_BF16, {g.n_vocab, g.n_embd},
+                             RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model(), &tok_ggml);
     m.w_out_norm = decl_w(b, nm.f("output_norm.weight"), RAD_F32, {g.n_embd},
                           RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_model());
-    m.w_lm_head = decl_w(b, nm.f("output.weight"),
-                         weight_codes_dtype(b, nm.f("output.weight"), RAD_BF16),
-                         {g.n_vocab, g.n_embd}, RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
+    m.w_lm_head = decl_w_ggml_or(b, nm.f("output.weight"),
+                                 weight_codes_dtype(b, nm.f("output.weight"), RAD_BF16),
+                                 {g.n_vocab, g.n_embd}, RAD_ACCESS_VOCAB, RAD_SHARD_ROW,
+                                 grp_model(), &head_ggml);
 
-    m.op_embed = rw(b, RAD_OP(b, "embed_lookup",
-                        RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n_embd", g.n_embd),
-                                   RAD_INT("n_vocab", g.n_vocab), RAD_STR("dtype", g.dtype),
-                                   RAD_INT("vocab_offset", g.vocab_off)),
-                        RAD_WEIGHTS(m.w_tok)),
-                    {}, {m.b_x});
+    m.op_embed = decl_embed_ggml_or(b, g.max_tok, g.n_embd, g.n_vocab, g.vocab_off, g.dtype,
+                                    m.w_tok, tok_ggml, m.b_x);
     /* Always exact: each token's embedding comes from one rank and the others contribute zero, so
      * a lossy wire would only add error. */
     if (g.world > 1)
         m.op_embed_ar = decl_all_reduce_exact(b, g, m.b_x);
 
     AttnQ::Wire aw{};
-    aw.x = m.b_x; aw.h = m.a_h; aw.qkv = m.b_qkv; aw.q = m.b_q; aw.attn = m.a_attn;
+    aw.x = m.b_x; aw.h = m.a_h; aw.qkv = m.b_qkv; aw.q = m.b_q; aw.k = m.b_k; aw.v = m.b_v; aw.attn = m.a_attn;
     MlpQ::Wire mw{};
     mw.x = m.b_x; mw.h = m.a_h; mw.gate_up = m.b_gate_up; mw.ffn = m.a_ffn;
 
@@ -579,19 +588,34 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
         const char* pre = "model.layers";
         AttnQ::Src as{};
-        as.norm = nm.ckpt("%s.%lld.input_layernorm.weight",  pre, (long long)l);
-        as.q    = nm.ckpt("%s.%lld.self_attn.q_proj.weight", pre, (long long)l);
-        as.k    = nm.ckpt("%s.%lld.self_attn.k_proj.weight", pre, (long long)l);
-        as.v    = nm.ckpt("%s.%lld.self_attn.v_proj.weight", pre, (long long)l);
-        as.o    = nm.ckpt("%s.%lld.self_attn.o_proj.weight", pre, (long long)l);
+        if (m.gguf) {
+            as.norm = nm.ckpt("blk.%lld.attn_norm.weight",   (long long)l);
+            as.q    = nm.ckpt("blk.%lld.attn_q.weight",      (long long)l);
+            as.k    = nm.ckpt("blk.%lld.attn_k.weight",      (long long)l);
+            as.v    = nm.ckpt("blk.%lld.attn_v.weight",      (long long)l);
+            as.o    = nm.ckpt("blk.%lld.attn_output.weight", (long long)l);
+        } else {
+            as.norm = nm.ckpt("%s.%lld.input_layernorm.weight",  pre, (long long)l);
+            as.q    = nm.ckpt("%s.%lld.self_attn.q_proj.weight", pre, (long long)l);
+            as.k    = nm.ckpt("%s.%lld.self_attn.k_proj.weight", pre, (long long)l);
+            as.v    = nm.ckpt("%s.%lld.self_attn.v_proj.weight", pre, (long long)l);
+            as.o    = nm.ckpt("%s.%lld.self_attn.o_proj.weight", pre, (long long)l);
+        }
         RAD_ARCH_TRY(lay.attn.declare(b, nm, g, (int)l, m.kv_full, m.n_rot, aw, as,
                                       f.mix_fold, false, f.mix_ar_in, f.mix_ar_out));
 
         MlpQ::Src ms{};
-        ms.norm = nm.ckpt("%s.%lld.post_attention_layernorm.weight", pre, (long long)l);
-        ms.gate = nm.ckpt("%s.%lld.mlp.gate_proj.weight",            pre, (long long)l);
-        ms.up   = nm.ckpt("%s.%lld.mlp.up_proj.weight",              pre, (long long)l);
-        ms.down = nm.ckpt("%s.%lld.mlp.down_proj.weight",            pre, (long long)l);
+        if (m.gguf) {
+            ms.norm = nm.ckpt("blk.%lld.ffn_norm.weight", (long long)l);
+            ms.gate = nm.ckpt("blk.%lld.ffn_gate.weight", (long long)l);
+            ms.up   = nm.ckpt("blk.%lld.ffn_up.weight",   (long long)l);
+            ms.down = nm.ckpt("blk.%lld.ffn_down.weight", (long long)l);
+        } else {
+            ms.norm = nm.ckpt("%s.%lld.post_attention_layernorm.weight", pre, (long long)l);
+            ms.gate = nm.ckpt("%s.%lld.mlp.gate_proj.weight",            pre, (long long)l);
+            ms.up   = nm.ckpt("%s.%lld.mlp.up_proj.weight",              pre, (long long)l);
+            ms.down = nm.ckpt("%s.%lld.mlp.down_proj.weight",            pre, (long long)l);
+        }
         RAD_ARCH_TRY(lay.mlp.declare(b, nm, g, (int)l, mw, ms, true, f.mlp_add,
                                      f.mlp_ar_in, f.mlp_ar_out));
     }
@@ -609,12 +633,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                     RAD_INT("n", g.n_embd), RAD_STR("dtype", g.dtype)),
                          RAD_NOWEIGHTS),
                      {m.a_h.x}, {m.b_hout});
-    m.op_logits = rw(b, RAD_OP(b, "logits_gemm",
-                         RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
-                                    RAD_INT("n_vocab", g.n_vocab),
-                                    RAD_INT("n_embd", g.n_embd), RAD_STR("dtype", g.dtype)),
-                         RAD_WEIGHTS(m.w_lm_head)),
-                     {m.b_hout}, {m.b_logits});
+    m.op_logits = decl_logits_ggml_or(b, g.max_logit_rows, g.n_vocab, g.n_embd, g.dtype,
+                                      m.w_lm_head, head_ggml, m.b_hout, m.b_logits);
 
     /* The drafter is declared last, after `op_logits`. Do not move it.
      *

@@ -966,3 +966,5 @@ extern "C" int gen_shape_moe_bias_add(const RadParam* p, int n_p, int operand, R
     GEN_RET(opd(DT("dtype"), M * k, N), opd(kF32, ne, N),
             opd_idx(ne + 1, 0, M * k + 1, -1, (uint32_t)RAD_OPD_F_IDX_PREFIX));
 }
+
+#include "gen_ggml_shapes.inc"

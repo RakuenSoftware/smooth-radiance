@@ -26,6 +26,7 @@ struct G4Linear {
      * both over quant_act_fp8's per-(row, 128) E4M3 activation pair. */
     bool       mxfp8 = false;
     bool       nvfp4 = false;
+    const char* ggml_type = nullptr; /* llama.cpp GGUF block type ("q4_K", "q6_K", ...) */
     bool       fp8_act() const { return mxfp8 || nvfp4; }
     bool       grouped() const { return i8g || a4; }
     /* reads an int8 pair a junction can write, at either grid */
@@ -100,6 +101,28 @@ inline int G4Linear::declare(RadBuilder* b, Names& nm, const Geom& g, const char
         if (!w) return RAD_E_INVAL;
         op = decl_gemm_nt(b, g, N, K, w, a, y);
         return op ? RAD_OK : RAD_E_INVAL;
+    }
+
+    if (known) {
+        int64_t gblk = 0;
+        if (const char* gty = ggml_type_of(enc, &gblk)) {
+            if (gblk <= 0 || K % gblk != 0) {
+                fprintf(stderr, "radiance: '%s' is GGML '%s' (block %lld), which does not divide K=%lld\n",
+                        wn, gty, (long long)gblk, (long long)K);
+                return RAD_E_INVAL;
+            }
+            ggml_type = gty;
+            w = decl_w(b, wn, ggml_codes_dtype(enc), { N, K }, RAD_ACCESS_PER_TOKEN, shard, grp,
+                       0, row_parts);
+            if (!w) return RAD_E_INVAL;
+            op = rw(b, RAD_OP(b, "gemm_nt_ggml",
+                              RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("N", N),
+                                         RAD_INT("K", K), RAD_STR("type", gty),
+                                         RAD_STR("dtype", g.dtype)),
+                              RAD_WEIGHTS(w)),
+                    { a }, { y });
+            return op ? RAD_OK : RAD_E_INVAL;
+        }
     }
 
     /* Block fp8 and MXFP4 are forms this build does not serve, in any plugin. */

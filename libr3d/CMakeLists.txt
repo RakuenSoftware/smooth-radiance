@@ -241,12 +241,28 @@ list(APPEND R3D_SRC "${CMAKE_CURRENT_SOURCE_DIR}/r3dh_gemm_iqr.hip")
 list(APPEND R3D_DECLARATION r3d_iqr_layout.cpp r3dh_moe_iqr_layout.cpp r3dh_iqr_layout.cpp)
 list(APPEND R3D_SRC "${CMAKE_CURRENT_SOURCE_DIR}/r3dh_logits_vocab.hip")
 
+set(R3D_GGML_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../libquant)
+if(EXISTS ${R3D_GGML_DIR}/lq_ggml_planes.cpp)
+  list(APPEND R3D_DECLARATION
+    r3d_ggml_layout.cpp
+    ${R3D_GGML_DIR}/lq_ggml_planes.cpp
+    ${R3D_GGML_DIR}/lq_ggml_dequant.cpp
+    ${R3D_GGML_DIR}/lq_ggml_tables.cpp
+  )
+  list(APPEND R3D_SRC ${CMAKE_CURRENT_SOURCE_DIR}/r3d_ggml_wmma.hip)
+  set(R3D_HAVE_GGML_DEF R3D_HAVE_GGML=1)
+endif()
+
 rad_add_plugin(libr3d kernels
   SOURCES     ${R3D_DECLARATION}
   HIP_SOURCES ${R3D_SRC}
   GPU_TARGETS ${R3D_GPU_TARGETS}
   INCLUDES    ${CMAKE_CURRENT_SOURCE_DIR})
 target_include_directories(libr3d PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../kernelcommon)
+if(R3D_HAVE_GGML_DEF)
+  target_include_directories(libr3d PRIVATE ${R3D_GGML_DIR})
+  target_compile_definitions(libr3d PRIVATE ${R3D_HAVE_GGML_DEF})
+endif()
 
 # rad_plugin_info's build_target is this build's own target list, spelled as the device reports its
 # arch, because the loader warns when a plugin claims a card the running device is not

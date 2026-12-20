@@ -204,6 +204,7 @@ struct Model {
      * the whole block. If a container carries both, only DFlash2 is declared, being the better
      * drafter on this target. */
     bool          have_df = false;
+    bool          gguf = false;
     /* Tree verification (RadBuildCtx::draft_tree): every trunk layer has its tree form -- the
      * attention's attn_paged_tree, the delta net's gdn_conv_recurrent_update_tree -- and the
      * drafter proposes trees once it has declared dflash_tree too. */
@@ -535,9 +536,10 @@ static int declare_trunk(RadBuilder* b, const RadModelMeta* meta, const RadBuild
      * The checkpoint confirms it: layer norm weights of 0.07..0.29 and partly negative q/k norm
      * weights only make sense as `1 + w`. The final norm (0.68..0.96) is ambiguous and follows the
      * reference implementation. */
-    g.wadd    = 1.0f;
-    g.wadd_qk = 1.0f;
-    const float final_wadd = 1.0f;
+    m.gguf = rad_meta_geti(meta, "gguf_source", 0) != 0;
+    g.wadd    = m.gguf ? 0.0f : 1.0f;
+    g.wadd_qk = m.gguf ? 0.0f : 1.0f;
+    const float final_wadd = m.gguf ? 0.0f : 1.0f;
 
     m.n_rot = meta_int2(meta, "qwen35.rope.dimension_count", "rope_dimension_count", 0);
     if (m.n_rot <= 0) {
@@ -803,8 +805,14 @@ static int declare_trunk(RadBuilder* b, const RadModelMeta* meta, const RadBuild
          * container with four-bit experts is served in that format. */
         {
             MoeQ::Src ps{};
-            RAD_ARCH_TRY(moe_expert_sources(b, nm, "format",
-                                            "model.language_model.layers.0.mlp.experts", &ps));
+            if (m.gguf) {
+                ps.experts_gate = nm.ckpt("blk.0.ffn_gate_exps.weight");
+                ps.experts_up   = nm.ckpt("blk.0.ffn_up_exps.weight");
+                ps.experts_down = nm.ckpt("blk.0.ffn_down_exps.weight");
+            } else {
+                RAD_ARCH_TRY(moe_expert_sources(b, nm, "format",
+                                                "model.language_model.layers.0.mlp.experts", &ps));
+            }
             RAD_ARCH_TRY(MoeQ::probe(b, nm, 0, ps, &mc));
         }
         if (mc.expert_bf16) {
@@ -956,34 +964,46 @@ static int declare_trunk(RadBuilder* b, const RadModelMeta* meta, const RadBuild
      *
      * The name maps come first, since they are how the checkpoint is queried for each weight. */
     RAD_ARCH_TRY(map_copy(b, nm.f("token_embd.weight"),
-                          nm.ckpt("model.language_model.embed_tokens.weight")));
+                          m.gguf ? nm.ckpt("token_embd.weight")
+                                 : nm.ckpt("model.language_model.embed_tokens.weight")));
     RAD_ARCH_TRY(map_copy(b, nm.f("output_norm.weight"),
-                          nm.ckpt("model.language_model.norm.weight")));
+                          m.gguf ? nm.ckpt("output_norm.weight")
+                                 : nm.ckpt("model.language_model.norm.weight")));
     if (opt.lm_head)
-        RAD_ARCH_TRY(map_copy_alt(b, nm.f("output.weight"), nm.ckpt("lm_head.weight"),
-                                  nm.ckpt("model.language_model.embed_tokens.weight")));
+        RAD_ARCH_TRY(map_copy_alt(b, nm.f("output.weight"),
+                                  m.gguf ? nm.ckpt("output.weight") : nm.ckpt("lm_head.weight"),
+                                  m.gguf ? nm.ckpt("token_embd.weight")
+                                         : nm.ckpt("model.language_model.embed_tokens.weight")));
 
+    const char* tok_ggml = nullptr;
+    const char* head_ggml = nullptr;
 #if QWEN35_BF16
-    m.w_tok = decl_w(b, nm.f("token_embd.weight"), RAD_BF16, {g.n_vocab, g.n_embd},
-                     RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
+    m.w_tok = decl_w_ggml_or(b, nm.f("token_embd.weight"), RAD_BF16, {g.n_vocab, g.n_embd},
+                             RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model(), &tok_ggml);
     m.w_out_norm = decl_w(b, nm.f("output_norm.weight"), RAD_F32, {g.n_embd},
                           RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_model());
     if (opt.lm_head)
-        m.w_lm_head = decl_w(b, nm.f("output.weight"),
-                             weight_codes_dtype(b, nm.f("output.weight"), RAD_BF16),
-                             {g.n_vocab, g.n_embd}, RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
+        m.w_lm_head = decl_w_ggml_or(b, nm.f("output.weight"),
+                                     weight_codes_dtype(b, nm.f("output.weight"), RAD_BF16),
+                                     {g.n_vocab, g.n_embd}, RAD_ACCESS_VOCAB, RAD_SHARD_ROW,
+                                     grp_model(), &head_ggml);
 #else
     /* A table stored on the int8 grid (int8 or narrower codes and a bf16 scale per row and 128
      * columns) is declared over all its planes at the codes' dtype; embed_lookup's IQR gather
      * (libr4d embed_lookup_iqr) reads the codes where they are held and decodes the rows it
-     * gathers. */
+     * gathers. A GGUF block table is served by embed_lookup_ggml. */
     {
         RadEncoding te{};
-        const bool q = weight_enc(b, nm.f("token_embd.weight"), &te) && !rad_enc_is(&te, "plain");
-        m.w_tok = q ? decl_view(b, nm.f("token_embd.weight"), nullptr, nullptr, te.plane[0].dtype,
-                                {g.n_vocab, g.n_embd}, RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model())
-                    : decl_w(b, nm.f("token_embd.weight"), RAD_BF16, {g.n_vocab, g.n_embd},
-                             RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
+        const bool have_te = weight_enc(b, nm.f("token_embd.weight"), &te);
+        tok_ggml = have_te ? ggml_type_of(te) : nullptr;
+        const bool q = have_te && !rad_enc_is(&te, "plain");
+        m.w_tok = tok_ggml
+                    ? decl_w(b, nm.f("token_embd.weight"), ggml_codes_dtype(te),
+                             {g.n_vocab, g.n_embd}, RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model())
+                    : q ? decl_view(b, nm.f("token_embd.weight"), nullptr, nullptr, te.plane[0].dtype,
+                                    {g.n_vocab, g.n_embd}, RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model())
+                        : decl_w(b, nm.f("token_embd.weight"), RAD_BF16, {g.n_vocab, g.n_embd},
+                                 RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
     }
     m.w_out_norm = decl_w(b, nm.f("output_norm.weight"), RAD_F32, {g.n_embd},
                           RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_model());
@@ -1029,18 +1049,15 @@ static int declare_trunk(RadBuilder* b, const RadModelMeta* meta, const RadBuild
         if (rad_weight_encoding(b, hn, &he, hs, nullptr) == RAD_OK)
             if (const char* gone = linear_retired(he)) return linear_refuse_retired(hn, gone);
         /* Row-sharded with the vocabulary: g.n_vocab is this rank's share (rad_arch.h). */
-        m.w_lm_head = decl_w(b, nm.f("output.weight"),
-                             weight_codes_dtype(b, nm.f("output.weight"), RAD_BF16),
-                             {g.n_vocab, g.n_embd}, RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
+        m.w_lm_head = decl_w_ggml_or(b, nm.f("output.weight"),
+                                     weight_codes_dtype(b, nm.f("output.weight"), RAD_BF16),
+                                     {g.n_vocab, g.n_embd}, RAD_ACCESS_VOCAB, RAD_SHARD_ROW,
+                                     grp_model(), &head_ggml);
     }
 #endif
 
-    m.op_embed = rw(b, RAD_OP(b, "embed_lookup",
-                        RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n_embd", g.n_embd),
-                                   RAD_INT("n_vocab", g.n_vocab), RAD_STR("dtype", g.dtype),
-                                   RAD_INT("vocab_offset", g.vocab_off)),
-                        RAD_WEIGHTS(m.w_tok)),
-                    {}, {m.b_x});
+    m.op_embed = decl_embed_ggml_or(b, g.max_tok, g.n_embd, g.n_vocab, g.vocab_off, g.dtype,
+                                    m.w_tok, tok_ggml, m.b_x);
     /* The encoder's rows overwrite the lookup before its reduction, which layer 0's norm folds
      * in at two ranks, so this is the only place for them (see MediaRows). */
     m.media = VisionTower::present(meta) && ctx->max_enc_patches > 0;
@@ -1192,11 +1209,8 @@ static int declare_trunk(RadBuilder* b, const RadModelMeta* meta, const RadBuild
                              RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
                                         RAD_INT("n", g.n_embd), RAD_STR("dtype", g.dtype)),
                              RAD_NOWEIGHTS), {m.a_h.x}, {m.b_hout});
-        m.op_logits = rw(b, RAD_OP(b, "logits_gemm",
-                             RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
-                                        RAD_INT("n_vocab", g.n_vocab),
-                                        RAD_INT("n_embd", g.n_embd), RAD_STR("dtype", g.dtype)),
-                             RAD_WEIGHTS(m.w_lm_head)), {m.b_hout}, {m.b_logits});
+        m.op_logits = decl_logits_ggml_or(b, g.max_logit_rows, g.n_vocab, g.n_embd, g.dtype,
+                                          m.w_lm_head, head_ggml, m.b_hout, m.b_logits);
     }
     if (m.n_taps > 0) RAD_ARCH_TRY(declare_dflash2(b, meta, ctx, m, (int)m.n_main));
     (void)n_pf;
@@ -1328,13 +1342,23 @@ static int declare_trunk(RadBuilder* b, const RadModelMeta* meta, const RadBuild
         const char* pre = "model.language_model.layers";
         if (lay.full) {
             AttnGatedQ::Src as{};
-            as.norm   = nm.ckpt("%s.%lld.input_layernorm.weight",     pre, (long long)l);
-            as.qg     = nm.ckpt("%s.%lld.self_attn.q_proj.weight",    pre, (long long)l);
-            as.k      = nm.ckpt("%s.%lld.self_attn.k_proj.weight",    pre, (long long)l);
-            as.v      = nm.ckpt("%s.%lld.self_attn.v_proj.weight",    pre, (long long)l);
-            as.q_norm = nm.ckpt("%s.%lld.self_attn.q_norm.weight",    pre, (long long)l);
-            as.k_norm = nm.ckpt("%s.%lld.self_attn.k_norm.weight",    pre, (long long)l);
-            as.o      = nm.ckpt("%s.%lld.self_attn.o_proj.weight",    pre, (long long)l);
+            if (m.gguf) {
+                as.norm   = nm.ckpt("blk.%lld.attn_norm.weight",   (long long)l);
+                as.qg     = nm.ckpt("blk.%lld.attn_q.weight",      (long long)l);
+                as.k      = nm.ckpt("blk.%lld.attn_k.weight",      (long long)l);
+                as.v      = nm.ckpt("blk.%lld.attn_v.weight",      (long long)l);
+                as.q_norm = nm.ckpt("blk.%lld.attn_q_norm.weight", (long long)l);
+                as.k_norm = nm.ckpt("blk.%lld.attn_k_norm.weight", (long long)l);
+                as.o      = nm.ckpt("blk.%lld.attn_output.weight", (long long)l);
+            } else {
+                as.norm   = nm.ckpt("%s.%lld.input_layernorm.weight",     pre, (long long)l);
+                as.qg     = nm.ckpt("%s.%lld.self_attn.q_proj.weight",    pre, (long long)l);
+                as.k      = nm.ckpt("%s.%lld.self_attn.k_proj.weight",    pre, (long long)l);
+                as.v      = nm.ckpt("%s.%lld.self_attn.v_proj.weight",    pre, (long long)l);
+                as.q_norm = nm.ckpt("%s.%lld.self_attn.q_norm.weight",    pre, (long long)l);
+                as.k_norm = nm.ckpt("%s.%lld.self_attn.k_norm.weight",    pre, (long long)l);
+                as.o      = nm.ckpt("%s.%lld.self_attn.o_proj.weight",    pre, (long long)l);
+            }
             /* The rotated caches' rows are 4-token pages (the KV groups above). */
             if (ctx->kv_dtype == RAD_I4R || ctx->kv_dtype == RAD_I6R) lay.attn.kv_block = 4;
             RAD_ARCH_TRY(rad_bind_layer_kv(b, (int)l, m.kv_full));
@@ -1342,16 +1366,29 @@ static int declare_trunk(RadBuilder* b, const RadModelMeta* meta, const RadBuild
                                           f.mix_fold, false, f.mix_ar_in, f.mix_ar_out));
         } else {
             GdnQ::Src gs{};
-            gs.norm     = nm.ckpt("%s.%lld.input_layernorm.weight",           pre, (long long)l);
-            gs.in_qkv   = nm.ckpt("%s.%lld.linear_attn.in_proj_qkv.weight",   pre, (long long)l);
-            gs.in_a     = nm.ckpt("%s.%lld.linear_attn.in_proj_a.weight",     pre, (long long)l);
-            gs.in_b     = nm.ckpt("%s.%lld.linear_attn.in_proj_b.weight",     pre, (long long)l);
-            gs.in_z     = nm.ckpt("%s.%lld.linear_attn.in_proj_z.weight",     pre, (long long)l);
-            gs.conv1d   = nm.ckpt("%s.%lld.linear_attn.conv1d.weight",        pre, (long long)l);
-            gs.a_log    = nm.ckpt("%s.%lld.linear_attn.A_log",                pre, (long long)l);
-            gs.dt_bias  = nm.ckpt("%s.%lld.linear_attn.dt_bias",              pre, (long long)l);
-            gs.out_norm = nm.ckpt("%s.%lld.linear_attn.norm.weight",          pre, (long long)l);
-            gs.out      = nm.ckpt("%s.%lld.linear_attn.out_proj.weight",      pre, (long long)l);
+            if (m.gguf) {
+                gs.norm     = nm.ckpt("blk.%lld.attn_norm.weight",  (long long)l);
+                gs.in_qkv   = nm.ckpt("blk.%lld.attn_qkv.weight",   (long long)l);
+                gs.in_a     = nm.ckpt("blk.%lld.ssm_alpha.weight",  (long long)l);
+                gs.in_b     = nm.ckpt("blk.%lld.ssm_beta.weight",   (long long)l);
+                gs.in_z     = nm.ckpt("blk.%lld.attn_gate.weight",  (long long)l);
+                gs.conv1d   = nm.ckpt("blk.%lld.ssm_conv1d.weight", (long long)l);
+                gs.a_log    = nm.ckpt("blk.%lld.ssm_a_log",         (long long)l);
+                gs.dt_bias  = nm.ckpt("blk.%lld.ssm_dt.bias",       (long long)l);
+                gs.out_norm = nm.ckpt("blk.%lld.ssm_norm.weight",   (long long)l);
+                gs.out      = nm.ckpt("blk.%lld.ssm_out.weight",    (long long)l);
+            } else {
+                gs.norm     = nm.ckpt("%s.%lld.input_layernorm.weight",           pre, (long long)l);
+                gs.in_qkv   = nm.ckpt("%s.%lld.linear_attn.in_proj_qkv.weight",   pre, (long long)l);
+                gs.in_a     = nm.ckpt("%s.%lld.linear_attn.in_proj_a.weight",     pre, (long long)l);
+                gs.in_b     = nm.ckpt("%s.%lld.linear_attn.in_proj_b.weight",     pre, (long long)l);
+                gs.in_z     = nm.ckpt("%s.%lld.linear_attn.in_proj_z.weight",     pre, (long long)l);
+                gs.conv1d   = nm.ckpt("%s.%lld.linear_attn.conv1d.weight",        pre, (long long)l);
+                gs.a_log    = nm.ckpt("%s.%lld.linear_attn.A_log",                pre, (long long)l);
+                gs.dt_bias  = nm.ckpt("%s.%lld.linear_attn.dt_bias",              pre, (long long)l);
+                gs.out_norm = nm.ckpt("%s.%lld.linear_attn.norm.weight",          pre, (long long)l);
+                gs.out      = nm.ckpt("%s.%lld.linear_attn.out_proj.weight",      pre, (long long)l);
+            }
             RAD_ARCH_TRY(rad_bind_layer_kv(b, (int)l, m.kv_state));
             RAD_ARCH_TRY(rad_bind_layer_kv(b, (int)l, m.kv_conv));
             /* Lane 1 carries no collectives here (rad_block_gdn_q.h, ab_lane). */
@@ -1367,19 +1404,40 @@ static int declare_trunk(RadBuilder* b, const RadModelMeta* meta, const RadBuild
         Ffn::Src ms{};
 #if QWEN35_MOE
         ms.cfg         = m.moecfg;
-        ms.norm        = nm.ckpt("%s.%lld.post_attention_layernorm.weight", pre, (long long)l);
-        ms.router      = nm.ckpt("%s.%lld.mlp.gate.weight",                 pre, (long long)l);
-        RAD_ARCH_TRY(moe_expert_sources(b, nm, "layer",
-                                        nm.ckpt("%s.%lld.mlp.experts", pre, (long long)l), &ms));
-        if (m.moecfg.n_ff_shared > 0) {
-            ms.shared      = nm.ckpt("%s.%lld.mlp.shared_expert",              pre, (long long)l);
-            ms.shared_gate = nm.ckpt("%s.%lld.mlp.shared_expert_gate.weight",  pre, (long long)l);
+        if (m.gguf) {
+            ms.norm         = nm.ckpt("blk.%lld.post_attention_norm.weight", (long long)l);
+            ms.router       = nm.ckpt("blk.%lld.ffn_gate_inp.weight",        (long long)l);
+            ms.experts_gate = nm.ckpt("blk.%lld.ffn_gate_exps.weight",       (long long)l);
+            ms.experts_up   = nm.ckpt("blk.%lld.ffn_up_exps.weight",         (long long)l);
+            ms.experts_down = nm.ckpt("blk.%lld.ffn_down_exps.weight",       (long long)l);
+            if (m.moecfg.n_ff_shared > 0) {
+                ms.shared_mlp_gate = nm.ckpt("blk.%lld.ffn_gate_shexp.weight", (long long)l);
+                ms.shared_mlp_up   = nm.ckpt("blk.%lld.ffn_up_shexp.weight",   (long long)l);
+                ms.shared_mlp_down = nm.ckpt("blk.%lld.ffn_down_shexp.weight", (long long)l);
+                ms.shared_gate     = nm.ckpt("blk.%lld.ffn_gate_inp_shexp.weight", (long long)l);
+            }
+        } else {
+            ms.norm        = nm.ckpt("%s.%lld.post_attention_layernorm.weight", pre, (long long)l);
+            ms.router      = nm.ckpt("%s.%lld.mlp.gate.weight",                 pre, (long long)l);
+            RAD_ARCH_TRY(moe_expert_sources(b, nm, "layer",
+                                            nm.ckpt("%s.%lld.mlp.experts", pre, (long long)l), &ms));
+            if (m.moecfg.n_ff_shared > 0) {
+                ms.shared      = nm.ckpt("%s.%lld.mlp.shared_expert",              pre, (long long)l);
+                ms.shared_gate = nm.ckpt("%s.%lld.mlp.shared_expert_gate.weight",  pre, (long long)l);
+            }
         }
 #else
-        ms.norm = nm.ckpt("%s.%lld.post_attention_layernorm.weight", pre, (long long)l);
-        ms.gate = nm.ckpt("%s.%lld.mlp.gate_proj.weight",            pre, (long long)l);
-        ms.up   = nm.ckpt("%s.%lld.mlp.up_proj.weight",              pre, (long long)l);
-        ms.down = nm.ckpt("%s.%lld.mlp.down_proj.weight",            pre, (long long)l);
+        if (m.gguf) {
+            ms.norm = nm.ckpt("blk.%lld.post_attention_norm.weight", (long long)l);
+            ms.gate = nm.ckpt("blk.%lld.ffn_gate.weight",            (long long)l);
+            ms.up   = nm.ckpt("blk.%lld.ffn_up.weight",              (long long)l);
+            ms.down = nm.ckpt("blk.%lld.ffn_down.weight",            (long long)l);
+        } else {
+            ms.norm = nm.ckpt("%s.%lld.post_attention_layernorm.weight", pre, (long long)l);
+            ms.gate = nm.ckpt("%s.%lld.mlp.gate_proj.weight",            pre, (long long)l);
+            ms.up   = nm.ckpt("%s.%lld.mlp.up_proj.weight",              pre, (long long)l);
+            ms.down = nm.ckpt("%s.%lld.mlp.down_proj.weight",            pre, (long long)l);
+        }
 #endif
         RAD_ARCH_TRY(lay.mlp.declare(b, nm, g, (int)l, mw, ms, true, f.mlp_add,
                                      f.mlp_ar_in, f.mlp_ar_out));
@@ -1471,11 +1529,8 @@ static int declare_trunk(RadBuilder* b, const RadModelMeta* meta, const RadBuild
                                  m.w_vw[2], m.w_vs[2], m.w_vi[2], m.w_vw[3], m.w_vs[3], m.w_vi[3],
                                  m.w_vrow)),
                  {m.b_hout}, {m.b_logits})
-            : rw(b, RAD_OP(b, "logits_gemm",
-                     RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows), RAD_INT("n_vocab", g.n_vocab),
-                                RAD_INT("n_embd", g.n_embd), RAD_STR("dtype", g.dtype)),
-                     RAD_WEIGHTS(m.w_lm_head)),
-                 {m.b_hout}, {m.b_logits});
+            : decl_logits_ggml_or(b, g.max_logit_rows, g.n_vocab, g.n_embd, g.dtype,
+                                  m.w_lm_head, head_ggml, m.b_hout, m.b_logits);
     }
 
     /* ---- the multi-token-prediction head (rad_block_mtp_q.h).

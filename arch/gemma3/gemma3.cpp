@@ -41,7 +41,8 @@ static const char* const kLayers = "language_model.model.layers";
 
 /* layer_types names every layer "full_attention" or "sliding_attention"; without it, every
  * `_sliding_window_pattern`-th layer is global (HF's legacy rule: (l + 1) % pattern == 0). */
-static int g3_schedule(const RadModelMeta* m, int64_t n, std::vector<int>& is_global) {
+static int g3_schedule(const RadModelMeta* m, int64_t n, std::vector<int>& is_global,
+                       bool gguf = false) {
     const char* lt = meta_text_gets(m, "layer_types", nullptr);
     if (lt && *lt) {
         RAD_ARCH_TRY(parse_layer_kinds("gemma3", lt, {"full_attention"}, "sliding_attention",
@@ -53,8 +54,10 @@ static int g3_schedule(const RadModelMeta* m, int64_t n, std::vector<int>& is_gl
         }
         return RAD_OK;
     }
-    const int64_t pattern = meta_text_geti(m, "_sliding_window_pattern",
-                                           meta_text_geti(m, "sliding_window_pattern", 0));
+    int64_t pattern = meta_text_geti(m, "_sliding_window_pattern",
+                                     meta_text_geti(m, "sliding_window_pattern",
+                                     rad_meta_geti(m, "gemma3.attention.sliding_window_pattern", 0)));
+    if (pattern <= 0 && gguf) pattern = 6;
     if (pattern <= 0) {
         fprintf(stderr, "radiance: gemma3: no layer_types and no sliding_window_pattern\n");
         return RAD_E_INVAL;
@@ -101,22 +104,30 @@ struct Gemma3Attn {
     CalibTap    tap_in{}, tap_o{};
     const bool* tap_live = nullptr;
     int  declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const ClassGeom& cgeo,
-                 rad_kvgroup group, const Wire& wire, double scale);
+                 rad_kvgroup group, const Wire& wire, double scale, bool gguf = false);
     void step(RadCtx* c, const RadBatch* batch, bool entry_done = false, bool tail_fused = false,
               bool ar_fused = false) const;
     /* The branch's post-norm alone, for a caller fusing the add and the next norm after it. */
 };
 
 int Gemma3Attn::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const ClassGeom& cgeo,
-                        rad_kvgroup group, const Wire& wire, double scale) {
+                        rad_kvgroup group, const Wire& wire, double scale, bool gguf) {
     g = geom; cls = cgeo; layer = l; kv = group; w = wire; attn_scale = scale;
     const int64_t qd = cls.q_dim(), kvd = cls.kv_dim();
     const char* pre = kLayers;
 
-    RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.attn_norm.weight", l),      nm.ckpt("%s.%lld.input_layernorm.weight",   pre, (long long)l)));
-    RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.attn_q_norm.weight", l),    nm.ckpt("%s.%lld.self_attn.q_norm.weight",   pre, (long long)l)));
-    RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.attn_k_norm.weight", l),    nm.ckpt("%s.%lld.self_attn.k_norm.weight",   pre, (long long)l)));
-    RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.attn_post_norm.weight", l), nm.ckpt("%s.%lld.post_attention_layernorm.weight", pre, (long long)l)));
+    RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.attn_norm.weight", l),
+                          gguf ? nm.ckpt("blk.%lld.attn_norm.weight", (long long)l)
+                               : nm.ckpt("%s.%lld.input_layernorm.weight", pre, (long long)l)));
+    RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.attn_q_norm.weight", l),
+                          gguf ? nm.ckpt("blk.%lld.attn_q_norm.weight", (long long)l)
+                               : nm.ckpt("%s.%lld.self_attn.q_norm.weight", pre, (long long)l)));
+    RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.attn_k_norm.weight", l),
+                          gguf ? nm.ckpt("blk.%lld.attn_k_norm.weight", (long long)l)
+                               : nm.ckpt("%s.%lld.self_attn.k_norm.weight", pre, (long long)l)));
+    RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.attn_post_norm.weight", l),
+                          gguf ? nm.ckpt("blk.%lld.post_attention_norm.weight", (long long)l)
+                               : nm.ckpt("%s.%lld.post_attention_layernorm.weight", pre, (long long)l)));
     w_norm = decl_w(b, nm.f("blk.%d.attn_norm.weight", l), RAD_BF16, {g.n_embd},
                     RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(l));
     w_qn = decl_w(b, nm.f("blk.%d.attn_q_norm.weight", l), RAD_BF16, {cls.head_dim},
@@ -127,17 +138,21 @@ int Gemma3Attn::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const
                      RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(l));
 
     RAD_ARCH_TRY(ln_q.declare(b, nm, g, nm.f("blk.%d.attn_q", l),
-                              { nm.ckpt("%s.%lld.self_attn.q_proj.weight", pre, (long long)l) },
+                              { gguf ? nm.ckpt("blk.%lld.attn_q.weight", (long long)l)
+                                     : nm.ckpt("%s.%lld.self_attn.q_proj.weight", pre, (long long)l) },
                               qd, g.n_embd, RAD_SHARD_ROW, grp_layer(l), w.h, w.q));
     const G3Linear* qin = &ln_q;   /* k and v read q's int8 pair */
     RAD_ARCH_TRY(ln_k.declare(b, nm, g, nm.f("blk.%d.attn_k", l),
-                              { nm.ckpt("%s.%lld.self_attn.k_proj.weight", pre, (long long)l) },
+                              { gguf ? nm.ckpt("blk.%lld.attn_k.weight", (long long)l)
+                                     : nm.ckpt("%s.%lld.self_attn.k_proj.weight", pre, (long long)l) },
                               kvd, g.n_embd, RAD_SHARD_ROW, grp_layer(l), w.h, w.k, {}, qin));
     RAD_ARCH_TRY(ln_v.declare(b, nm, g, nm.f("blk.%d.attn_v", l),
-                              { nm.ckpt("%s.%lld.self_attn.v_proj.weight", pre, (long long)l) },
+                              { gguf ? nm.ckpt("blk.%lld.attn_v.weight", (long long)l)
+                                     : nm.ckpt("%s.%lld.self_attn.v_proj.weight", pre, (long long)l) },
                               kvd, g.n_embd, RAD_SHARD_ROW, grp_layer(l), w.h, w.v, {}, qin));
     RAD_ARCH_TRY(ln_o.declare(b, nm, g, nm.f("blk.%d.attn_o", l),
-                              { nm.ckpt("%s.%lld.self_attn.o_proj.weight", pre, (long long)l) },
+                              { gguf ? nm.ckpt("blk.%lld.attn_output.weight", (long long)l)
+                                     : nm.ckpt("%s.%lld.self_attn.o_proj.weight", pre, (long long)l) },
                               g.n_embd, qd, RAD_SHARD_COL, grp_layer(l), w.attn, w.h));
 
     op_norm = rw(b, RAD_OP(b, "rmsnorm",
@@ -280,36 +295,56 @@ struct Gemma3Mlp {
     Geom  g{};
     int   layer = 0;
     rad_weight w_norm = 0, w_post = 0;
-    G3Linear   ln_gu{}, ln_down{};
+    G3Linear   ln_gu{}, ln_gate{}, ln_up{}, ln_down{};
+    bool       split_gu = false;
     rad_op op_norm = 0, op_act = 0, op_post = 0, op_ar = 0, op_add = 0;
     rad_op op_gq = 0;
     /* Calibration: gate|up's input and down's (this rank's columns). */
     CalibTap    tap_gu{}, tap_dn{};
     const bool* tap_live = nullptr;
 
-    int  declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const Wire& wire);
+    int  declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const Wire& wire,
+                 bool gguf = false);
     void step(RadCtx* c, const RadBatch* batch, bool entry_done = false, bool tail_fused = false,
               bool ar_fused = false) const;
 };
 
-int Gemma3Mlp::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const Wire& wire) {
+int Gemma3Mlp::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const Wire& wire,
+                       bool gguf) {
     g = geom; layer = l; w = wire;
     const char* pre = kLayers;
 
-    RAD_ARCH_TRY(map_copy (b, nm.f("blk.%d.ffn_norm.weight", l), nm.ckpt("%s.%lld.pre_feedforward_layernorm.weight", pre, (long long)l)));
-    RAD_ARCH_TRY(map_copy (b, nm.f("blk.%d.ffn_post_norm.weight", l), nm.ckpt("%s.%lld.post_feedforward_layernorm.weight", pre, (long long)l)));
+    RAD_ARCH_TRY(map_copy (b, nm.f("blk.%d.ffn_norm.weight", l),
+                           gguf ? nm.ckpt("blk.%lld.ffn_norm.weight", (long long)l)
+                                : nm.ckpt("%s.%lld.pre_feedforward_layernorm.weight", pre, (long long)l)));
+    RAD_ARCH_TRY(map_copy (b, nm.f("blk.%d.ffn_post_norm.weight", l),
+                           gguf ? nm.ckpt("blk.%lld.post_ffw_norm.weight", (long long)l)
+                                : nm.ckpt("%s.%lld.post_feedforward_layernorm.weight", pre, (long long)l)));
     w_norm = decl_w(b, nm.f("blk.%d.ffn_norm.weight", l), RAD_BF16, {g.n_embd},
                     RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(l));
     w_post = decl_w(b, nm.f("blk.%d.ffn_post_norm.weight", l), RAD_BF16, {g.n_embd},
                      RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(l));
 
-    RAD_ARCH_TRY(ln_gu.declare(b, nm, g, nm.f("blk.%d.ffn_gate_up", l),
-                               { nm.ckpt("%s.%lld.mlp.gate_proj.weight", pre, (long long)l),
-                                 nm.ckpt("%s.%lld.mlp.up_proj.weight", pre, (long long)l) },
-                               2 * g.n_ff, g.n_embd, RAD_SHARD_ROW, grp_layer(l), w.h, w.gu,
-                               { g.n_ff, g.n_ff }));
+    const char* ck_gate = gguf ? nm.ckpt("blk.%lld.ffn_gate.weight", (long long)l)
+                               : nm.ckpt("%s.%lld.mlp.gate_proj.weight", pre, (long long)l);
+    const char* ck_up   = gguf ? nm.ckpt("blk.%lld.ffn_up.weight", (long long)l)
+                               : nm.ckpt("%s.%lld.mlp.up_proj.weight", pre, (long long)l);
+    const char* ck_down = gguf ? nm.ckpt("blk.%lld.ffn_down.weight", (long long)l)
+                               : nm.ckpt("%s.%lld.mlp.down_proj.weight", pre, (long long)l);
+    split_gu = ggml_pieces_mixed(b, nm.f("blk.%d.ffn_gate_up", l), { ck_gate, ck_up });
+    if (split_gu) {
+        RAD_ARCH_TRY(ln_gate.declare(b, nm, g, nm.f("blk.%d.ffn_gate", l), { ck_gate },
+                                     g.n_ff, g.n_embd, RAD_SHARD_ROW, grp_layer(l), w.h, w.gu));
+        RAD_ARCH_TRY(ln_up.declare(b, nm, g, nm.f("blk.%d.ffn_up", l), { ck_up },
+                                   g.n_ff, g.n_embd, RAD_SHARD_ROW, grp_layer(l), w.h, w.gu));
+    } else {
+        RAD_ARCH_TRY(ln_gu.declare(b, nm, g, nm.f("blk.%d.ffn_gate_up", l),
+                                   { ck_gate, ck_up },
+                                   2 * g.n_ff, g.n_embd, RAD_SHARD_ROW, grp_layer(l), w.h, w.gu,
+                                   { g.n_ff, g.n_ff }));
+    }
     RAD_ARCH_TRY(ln_down.declare(b, nm, g, nm.f("blk.%d.ffn_down", l),
-                                 { nm.ckpt("%s.%lld.mlp.down_proj.weight", pre, (long long)l) },
+                                 { ck_down },
                                  g.n_embd, g.n_ff, RAD_SHARD_COL, grp_layer(l), w.ffn, w.h));
 
     op_norm = rw(b, RAD_OP(b, "rmsnorm",
@@ -349,7 +384,14 @@ void Gemma3Mlp::step(RadCtx* c, const RadBatch* batch, bool entry_done, bool tai
         ln_gu.gemm(c, w.gu, T);
     } else {
         RAD_ISSUE(c, op_norm,  brows(w.x, T),   RAD_W(w_norm),  brows(w.h, T));
-        ln_gu.step(c, w.h, w.gu, T);
+        if (split_gu) {
+            RAD_ISSUE(c, ln_gate.op, brows(w.h, T), RAD_W(ln_gate.w),
+                      bcol(w.gu, 0, g.n_ff, T));
+            RAD_ISSUE(c, ln_up.op, brows(w.h, T), RAD_W(ln_up.w),
+                      bcol(w.gu, g.n_ff, g.n_ff, T));
+        } else {
+            ln_gu.step(c, w.h, w.gu, T);
+        }
         tap_gu.step(c, w.h, T, tap_live && *tap_live);
     }
     if (op_gq) {
@@ -439,6 +481,7 @@ struct Layer {
 struct Model {
     Names      nm{""};
     Geom       g{};
+    bool       gguf = false;
     ClassGeom  cs{};   /* sliding class */
     ClassGeom  cg{};   /* global class  */
 
@@ -518,6 +561,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     Model& m = g_model[rad_build_slot(ctx)];
     m = Model{};
     m.nm = Names(ctx->scope);
+    m.gguf = rad_meta_geti(meta, "gguf_source", 0) != 0;
     RAD_ARCH_TRY(geom_from(m.g, meta, ctx, "bf16", RAD_BF16));
     /* The rotary scaling (linear, factor 8 on the 27B) into g.rope_scale, for the global class. */
     RAD_ARCH_TRY(yarn_from(m.g, meta, "", m.g.head_dim));
@@ -529,10 +573,19 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     Geom&  g  = m.g;
     Names& nm = m.nm;
 
-    const int64_t sliding_win = meta_text_geti(meta, "sliding_window", 0);
-    const double  theta_s     = meta_text_getf(meta, "rope_local_base_freq", 0.0);
-    const double  theta_g     = meta_text_getf(meta, "rope_theta", 0.0);
-    const double  qpas        = meta_text_getf(meta, "query_pre_attn_scalar", 0.0);
+    int64_t sliding_win = meta_text_geti(meta, "sliding_window",
+                                         rad_meta_geti(meta, "gemma3.attention.sliding_window", 0));
+    double  theta_s     = meta_text_getf(meta, "rope_local_base_freq",
+                                         rad_meta_getf(meta, "gemma3.rope.freq_base_local", 0.0));
+    double  theta_g     = meta_text_getf(meta, "rope_theta",
+                                         rad_meta_getf(meta, "gemma3.rope.freq_base", 0.0));
+    double  qpas        = meta_text_getf(meta, "query_pre_attn_scalar",
+                                         rad_meta_getf(meta, "gemma3.attention.query_pre_attn_scalar", 0.0));
+    if (m.gguf) {
+        if (!(theta_s > 0.0)) theta_s = 10000.0;
+        if (!(theta_g > 0.0)) theta_g = g.theta > 0.0 ? (double)g.theta : 1000000.0;
+        if (!(qpas > 0.0))    qpas    = (g.n_embd == 5376 && g.n_head_all == 32) ? 168.0 : (double)g.head_dim;
+    }
     const double  cap_attn    = meta_text_getf(meta, "attn_logit_softcapping", 0.0);
     const double  cap_final   = meta_text_getf(meta, "final_logit_softcapping", 0.0);
 
@@ -550,12 +603,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         return RAD_E_UNSUPPORTED;
     }
 
-    /* GemmaRMSNorm everywhere: x_hat * (1 + w). */
-    g.wadd    = 1.0f;
-    g.wadd_qk = 1.0f;
+    /* GemmaRMSNorm everywhere: x_hat * (1 + w), except GGUF which bakes +1 into the weights. */
+    g.wadd    = m.gguf ? 0.0f : 1.0f;
+    g.wadd_qk = m.gguf ? 0.0f : 1.0f;
 
     std::vector<int> is_global;
-    RAD_ARCH_TRY(g3_schedule(meta, g.n_layer, is_global));
+    RAD_ARCH_TRY(g3_schedule(meta, g.n_layer, is_global, m.gguf));
     int n_global = 0;
     for (int v : is_global) n_global += v;
 
@@ -607,28 +660,34 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
     /* The vocabulary edges: the head is tied to the embedding. */
     char ck_embd[96], ck_norm[96];
-    std::snprintf(ck_embd, sizeof ck_embd, "%sembed_tokens.weight", kPre);
-    std::snprintf(ck_norm, sizeof ck_norm, "%snorm.weight", kPre);
+    if (m.gguf) {
+        std::snprintf(ck_embd, sizeof ck_embd, "token_embd.weight");
+        std::snprintf(ck_norm, sizeof ck_norm, "output_norm.weight");
+    } else {
+        std::snprintf(ck_embd, sizeof ck_embd, "%sembed_tokens.weight", kPre);
+        std::snprintf(ck_norm, sizeof ck_norm, "%snorm.weight", kPre);
+    }
     RAD_ARCH_TRY(map_copy(b, nm.f("token_embd.weight"), nm.ckpt("%s", ck_embd)));
     RAD_ARCH_TRY(map_copy(b, nm.f("output_norm.weight"), nm.ckpt("%s", ck_norm)));
-    RAD_ARCH_TRY(map_copy_alt(b, nm.f("output.weight"), nm.ckpt("lm_head.weight"), nm.ckpt("%s", ck_embd)));
-    m.w_tok = decl_w(b, nm.f("token_embd.weight"), RAD_BF16, {g.n_vocab, g.n_embd},
-                     RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
+    RAD_ARCH_TRY(map_copy_alt(b, nm.f("output.weight"),
+                              m.gguf ? nm.ckpt("output.weight") : nm.ckpt("lm_head.weight"),
+                              nm.ckpt("%s", ck_embd)));
+    const char* tok_ggml = nullptr;
+    const char* head_ggml = nullptr;
+    m.w_tok = decl_w_ggml_or(b, nm.f("token_embd.weight"), RAD_BF16, {g.n_vocab, g.n_embd},
+                             RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model(), &tok_ggml);
     m.w_out = decl_w(b, nm.f("output_norm.weight"), RAD_BF16, {g.n_embd},
-                      RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_model());
-    m.w_lm  = decl_w(b, nm.f("output.weight"), weight_codes_dtype(b, nm.f("output.weight"), RAD_BF16),
-                     {g.n_vocab, g.n_embd}, RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
+                     RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_model());
+    m.w_lm  = decl_w_ggml_or(b, nm.f("output.weight"),
+                             weight_codes_dtype(b, nm.f("output.weight"), RAD_BF16),
+                             {g.n_vocab, g.n_embd}, RAD_ACCESS_VOCAB, RAD_SHARD_ROW,
+                             grp_model(), &head_ggml);
 
     /* HF scales the embedding by its embed_scale buffer cast to the weight dtype: sqrt(hidden)
      * rounded to bf16 (73.5 on the 27B). */
     const double emult = rad_bf16_to_f32(rad_f32_to_bf16((float)std::sqrt((double)g.n_embd)));
-    m.op_embed = rw(b, RAD_OP(b, "embed_lookup",
-                    RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n_embd", g.n_embd),
-                               RAD_INT("n_vocab", g.n_vocab), RAD_STR("dtype", g.dtype),
-                               RAD_INT("vocab_offset", g.vocab_off),
-                               RAD_F64("mult", emult)),
-                    RAD_WEIGHTS(m.w_tok)),
-                   {}, {m.b_x});
+    m.op_embed = decl_embed_ggml_or(b, g.max_tok, g.n_embd, g.n_vocab, g.vocab_off, g.dtype,
+                                    m.w_tok, tok_ggml, m.b_x, emult);
     if (g.world > 1)
         m.op_embed_ar = decl_all_reduce_exact(b, g, m.b_x);
 
@@ -642,8 +701,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         const ClassGeom&  cgeo = lay.global ? m.cg : m.cs;
         const rad_kvgroup kg   = lay.global ? m.kv_g : m.kv_s;
         RAD_ARCH_TRY(rad_bind_layer_kv(b, (int)l, kg));
-        RAD_ARCH_TRY(lay.attn.declare(b, nm, g, (int)l, cgeo, kg, aw, attn_scale));
-        RAD_ARCH_TRY(lay.mlp.declare(b, nm, g, (int)l, mw));
+        RAD_ARCH_TRY(lay.attn.declare(b, nm, g, (int)l, cgeo, kg, aw, attn_scale, m.gguf));
+        RAD_ARCH_TRY(lay.mlp.declare(b, nm, g, (int)l, mw, m.gguf));
     }
 
     /* The fused junctions, used only when every one resolves and every linear a junction feeds
@@ -719,11 +778,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                       RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows), RAD_INT("n", g.n_embd), RAD_STR("dtype", g.dtype)),
                       RAD_NOWEIGHTS),
                      {m.b_h}, {m.b_hout});
-    m.op_logits = rw(b, RAD_OP(b, "logits_gemm",
-                      RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows), RAD_INT("n_vocab", g.n_vocab),
-                                 RAD_INT("n_embd", g.n_embd), RAD_STR("dtype", g.dtype)),
-                      RAD_WEIGHTS(m.w_lm)),
-                     {m.b_hout}, {m.b_logits});
+    m.op_logits = decl_logits_ggml_or(b, g.max_logit_rows, g.n_vocab, g.n_embd, g.dtype,
+                                      m.w_lm, head_ggml, m.b_hout, m.b_logits);
 
     if (m.n_taps > 0)
         RAD_ARCH_TRY(declare_dflash2(b, meta, ctx, m, (int)g.n_layer, ck_embd));

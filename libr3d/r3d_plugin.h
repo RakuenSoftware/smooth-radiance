@@ -710,6 +710,17 @@ int     r3dh_rad_router_sigmoid_gemm_topk_scatter(const RadArgs* a, RadStream s)
 int     r3d_rad_moe_gemm_mxfp8a8(const RadArgs* a, RadStream s);
 int     r3d_rad_moe_mxfp4_relu2_fp8(const RadArgs* a, RadStream s);
 int     r3d_rad_moe_mxfp8_relu2_fp8(const RadArgs* a, RadStream s);
+
+/* --- r3d_ggml_wmma.hip / r3d_ggml_layout.cpp: RDNA3 wmma_i8 prefill for GGML blocks --- */
+int r3d_rad_gemm_nt_ggml_wmma(const RadArgs* a, RadStream s);
+int r3d_rad_logits_gemm_ggml_wmma(const RadArgs* a, RadStream s);
+int r3d_rad_moe_gemm_ggml_wmma(const RadArgs* a, RadStream s);
+int r3d_ggml_layout(const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, RadLayout*);
+int r3d_ggml_relayout(const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, void*, int64_t);
+int r3d_ggml_unrelayout(const RadParam*, int, int, const RadEncoding*, const int*, const void*, int64_t, const RadTensor*, int);
+int r3d_shape_gemm_nt_ggml(const RadParam*, int, int, RadOpdDesc*);
+int r3d_shape_logits_gemm_ggml(const RadParam*, int, int, RadOpdDesc*);
+int r3d_shape_moe_gemm_ggml(const RadParam*, int, int, RadOpdDesc*);
 }  /* extern "C" */
 
 #endif  /* RAD_R3D_PLUGIN_H */

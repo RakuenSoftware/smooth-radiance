@@ -1449,4 +1449,55 @@ int r3d_shape_qr_l2_clip(const RadParam* p, int n_p, int operand, RadOpdDesc* ou
     R3D_PICK(l);
 }
 
+#ifdef R3D_HAVE_GGML
+static int64_t r3d_ggml_blk(const RadParam* p, int n_p) {
+    const char* s = gs(p, n_p, "type");
+    if (!s) return 0;
+    if (!std::strcmp(s, "q4_0") || !std::strcmp(s, "q4_1") || !std::strcmp(s, "q5_0") ||
+        !std::strcmp(s, "q5_1") || !std::strcmp(s, "q8_0") || !std::strcmp(s, "iq4_nl"))
+        return 32;
+    if (!std::strcmp(s, "q2_K") || !std::strcmp(s, "q3_K") || !std::strcmp(s, "q4_K") ||
+        !std::strcmp(s, "q5_K") || !std::strcmp(s, "q6_K") || !std::strcmp(s, "iq4_xs"))
+        return 256;
+    return 0;
+}
+
+int r3d_shape_gemm_nt_ggml(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t blk = r3d_ggml_blk(p, n_p);
+    const int64_t M = gi(p, n_p, "M", 0), N = gi(p, n_p, "N", 0), K = gi(p, n_p, "K", 0);
+    if (blk <= 0 || M <= 0 || N <= 0 || K <= 0 || K % blk) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    const RadOpdDesc l[] = { opd(D, M, K), opd((uint32_t)RAD_F32, N, K), opd(D, M, N) };
+    R3D_PICK(l);
+}
+
+int r3d_shape_logits_gemm_ggml(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t blk = r3d_ggml_blk(p, n_p);
+    const int64_t M = gi(p, n_p, "M", 0), nv = gi(p, n_p, "n_vocab", 0), ne = gi(p, n_p, "n_embd", 0);
+    if (blk <= 0 || M <= 0 || nv <= 0 || ne <= 0 || ne % blk) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    const RadOpdDesc l[] = { opd(D, M, ne), opd((uint32_t)RAD_F32, nv, ne), opd((uint32_t)RAD_F32, M, nv) };
+    R3D_PICK(l);
+}
+
+int r3d_shape_moe_gemm_ggml(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t blk = r3d_ggml_blk(p, n_p);
+    const int64_t M = gi(p, n_p, "M", 0), N = gi(p, n_p, "N", 0), K = gi(p, n_p, "K", 0);
+    const int64_t ne = gi(p, n_p, "n_expert", 0), k = gi(p, n_p, "top_k", 0);
+    if (blk <= 0 || M <= 0 || N <= 0 || K <= 0 || K % blk || ne <= 0 || k <= 0)
+        return RAD_E_UNSUPPORTED;
+    const char* ord = gs(p, n_p, "a_order");
+    const int64_t AR = (ord && !std::strcmp(ord, "sorted")) ? M * k : M;
+    const uint32_t D = act_dt(p, n_p);
+    const RadOpdDesc l[] = {
+        opd(D, AR, K),
+        opd((uint32_t)RAD_F32, ne, N, K),
+        opd_idx(M * k, 0, M * k, -1, (uint32_t)RAD_OPD_F_IDX_UNIQUE),
+        opd_idx(ne + 1, 0, M * k + 1, -1, (uint32_t)RAD_OPD_F_IDX_PREFIX),
+        opd(D, M * k, N),
+    };
+    R3D_PICK(l);
+}
+#endif
+
 }  /* extern "C" */

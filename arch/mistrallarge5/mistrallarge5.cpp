@@ -715,22 +715,20 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * copied into every stream (skeleton.md §3.2: no scaling, no per-stream embedding). */
     RAD_ARCH_TRY(map_copy(b, nm.f("token_embd.weight"), nm.ckpt("tok_embeddings.weight")));
     RAD_ARCH_TRY(map_copy(b, nm.f("output.weight"), nm.ckpt("output.weight")));
-    m.token = decl_w(b, nm.f("token_embd.weight"), RAD_BF16, { g.n_vocab, g.n_embd },
-                     RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
+    const char* tok_ggml = nullptr;
+    const char* head_ggml = nullptr;
+    m.token = decl_w_ggml_or(b, nm.f("token_embd.weight"), RAD_BF16, { g.n_vocab, g.n_embd },
+                             RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model(), &tok_ggml);
     /* bf16 as the release stores it, or the int8 grid (a bf16 scale per row per 128 of K) where a
-     * recipe quantised it (nemochonk-nano-iq8r-head.recipe): logits_gemm reads either, and the MTP
-     * draft reads this same head (declare_mtp), so both use one encoding. */
-    m.head = decl_w(b, nm.f("output.weight"),
-                    weight_codes_dtype(b, nm.f("output.weight"), RAD_BF16),
-                    { g.n_vocab, g.n_embd }, RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
+     * recipe quantised it (nemochonk-nano-iq8r-head.recipe), or GGUF blocks: logits_gemm(_ggml)
+     * reads either, and the MTP draft reads this same head (declare_mtp), so both use one encoding. */
+    m.head = decl_w_ggml_or(b, nm.f("output.weight"),
+                            weight_codes_dtype(b, nm.f("output.weight"), RAD_BF16),
+                            { g.n_vocab, g.n_embd }, RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model(),
+                            &head_ggml);
     if (!m.token || !m.head) return RAD_E_INVAL;
-    m.embed = rw(b,
-                 RAD_OP(b, "embed_lookup",
-                        RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n_embd", g.n_embd),
-                                   RAD_INT("n_vocab", g.n_vocab), RAD_STR("dtype", "bf16"),
-                                   RAD_INT("vocab_offset", g.vocab_off)),
-                        RAD_WEIGHTS(m.token)),
-                 {}, { m.embd });
+    m.embed = decl_embed_ggml_or(b, g.max_tok, g.n_embd, g.n_vocab, g.vocab_off, "bf16",
+                                 m.token, tok_ggml, m.embd);
     /* Images: the tower's rows replace their [IMG] placeholders' embeddings before the exact
      * reduce (rank 0 carries them, the others zeros, as nemotronh's MediaRows). Its weight groups
      * follow the sublayers' and the MTP layer's: layer group n_sub belongs to the MTP head
@@ -852,13 +850,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                     RAD_STR("dtype", "bf16")),
                          RAD_NOWEIGHTS),
                   { m.final_hidden }, { m.logit_input });
-    m.head_op = rw(b,
-                   RAD_OP(b, "logits_gemm",
-                          RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
-                                     RAD_INT("n_vocab", g.n_vocab), RAD_INT("n_embd", g.n_embd),
-                                     RAD_STR("dtype", "bf16")),
-                          RAD_WEIGHTS(m.head)),
-                   { m.logit_input }, { m.logits });
+    m.head_op = decl_logits_ggml_or(b, g.max_logit_rows, g.n_vocab, g.n_embd, "bf16",
+                                    m.head, head_ggml, m.logit_input, m.logits);
     if (!m.gather || !m.head_op) return RAD_E_INVAL;
     if (m.want_mtp) RAD_ARCH_TRY(declare_mtp(b, m, meta, ctx));
     rad_note(b,
