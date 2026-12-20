@@ -2171,8 +2171,7 @@ int Engine::step_loop() {
          * Non-final prefill chunks (so.n_rows <= 0) skip waiting in collect_step(), and early-ID
          * draft steps (so.early) leave drafter collectives running until rad_event_sync(step_end_)
          * below, so keep tp_lock held across so.early or drain explicitly before releasing. */
-        if (tp_lock && !ahead && !so.early &&
-            (tp_cards.size() > 1 || tp_gate_contended(tp_cards))) {
+        if (tp_lock && !ahead && !so.early && tp_gate_contended(tp_cards)) {
             const int drc = drain_streams();
             if (drc < 0)
                 fatal("step loop: refusing to release TP gate after a failed device drain (%s)",
@@ -2304,8 +2303,7 @@ int Engine::step_loop() {
             if (st < 0) { RAD_ERR("step %d: waiting for its draft passes: %s", b->step,
                                   rad_strerror(st)); return fail_loop(st); }
             so.early = false;
-            if (tp_lock && !ahead &&
-                (tp_cards.size() > 1 || tp_gate_contended(tp_cards))) {
+            if (tp_lock && !ahead && tp_gate_contended(tp_cards)) {
                 const int drc = drain_streams();
                 if (drc < 0)
                     fatal("step loop: refusing to release TP gate after a failed device drain (%s)",

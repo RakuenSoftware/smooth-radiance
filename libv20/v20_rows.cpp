@@ -241,6 +241,18 @@ static const RadConstraint cMoeGemmI8[] = {
     C_GE("top_k", 1), C_EQ("group", 128), C_IN("dtype", "i8a8 i8a8h"),
     C_IN("a_group", "128 256"),
 };
+static const RadConstraint cMoeGemmFp8[] = {
+    C_GE("M", 1), C_GE("N", 1), C_DIV("K", 128), C_GE("n_expert", 1), C_LE("n_expert", 65536),
+    C_GE("top_k", 1), C_EQ("group", 128), C_IN("dtype", "fp8a8 fp8a8f32"),
+};
+static const RadConstraint cMoeGemmW4A8[] = {
+    C_GE("M", 1), C_GE("N", 1), C_DIV("K", 128), C_GE("n_expert", 1), C_LE("n_expert", 65536),
+    C_GE("top_k", 1), C_EQ("group", 128), C_IN("dtype", "w4a8"),
+};
+static const RadConstraint cMoeGemmMxFp4[] = {
+    C_GE("M", 1), C_GE("N", 1), C_DIV("K", 128), C_GE("n_expert", 1), C_LE("n_expert", 65536),
+    C_GE("top_k", 1), C_IN("dtype", "mxfp4a8"),
+};
 static const RadConstraint cMoeGemmBf16[] = {
     C_GE("M", 1), C_GE("N", 1), C_DIV("K", 8), C_GE("n_expert", 1), C_LE("n_expert", 65536),
     C_GE("top_k", 1), C_IN("dtype", "bf16"),
@@ -726,6 +738,27 @@ static const RadKernelInfo kKernels[] = {
       "bf16 a, bf16 expert table -> bf16 y",
       RAD_DOMAIN_DEVICE, V20_PRIO, ROW(cMoeGemmBf16), NOTUNE,
       nullptr, nullptr, v20_rad_moe_gemm_bf16, v20_rad_moe_gemm_bf16_scratch, nullptr, nullptr, nullptr },
+
+    { "v20_moe_gemm_fp8a8", "moe_gemm_q", "moe",
+      "wave64 fdot2 grouped FP8 E4M3 MoE GEMM (fp8a8 / fp8a8f32, FM=4 run-aligned)",
+      "M>=1, N>=1, K%128==0, group=128, dtype in {fp8a8,fp8a8f32}",
+      "fp8_e4m3 a, f32 a_scale, parity fp8_e4m3 expert tables with 128x128 bf16/f16/f32 scales -> bf16 y",
+      RAD_DOMAIN_DEVICE, V20_PRIO, ROW(cMoeGemmFp8), NOTUNE,
+      nullptr, nullptr, v20_rad_moe_gemm_fp8a8, v20_rad_moe_gemm_fp8a8_scratch, nullptr, nullptr, nullptr },
+
+    { "v20_moe_gemm_w4a8", "moe_gemm_q", "moe",
+      "wave64 sdot4 grouped W4A8 MoE GEMM (i8 a x packed i4 weights, FM=4 run-aligned)",
+      "M>=1, N>=1, K%128==0, group=128, dtype=w4a8",
+      "i8 a, f32 a_scale, parity i4 expert tables with bf16/f16/f32 scales -> bf16 y",
+      RAD_DOMAIN_DEVICE, V20_PRIO, ROW(cMoeGemmW4A8), NOTUNE,
+      nullptr, nullptr, v20_rad_moe_gemm_w4a8, v20_rad_moe_gemm_w4a8_scratch, nullptr, nullptr, nullptr },
+
+    { "v20_moe_gemm_mxfp4a8", "moe_gemm_q", "moe",
+      "wave64 fdot2 grouped OCP MXFP4 MoE GEMM (fp8_e4m3 a x fp4_e2m1 + e8m0 weights, FM=4 run-aligned)",
+      "M>=1, N>=1, K%128==0, dtype=mxfp4a8",
+      "fp8_e4m3 a, f32 a_scale, parity fp4_e2m1 expert tables with e8m0 per-32 scales -> bf16 y",
+      RAD_DOMAIN_DEVICE, V20_PRIO, ROW(cMoeGemmMxFp4), NOTUNE,
+      nullptr, nullptr, v20_rad_moe_gemm_mxfp4a8, v20_rad_moe_gemm_mxfp4a8_scratch, nullptr, nullptr, nullptr },
 
     { "v20_all_reduce_bf16_nrank", "all_reduce", "ar",
       "3-8 rank exact bf16 one-shot all-reduce over P2P (f32 from zero, ascending rank order)",

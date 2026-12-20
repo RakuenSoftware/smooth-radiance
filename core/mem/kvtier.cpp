@@ -533,6 +533,7 @@ void IdleTiers::plan(int budget, std::vector<TierJob>* out) {
             out->push_back(std::move(j));
             ++shed;
         }
+        if (shed > 0) release_park_heap();
     }
 }
 
@@ -647,7 +648,11 @@ void IdleTiers::report(const TierJob& job, bool ok, uint64_t now_ns) {
             return;
 
         case TierJob::Kind::DropHost:
-            if (disk_.enabled() && r.host_slot >= 0 && cfg_.entry_bytes > 0) {
+            /* Break-even NVMe spill gate (SpillCostModel): skip spilling entries whose NVMe
+             * write+read round-trip exceeds prompt re-prefill cost. */
+            if (disk_.enabled() && r.host_slot >= 0 && cfg_.entry_bytes > 0 &&
+                spill_cost_.should_spill(cfg_.block_tokens > 0 ? cfg_.block_tokens : 64,
+                                         (size_t)cfg_.entry_bytes)) {
                 if (const void* p = arena_.at(r.host_slot))
                     disk_.put_async(KvDiskStore::Kind::KvBlock, job.key, p, cfg_.entry_bytes);
             }

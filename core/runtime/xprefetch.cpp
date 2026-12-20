@@ -272,6 +272,7 @@ void Ctx::xp_serve(XpState& x) {
         std::atomic_thread_fence(std::memory_order_acquire);
         uint64_t src[kXpSlots], dst[kXpSlots], bytes[kXpSlots];
         int n = 0;
+        int n_emit = 0;
         if (got) {
             n = std::min<int>((int)b->n, kXpSlots);
             for (int i = 0; i < n && got; ++i) {
@@ -282,17 +283,44 @@ void Ctx::xp_serve(XpState& x) {
                     break;
                 }
                 std::atomic_thread_fence(std::memory_order_acquire);
-                src[i] = b->jobs[i].src;
-                dst[i] = b->jobs[i].dst;
-                bytes[i] = b->jobs[i].bytes;
+                const uint64_t s_addr = b->jobs[i].src;
+                const uint64_t d_addr = b->jobs[i].dst;
+                const uint64_t b_len  = b->jobs[i].bytes;
+                /* ForesightDedup: suppress duplicate DMA copies for identical (src, dst, bytes)
+                 * or already-landed/in-flight slot transfers within this prefetch window. */
+                bool dup = false;
+                for (int k = 0; k < n_emit; ++k) {
+                    if (src[k] == s_addr && dst[k] == d_addr && bytes[k] == b_len) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup && x.dedup_ready && x.slot > 0 && x.ring &&
+                    d_addr >= (uint64_t)(uintptr_t)x.ring) {
+                    const int slot_idx = (int)((d_addr - (uint64_t)(uintptr_t)x.ring) / (uint64_t)x.slot);
+                    const int exp_key = (int)((s_addr >> 12) & 0xFFu);
+                    const auto tr = x.dedup.take(r.g, exp_key);
+                    if (tr.status == ForesightDedup::TakeStatus::Hit && tr.dptr == d_addr) {
+                        dup = true;
+                    } else if (tr.status == ForesightDedup::TakeStatus::Miss && slot_idx >= 0) {
+                        uint64_t out_dp = 0;
+                        (void)x.dedup.request_copy(r.g, exp_key, true, nullptr, &out_dp);
+                        x.dedup.mark_landed(r.g, exp_key);
+                    }
+                }
+                if (dup) continue;
+                src[n_emit] = s_addr;
+                dst[n_emit] = d_addr;
+                bytes[n_emit] = b_len;
+                ++n_emit;
             }
         }
-        if (!got || n == 0 || behind > kXpBehind) {
-            if (got && n > 0) ++x.dropped;
+        if (!got || n_emit == 0 || behind > kXpBehind) {
+            if (got && n_emit > 0) ++x.dropped;
             if (r.mark) rad_ride_release(r.mark, r.ms, kXpMarkHold);
             continue;
         }
-        if (rad_xp_list(x.device, r.mark, n, src, dst, bytes, x.done + r.g, r.seq, 0) == RAD_OK) {
+        if (rad_xp_list(x.device, r.mark, n_emit, src, dst, bytes, x.done + r.g, r.seq, 0) == RAD_OK) {
             ++x.lists;
             if (r.mark) x.marks.emplace_back(r.mark, x.lists);
         } else {

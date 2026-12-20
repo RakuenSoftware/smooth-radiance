@@ -31,6 +31,7 @@
  */
 #include "avx_gemm.h"
 #include "avx_rows.h"
+#include "avx_nf4_ple.h"
 
 #include <algorithm>
 #include <cmath>
@@ -1469,8 +1470,27 @@ static int embed_planes_impl(const RadArgs* a) {
         lut[c] = tab ? ld_elem(tb->data, tb->dtype, c) : ld_elem(&b, RAD_F8E4M3, 0);
     }
     const int64_t ss = laststride(sc);
-#if AVX_LEVEL >= 3
+#if AVX_LEVEL >= 2
     const bool vec = cdt == RAD_U4 && tab && E % 16 == 0 && G % 16 == 0;
+#endif
+#if AVX_LEVEL == 2
+    /* Zero-FP 4 KiB PSHUFB LUT when decoding standard NF4 + E4M3 group-16 into contiguous BF16. */
+    bool nf4_bf16_fast = false;
+    rad::nf4_ple::Nf4Bf16Lut nf4_lut;
+    if (vec && x->dtype == RAD_BF16 && laststride(x) == 1 && sc->dtype == RAD_F8E4M3 && ss == 1 &&
+        G == 16 && nl == 16) {
+        bool matches_nf4 = true;
+        for (int c = 0; c < 16; ++c) {
+            if (std::fabs(lut[c] - rad::nf4_ple::kNf4Levels[c]) > 1e-5f) {
+                matches_nf4 = false;
+                break;
+            }
+        }
+        if (matches_nf4) {
+            nf4_lut.build((double)mult);
+            nf4_bf16_fast = true;
+        }
+    }
 #endif
 
 #ifdef _OPENMP
@@ -1522,15 +1542,56 @@ static int embed_planes_impl(const RadArgs* a) {
             const __m512 mv = _mm512_set1_ps(mult);
             const __m512i odd = _mm512_set_epi32(4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0);
             const __m512i lo4 = _mm512_set1_epi32(15);
-            for (int64_t i = 0; i < E; i += 16) {
-                uint64_t w;
-                std::memcpy(&w, row + i / 2, sizeof w);
-                const __m128i b = _mm_cvtsi64_si128((long long)w);
-                const __m512i d = _mm512_cvtepu8_epi32(_mm_unpacklo_epi8(b, b));
-                const __m512i ix = _mm512_and_si512(_mm512_srlv_epi32(d, odd), lo4);
-                const __m512 v = _mm512_permutexvar_ps(ix, tv);
-                const __m512 sv = _mm512_set1_ps(ldt(sc, sb + (i / G) * ss));
-                _mm512_storeu_ps(s + i, _mm512_mul_ps(_mm512_mul_ps(v, sv), mv));
+            for (int64_t g = 0, i = 0; i < E; ++g) {
+                const __m512 sv = _mm512_mul_ps(_mm512_set1_ps(ldt(sc, sb + g * ss)), mv);
+                for (int64_t ge = i + G; i < ge; i += 16) {
+                    uint64_t w;
+                    std::memcpy(&w, row + i / 2, sizeof w);
+                    const __m128i b = _mm_cvtsi64_si128((long long)w);
+                    const __m512i d = _mm512_cvtepu8_epi32(_mm_unpacklo_epi8(b, b));
+                    const __m512i ix = _mm512_and_si512(_mm512_srlv_epi32(d, odd), lo4);
+                    const __m512 v = _mm512_permutexvar_ps(ix, tv);
+                    _mm512_storeu_ps(s + i, _mm512_mul_ps(v, sv));
+                }
+            }
+            out_row(x, xb, E, s);
+            continue;
+        }
+#elif AVX_LEVEL == 2
+        if (nf4_bf16_fast) {
+            uint16_t* dst = (uint16_t*)x->data + xb;
+            const uint8_t* scp = (const uint8_t*)sc->data + sb;
+            for (int64_t g = 0, i = 0; i < E; ++g, i += 16)
+                nf4_lut.decode_group16(row + (i >> 1), scp[g], dst + i);
+            continue;
+        }
+        if (vec) {
+            const __m256 lut_lo = _mm256_loadu_ps(lut + 0);
+            const __m256 lut_hi = _mm256_loadu_ps(lut + 8);
+            const __m128i m0f = _mm_set1_epi8(0x0F);
+            const __m256i m7  = _mm256_set1_epi32(7);
+            const __m256i m8  = _mm256_set1_epi32(8);
+            const __m256i z0  = _mm256_setzero_si256();
+            for (int64_t g = 0, i = 0; i < E; ++g) {
+                const __m256 sv = _mm256_set1_ps(ldt(sc, sb + g * ss) * mult);
+                for (int64_t ge = i + G; i < ge; i += 16) {
+                    const __m128i raw = _mm_loadl_epi64((const __m128i*)(row + (i >> 1)));
+                    const __m128i lo_n = _mm_and_si128(raw, m0f);
+                    const __m128i hi_n = _mm_and_si128(_mm_srli_epi16(raw, 4), m0f);
+                    const __m128i idx16 = _mm_unpacklo_epi8(lo_n, hi_n);
+                    const __m256i idx0 = _mm256_cvtepu8_epi32(idx16);
+                    const __m256i idx1 = _mm256_cvtepu8_epi32(_mm_srli_si128(idx16, 8));
+                    const __m256 v0_lo = _mm256_permutevar8x32_ps(lut_lo, _mm256_and_si256(idx0, m7));
+                    const __m256 v0_hi = _mm256_permutevar8x32_ps(lut_hi, _mm256_and_si256(idx0, m7));
+                    const __m256 m0_hi = _mm256_castsi256_ps(_mm256_cmpgt_epi32(_mm256_and_si256(idx0, m8), z0));
+                    const __m256 v0 = _mm256_blendv_ps(v0_lo, v0_hi, m0_hi);
+                    _mm256_storeu_ps(s + i, _mm256_mul_ps(v0, sv));
+                    const __m256 v1_lo = _mm256_permutevar8x32_ps(lut_lo, _mm256_and_si256(idx1, m7));
+                    const __m256 v1_hi = _mm256_permutevar8x32_ps(lut_hi, _mm256_and_si256(idx1, m7));
+                    const __m256 m1_hi = _mm256_castsi256_ps(_mm256_cmpgt_epi32(_mm256_and_si256(idx1, m8), z0));
+                    const __m256 v1 = _mm256_blendv_ps(v1_lo, v1_hi, m1_hi);
+                    _mm256_storeu_ps(s + i + 8, _mm256_mul_ps(v1, sv));
+                }
             }
             out_row(x, xb, E, s);
             continue;

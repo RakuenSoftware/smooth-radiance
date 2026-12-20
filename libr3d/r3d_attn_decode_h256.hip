@@ -1330,7 +1330,7 @@ static inline int r3dh_decode_splits(const HaloArgs* a, int tile) {
                     ? a->window + a->q_len : a->max_ctx;
     const int tiles = (span + tile - 1) / tile;
     const int units = std::max(1, a->kv_heads * a->num_seqs);
-    const int raw   = 192 / units;
+    const int raw   = 288 / units;
     int s = 128;
     while (s > 16 && s > raw) s >>= 1;
     const int cap = tiles / 2;

@@ -109,6 +109,8 @@ void DraftController::step_time(int q_rows, double ms, int n_rows, double tokens
     cost_.sample(q_rows, ms);
     if (q_rows < 1 || !(ms > 0.0) || !std::isfinite(ms)) return;
     ++timed_;
+    const double busy_age_s = (double)timed_ * 0.02; /* ~20ms/step thermal horizon proxy */
+    if (q_rows == 1) thermal_cost_.observe(ms, busy_age_s);
     /* Depth 0's view of the drafting steps, per row class (draft.h). */
     if (n_rows < 1) return;
     const int c = cost_class(n_rows);
@@ -130,6 +132,7 @@ void DraftController::plain_time(int n_rows, double ms) {
     if (zero_run_ <= 1 + kPlainWarm) return;
     const int c = cost_class(n_rows);
     plain_.sample(n_rows, ms);
+    if (n_rows == 1) thermal_cost_.observe(ms, (double)(timed_ + cycles_) * 0.02);
     ++plain_n_[c];
     plain_at_[c] = cycles_;
 }
@@ -144,7 +147,14 @@ int64_t DraftController::cost_samples(int q_rows) const {
     return q_rows >= 1 ? cost_.samples(q_rows) : 0;
 }
 
-double DraftController::step_cost(int q_rows) const { return cost_.cost(q_rows); }
+double DraftController::step_cost(int q_rows) const {
+    const double c = cost_.cost(q_rows);
+    if (q_rows == 1 && !thermal_cost_.late_ms.empty()) {
+        const double th = thermal_cost_.estimate_ms((double)(timed_ + cycles_) * 0.02);
+        if (th > 0.0 && c > 0.0) return 0.5 * (c + th);
+    }
+    return c;
+}
 
 /* ------------------------------------------------------------------ one sequence */
 int DraftController::stop_of(const float* a) const {

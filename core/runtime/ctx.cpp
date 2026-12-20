@@ -37,6 +37,9 @@ int Ctx::init(const CtxDesc& d) {
     arch_step_ = d.arch_step;
     arch_pass_key_ = d.arch_pass_key;
     profiling_ = d.profile_ops;
+    route_tail_skip_rank_from_ = d.route_tail_skip_rank_from;
+    route_tail_skip_min_ratio_ = d.route_tail_skip_min_ratio;
+    route_tail_skip_renorm_    = d.route_tail_skip_renorm;
     /* A host gather's rows on the mapped tier are read ahead unless --row-prefetch off
      * (runtime/rowprefetch.h). The scratch is sized once, off the step path. */
     row_prefetch_on_ = d.row_prefetch;
@@ -410,6 +413,32 @@ int Ctx::bind_ops() {
                     ip.args.rank          = rank_;
                     ip.args.world_size    = world_size_;
                     ip.args.wgp_count     = wgp_count_;
+                    /* Forward --route-tail-skip* runtime parameters to MoE router ops. */
+                    const bool is_router_op =
+                        route_tail_skip_rank_from_ > 0 && route_tail_skip_min_ratio_ > 0.0 &&
+                        (oi.op == "router_topk" || oi.op == "router_topk_scatter" ||
+                         oi.op == "router_gemm_topk_scatter");
+                    if (is_router_op) {
+                        std::vector<RadParam>& v =
+                            gate_params_.emplace_back(ip.args.p, ip.args.p + ip.args.n_p);
+                        RadParam p_rf{};
+                        p_rf.key  = "route_tail_skip_rank_from";
+                        p_rf.kind = RAD_P_INT;
+                        p_rf.ival = route_tail_skip_rank_from_;
+                        v.push_back(p_rf);
+                        RadParam p_mr{};
+                        p_mr.key  = "route_tail_skip_min_ratio";
+                        p_mr.kind = RAD_P_F64;
+                        p_mr.dval = route_tail_skip_min_ratio_;
+                        v.push_back(p_mr);
+                        RadParam p_rn{};
+                        p_rn.key  = "route_tail_skip_renorm";
+                        p_rn.kind = RAD_P_INT;
+                        p_rn.ival = route_tail_skip_renorm_ ? 1 : 0;
+                        v.push_back(p_rn);
+                        ip.args.p   = v.data();
+                        ip.args.n_p = (int)v.size();
+                    }
                     /* A launch that ends its own link hold gets the hold word as an extra
                      * `link_gate` parameter after the geometry's. */
                     if (r.row->releases_link)
@@ -1550,6 +1579,21 @@ int Ctx::run_pass(const RadBatch* b) {
     scratch_cur_[0] = scratch_cur_[1] = 0;
     /* A pass the stager armed for is issued live: see runtime/stager.h. */
     if (!tape_on_ || staging_) { bump(pc_unkeyed_); arch_step_(this, b); return RAD_OK; }
+    /* Track power-of-two context bucket transitions across decode/verify passes (ContextBucketSite)
+     * so adjacent buckets with identical launch geometry skip redundant tape state churn. */
+    if (b->phase == RAD_PHASE_DECODE && b->max_ctx_len > 0) {
+        ctx_bucket_site_.ensure_bucket(
+            (int32_t)std::min<int64_t>(INT32_MAX, b->max_ctx_len),
+            [&](int bucket_idx) {
+                rad::graph_patch::OpGraphProfile p{};
+                p.bucket_cap = rad::graph_patch::kContextBuckets[bucket_idx];
+                p.num_splits = (int32_t)b->n_seq;
+                p.block_m    = (int32_t)b->max_q_len;
+                p.flags      = (uint32_t)b->n_spec;
+                return p;
+            },
+            [](const rad::graph_patch::OpGraphProfile&) {});
+    }
     const uint64_t key = pass_key(b);
     if (key == 0) { bump(pc_unkeyed_); arch_step_(this, b); return RAD_OK; }
     if (std::find(tape_refused_.begin(), tape_refused_.end(), key) != tape_refused_.end()) {

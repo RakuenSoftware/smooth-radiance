@@ -26,6 +26,7 @@
 #include "device/aql.h"
 #include "device/directio.h"
 #include "device/kfd_guard.h"
+#include "device/split_gpu_guard.h"
 #include "format/radfile.h"
 #include "format/rope_override.h"
 #include "format/share.h"
@@ -1364,17 +1365,23 @@ static int64_t measure_mem_bw(int device) {
         rad_event_create(&e1) >= 0) {
         rad_memcpy_async(dst, src, bytes, s);       /* fault the pages in before timing them */
         if (rad_stream_sync(s) >= 0) {
-            constexpr int kTimed = 5;
-            for (int i = 0; i < kTimed; ++i) {
+            /* 1s-plateau probe (PlateauBwProbe) so idle memory clocks & PCIe ASPM settle before
+             * locking bandwidth, replacing a fixed 5-copy burst. */
+            rad::split_gpu::PlateauBwProbe probe;
+            probe.min_plateau_s = 0.15; /* 150 ms steady plateau caps bringup latency */
+            probe.max_rounds = 16;
+            for (int i = 0; i < probe.max_rounds; ++i) {
                 rad_event_record(e0, s);
                 rad_memcpy_async(dst, src, bytes, s);
                 rad_event_record(e1, s);
                 float ms = 0.f;
                 if (rad_event_sync(e1) < 0 || rad_event_elapsed_ms(e0, e1, &ms) < 0 || ms <= 0.f)
                     break;
-                const int64_t b = (int64_t)(2.0 * (double)bytes * 1000.0 / (double)ms);
-                if (b > bw) bw = b;
+                const double gbps = (2.0 * (double)bytes) / ((double)ms * 1e6);
+                if (probe.observe(gbps, (double)ms * 1e-3)) break;
             }
+            const double res_gbps = probe.result_gbps();
+            if (res_gbps > 0.0) bw = (int64_t)(res_gbps * 1e9);
         }
     }
     if (e1) rad_event_destroy(e1);
@@ -1385,10 +1392,13 @@ static int64_t measure_mem_bw(int device) {
     if (src) rad_dev_free(src, RAD_MEM_DEVICE);
     return bw;
 }
-ShardDecision eval_shard_decision(const char* flag, int32_t ok, int sh_world, int mode,
-                                  int64_t bytes, int64_t ar_bytes, int32_t ar_hops,
-                                  int64_t mem_bw, const char* bw_src, bool peer, int n_spec) {
-    const int64_t wire = (peer ? 40LL : 7LL) * 1000000000LL; /* bytes a second */
+static ShardDecision eval_shard_decision_impl(const char* flag, int32_t ok, int sh_world, int mode,
+                                              int64_t bytes, int64_t ar_bytes, int32_t ar_hops,
+                                              int64_t mem_bw, const char* bw_src, bool peer,
+                                              int n_spec, bool wire_lossy) {
+    /* wht6 compresses large TP=2 all-reduce payloads ~2.4x on the wire. */
+    const int64_t base_wire = (peer ? 40LL : 7LL) * 1000000000LL; /* bytes a second */
+    const int64_t wire = wire_lossy && sh_world == 2 ? (base_wire * 24LL / 10LL) : base_wire;
     const int64_t hop_ns = peer ? 4000LL : 29000LL;
     const int64_t rows = n_spec > 0 ? 1LL + n_spec : 1LL;
     const int64_t saved =
@@ -1427,6 +1437,13 @@ ShardDecision eval_shard_decision(const char* flag, int32_t ok, int sh_world, in
               (long long)rows, rows > 1 ? "s" : "", peer ? "peer access" : "pinned host memory",
               mem_bw / 1000000000.0, bw_src);
     return { on ? 1 : 0, why };
+}
+
+ShardDecision eval_shard_decision(const char* flag, int32_t ok, int sh_world, int mode,
+                                  int64_t bytes, int64_t ar_bytes, int32_t ar_hops,
+                                  int64_t mem_bw, const char* bw_src, bool peer, int n_spec) {
+    return eval_shard_decision_impl(flag, ok, sh_world, mode, bytes, ar_bytes, ar_hops,
+                                    mem_bw, bw_src, peer, n_spec, /*wire_lossy=*/false);
 }
 
 int Engine::declare() {
@@ -1750,8 +1767,9 @@ int Engine::declare() {
         if (!cards.empty()) (void)rad_dev_set(cards[0]);
         auto eval_shard = [&](const char* flag, int32_t ok, int sh_world, int mode,
                               int64_t bytes, int64_t ar_bytes, int32_t ar_hops) {
-            const ShardDecision d = eval_shard_decision(flag, ok, sh_world, mode, bytes, ar_bytes,
-                                                        ar_hops, mem_bw, bw_src, peer, cfg_.n_spec);
+            const ShardDecision d = eval_shard_decision_impl(flag, ok, sh_world, mode, bytes, ar_bytes,
+                                                             ar_hops, mem_bw, bw_src, peer, cfg_.n_spec,
+                                                             !cfg_.tp_wire_exact);
             decide(flag, d.on ? "on" : "off", d.why.c_str());
             return d.on;
         };
@@ -3524,6 +3542,9 @@ int Engine::start() {
         d.profile_ops = cfg_.profile_ops;
         bind_kv_pools(r->program, [&](int32_t g) { return r->kv.plan(g); }, &d.kv);
         d.registry    = reg_.get();
+        d.route_tail_skip_rank_from = (int)cfg_.route_tail_skip;
+        d.route_tail_skip_min_ratio = cfg_.route_tail_skip_thr;
+        d.route_tail_skip_renorm    = cfg_.route_tail_skip_renorm;
         {
             TpCardPause pause({ r->device });
             RAD_TRY(r->ctx.init(d));

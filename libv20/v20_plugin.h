@@ -112,6 +112,12 @@ int     v20_rad_layout_moe_i8(const RadParam*, int, int, const RadEncoding*, con
                               const RadTensor*, int, RadLayout*);
 int64_t v20_rad_moe_gemm_bf16_scratch(const RadArgs*);
 int     v20_rad_moe_gemm_bf16(const RadArgs*, RadStream);
+int64_t v20_rad_moe_gemm_fp8a8_scratch(const RadArgs*);
+int     v20_rad_moe_gemm_fp8a8(const RadArgs*, RadStream);
+int64_t v20_rad_moe_gemm_w4a8_scratch(const RadArgs*);
+int     v20_rad_moe_gemm_w4a8(const RadArgs*, RadStream);
+int64_t v20_rad_moe_gemm_mxfp4a8_scratch(const RadArgs*);
+int     v20_rad_moe_gemm_mxfp4a8(const RadArgs*, RadStream);
 
 /* --- Shape hooks (v20_shapes.cpp) --- */
 int v20_shape_gemm_w4a8(const RadParam*, int, int, RadOpdDesc*);

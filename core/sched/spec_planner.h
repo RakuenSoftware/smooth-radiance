@@ -89,8 +89,9 @@ struct ThermalCostLearner {
 
     void observe(double elapsed_ms, double busy_age_s) {
         if (!(elapsed_ms > 0.0)) return;
-        if (busy_age_s <= fresh_cutoff_s) fresh_ms.push_back(elapsed_ms);
-        else                              late_ms.push_back(elapsed_ms);
+        auto& dst = (busy_age_s <= fresh_cutoff_s) ? fresh_ms : late_ms;
+        if (dst.size() >= 256) dst.erase(dst.begin());
+        dst.push_back(elapsed_ms);
     }
 
     static double trimmed_mean(std::vector<double> v) {

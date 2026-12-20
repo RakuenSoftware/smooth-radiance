@@ -286,6 +286,7 @@ public:
     /* Zero-probe speculative wake-up from ordinary-round target p_top1 (spec_p1_controller.h).
      * When paused at D=0, observing high ordinary-round p_top1 shifts acceptance log-odds and
      * signals instant wake-up without spending blind probe cycles. */
+    bool is_zero_paused() const { return zero_now(); }
     bool observe_ordinary_p1(float p_top1) {
         p1_tracker_.observe_ordinary_round(p_top1);
         const bool wake = p1_tracker_.predict_conditional_survival(0) >= 0.65f;

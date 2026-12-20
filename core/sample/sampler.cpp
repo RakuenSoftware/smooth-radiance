@@ -666,9 +666,11 @@ void Sampler::end_request(uint64_t req_id) {
     auto it = seqs_.find(req_id);
     if (it != seqs_.end()) {
         auto& reg = AnswerNowRegistry::instance();
-        if (!it->second.answer_now_key.empty()) reg.consume(it->second.answer_now_key);
-        if (!it->second.session_label.empty()) reg.consume(it->second.session_label);
-        reg.consume(std::to_string(req_id));
+        if (reg.has_pending()) {
+            if (!it->second.answer_now_key.empty()) reg.consume(it->second.answer_now_key);
+            if (!it->second.session_label.empty()) reg.consume(it->second.session_label);
+            reg.consume(std::to_string(req_id));
+        }
         seqs_.erase(it);
     }
 }
@@ -853,13 +855,16 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
                 st->session_label = r->session_label;
             if (track_think) {
                 auto& reg = AnswerNowRegistry::instance();
-                const std::string id_key = std::to_string(r->id);
-                if (st->think_aborted ||
-                    (!st->answer_now_key.empty() && reg.is_requested(st->answer_now_key)) ||
-                    (!st->session_label.empty() && reg.is_requested(st->session_label)) ||
-                    reg.is_requested(id_key)) {
-                    st->think_aborted = true;
+                if (st->think_aborted) {
                     force_abort_think = true;
+                } else if (reg.has_pending()) {
+                    const std::string id_key = std::to_string(r->id);
+                    if ((!st->answer_now_key.empty() && reg.is_requested(st->answer_now_key)) ||
+                        (!st->session_label.empty() && reg.is_requested(st->session_label)) ||
+                        reg.is_requested(id_key)) {
+                        st->think_aborted = true;
+                        force_abort_think = true;
+                    }
                 }
             }
         }
@@ -875,9 +880,11 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
             /* Once we have exited the reasoning block, consume any queued /v1/answer_now signal. */
             if (force_abort_think && !think.inside()) {
                 auto& reg = AnswerNowRegistry::instance();
-                if (!st->answer_now_key.empty()) reg.consume(st->answer_now_key);
-                if (!st->session_label.empty()) reg.consume(st->session_label);
-                reg.consume(std::to_string(r->id));
+                if (reg.has_pending()) {
+                    if (!st->answer_now_key.empty()) reg.consume(st->answer_now_key);
+                    if (!st->session_label.empty()) reg.consume(st->session_label);
+                    reg.consume(std::to_string(r->id));
+                }
                 st->think_aborted = false;
                 force_abort_think = false;
             }
@@ -946,13 +953,12 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
              * leaves the pick's token alone. */
             if (couple_) {
                 couple_stage_[row] = RadMtpCoupleState{};
-                const auto sit = seqs_.find(r->id);
                 /* A suffix or hybrid prompt-lookup chain (Request::draft_suffix / draft_ngram) was
                  * not drawn from the head's law: no row of it binds a state, so each is the
                  * target's plain draw. */
-                if (sit != seqs_.end() && !sp.greedy() && r->draft && !r->draft_suffix &&
-                    !r->draft_ngram && k + 1 < n_pos && k < sit->second.couple_n) {
-                    const RadMtpCoupleState& c = sit->second.couple[k];
+                if (st && !sp.greedy() && r->draft && !r->draft_suffix &&
+                    !r->draft_ngram && k + 1 < n_pos && k < st->couple_n) {
+                    const RadMtpCoupleState& c = st->couple[k];
                     /* Same request and seed, this row's round, position and proposed token
                      * (rad_mtp_couple_binds); anything else is a stale state from another step. */
                     if (rad_mtp_couple_binds(c, r->id, sp.seed, (uint64_t)n_out, k, r->draft[k],

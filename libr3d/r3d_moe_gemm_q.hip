@@ -117,6 +117,113 @@ __global__ __launch_bounds__(WV * kWave) R3D_WAVES(WV) void moe_q_e4m3_kernel(
     }
 }
 
+/* Parallel-expert grouped decode kernel for E4M3 MoE GEMM (T <= 256):
+ * Launches grid((N + 63) / 64, T) with 4 waves x 16 cols (64 cols/WG), grouping up to 4
+ * consecutive rows of the same expert per WG. Fills all 96 CUs at M=1 (256 WGs vs 16 WGs)
+ * and shares each expert weight fetch across up to 4 rows during speculative verify / batch. */
+template <int NCls, int ALU>
+__global__ __launch_bounds__(4 * kWave) R3D_WAVES(4) void moe_q_e4m3_dec_kernel(
+    const uint8_t* __restrict__ a, const float* __restrict__ a_scale,
+    const int32_t* __restrict__ sorted, const int32_t* __restrict__ off, MoeTabPack<NCls> tp,
+    uint16_t* __restrict__ y, int T, int N, int K, int a_ld, int as_ld, int y_ld,
+    int n_expert, int top_k, int a_sorted)
+{
+    constexpr int kGrp = 4;
+    __shared__ __align__(16) uint32_t s_a[kGrp * kPitch];
+    __shared__ __align__(16) uint16_t s_tbl[R3D_E4M3_TBL];
+    __shared__ int32_t s_tok[kGrp];
+
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t lane = tid & (kWave - 1);
+    const uint32_t wv   = tid / kWave;
+    const uint32_t r    = lane & 15;
+
+    if constexpr (!ALU) r3d_e4m3_f16_init(s_tbl, (int)tid, 4 * kWave);
+
+    const int m0 = (int)blockIdx.y;
+    const uint32_t nc = ((uint32_t)blockIdx.x * 4u + wv) * 16u + r;
+    if (m0 < off[0] || m0 >= T) return;
+
+    int lo = 0, hi = n_expert;
+    while (lo < hi) {
+        const int mid = (lo + hi) >> 1;
+        if (off[mid + 1] <= m0) lo = mid + 1;
+        else hi = mid;
+    }
+    if (lo >= n_expert || off[lo] > m0 || m0 >= off[lo + 1]) return;
+    const int e = lo;
+    const int e_start = off[e];
+    const int e_end   = off[e + 1] < T ? off[e + 1] : T;
+    if (((m0 - e_start) & (kGrp - 1)) != 0) return;
+
+    const int cnt = (e_end - m0) < kGrp ? (e_end - m0) : kGrp;
+    if (tid < (uint32_t)kGrp) {
+        const int mi = m0 + (int)tid;
+        if ((int)tid < cnt) {
+            const int s = sorted[mi];
+            s_tok[tid] = (s < 0) ? -1 : (a_sorted ? mi : s / top_k);
+        } else {
+            s_tok[tid] = -1;
+        }
+    }
+    group_barrier();
+
+    const int n_real = (int)(nc < (uint32_t)N ? nc : (uint32_t)N - 1);
+    const int cls  = e & (NCls - 1);
+    const int eidx = e >> (NCls == 4 ? 2 : 1);
+    const uint8_t* wrow = r3d_tab_at(tp.w[cls], eidx) + (size_t)n_real * tp.w[cls].ld;
+    const float* wsb = (const float*)r3d_tab_at(tp.s[cls], eidx);
+    const int ws_ld = tp.s[cls].ld;
+
+    float acc0 = 0.0f, acc1 = 0.0f;
+    const int row_id0 = (int)(lane >> 4);
+    const int row_id1 = 2 + (int)(lane >> 4);
+    const int tok0 = s_tok[row_id0];
+    const int tok1 = s_tok[row_id1];
+    const float* as0 = (tok0 >= 0) ? (a_scale + (size_t)tok0 * as_ld) : nullptr;
+    const float* as1 = (tok1 >= 0) ? (a_scale + (size_t)tok1 * as_ld) : nullptr;
+
+    for (int b = 0; b < K / kGroup; ++b) {
+        const int kt = b * kGroup;
+        const int srow = (int)(tid >> 5);
+        const int d    = (int)(tid & 31u);
+        const int rr   = (srow < cnt && s_tok[srow] >= 0) ? s_tok[srow] : 0;
+        s_a[(size_t)srow * kPitch + d] = *(const uint32_t*)(a + (size_t)rr * a_ld + kt + 4 * d);
+        group_barrier();
+
+        const uint32_t ar = (r < (uint32_t)kGrp) ? r : 0u;
+        const uint32_t* ap = s_a + (size_t)ar * kPitch;
+        v8float blk = v8float{ 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
+#pragma unroll
+        for (int k = 0; k < kGroup; k += 16) {
+            uint32_t ain[4], af[8], bin[4], bf[8];
+#pragma unroll
+            for (int g = 0; g < 4; ++g) ain[g] = ap[k / 4 + g];
+            r3d_e4m3x16_decode<ALU>(s_tbl, ain, af);
+            const r3d_u32x4 wq = *(const r3d_u32x4*)(wrow + kt + k);
+            bin[0] = wq.x; bin[1] = wq.y; bin[2] = wq.z; bin[3] = wq.w;
+            r3d_e4m3x16_decode<ALU>(s_tbl, bin, bf);
+            v16half fa, fb;
+#pragma unroll
+            for (int g = 0; g < 8; ++g) {
+                fa[2 * g]     = r3d_moe::h16(af[g] & 0xffffu);
+                fa[2 * g + 1] = r3d_moe::h16(af[g] >> 16);
+                fb[2 * g]     = r3d_moe::h16(bf[g] & 0xffffu);
+                fb[2 * g + 1] = r3d_moe::h16(bf[g] >> 16);
+            }
+            blk = wmma_f16(fa, fb, blk);
+        }
+        const float sw = wsb[(size_t)(n_real / kGroup) * ws_ld + b];
+        if (as0) acc0 += (blk[0] * as0[b]) * sw;
+        if (as1) acc1 += (blk[1] * as1[b]) * sw;
+        group_barrier();
+    }
+    if (nc < (uint32_t)N) {
+        if (row_id0 < cnt) y[(size_t)(m0 + row_id0) * y_ld + nc] = f32_to_bf16(acc0);
+        if (row_id1 < cnt) y[(size_t)(m0 + row_id1) * y_ld + nc] = f32_to_bf16(acc1);
+    }
+}
+
 int r3d_moe_gemm_q_dispatch(const RadArgs* a, RadStream s, int alu)
 {
     R3dMoeCall c;
@@ -136,12 +243,24 @@ int r3d_moe_gemm_q_dispatch(const RadArgs* a, RadStream s, int alu)
 
     const int a_ld = (int)c.a->stride[0], as_ld = (int)c.a_scale->stride[0];
     const int y_ld = (int)c.y->stride[0];
-    dim3 grid((unsigned)((c.N + 127) / 128), (unsigned)((c.T + 15) / 16)), blk(256);
     const uint8_t* pa = (const uint8_t*)r3d_p(c.a);
     const float* psa  = (const float*)r3d_p(c.a_scale);
     const int32_t* ps = (const int32_t*)r3d_p(c.sorted);
     const int32_t* po = (const int32_t*)r3d_p(c.off);
     uint16_t* py      = (uint16_t*)r3d_wp(c.y);
+    if (c.T <= 256) {
+        dim3 dgrid((unsigned)((c.N + 63) / 64), (unsigned)c.T), dblk(4 * kWave);
+        if (alu)
+            moe_q_e4m3_dec_kernel<2, 1><<<dgrid, dblk, 0, (hipStream_t)s>>>(
+                pa, psa, ps, po, tp, py, (int)c.T, (int)c.N, (int)c.K, a_ld, as_ld, y_ld,
+                (int)c.n_expert, (int)c.top_k, c.a_sorted);
+        else
+            moe_q_e4m3_dec_kernel<2, 0><<<dgrid, dblk, 0, (hipStream_t)s>>>(
+                pa, psa, ps, po, tp, py, (int)c.T, (int)c.N, (int)c.K, a_ld, as_ld, y_ld,
+                (int)c.n_expert, (int)c.top_k, c.a_sorted);
+        return hipGetLastError() == hipSuccess ? RAD_OK : R3D_NO(RAD_E_DEVICE);
+    }
+    dim3 grid((unsigned)((c.N + 127) / 128), (unsigned)((c.T + 15) / 16)), blk(256);
     if (alu)
         moe_q_e4m3_kernel<2, 1, 16, 8><<<grid, blk, 0, (hipStream_t)s>>>(
             pa, psa, ps, po, tp, py, (int)c.T, (int)c.N, (int)c.K, a_ld, as_ld, y_ld,
@@ -156,6 +275,11 @@ int r3d_moe_gemm_q_dispatch(const RadArgs* a, RadStream s, int alu)
 }  // namespace
 
 extern "C" {
+
+int r3d_moe_gemm_q_dec_entry(const RadArgs* a, RadStream s)
+{
+    return r3d_moe_gemm_q_dispatch(a, s, 0);
+}
 
 int r3d_rad_moe_gemm_q(const RadArgs* a, RadStream s)
 {
@@ -240,6 +364,13 @@ int r3d_rad_moe_gemm_q_mod4(const RadArgs* a, RadStream s)
 
     const int mrows = (int)r3d_geti_or(a, "mrows", 16);
     const int wv    = (int)r3d_geti_or(a, "wv", 8);
+    if (T <= 256) {
+        dim3 dgrid((unsigned)((N + 63) / 64), (unsigned)T), dblk(4 * kWave);
+        moe_q_e4m3_dec_kernel<4, 0><<<dgrid, dblk, 0, (hipStream_t)s>>>(
+            pa, psa, ps, po, tp, py, (int)T, (int)N, (int)K, a_ld, as_ld, y_ld,
+            (int)n_expert, (int)top_k, a_sorted);
+        return hipGetLastError() == hipSuccess ? RAD_OK : R3D_NO(RAD_E_DEVICE);
+    }
     const int ctile = wv * 16;
     dim3 grid((unsigned)((N + ctile - 1) / ctile), (unsigned)((T + mrows - 1) / mrows));
     dim3 blk(wv * kWave);

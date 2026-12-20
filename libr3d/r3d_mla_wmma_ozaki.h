@@ -15,6 +15,9 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#if defined(__CUDACC__)
+#  include <cuda_fp16.h>
+#endif
 
 namespace rad::mla_ozaki {
 
@@ -33,7 +36,10 @@ static constexpr float kInvLoScale = 1.0f / 2048.0f;
 #endif
 
 RAD_OZ_HD uint16_t f32_to_f16(float x) {
-#if defined(__HIP_DEVICE_COMPILE__) || defined(__CUDA_ARCH__)
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__)
+    const _Float16 h = static_cast<_Float16>(x);
+    return __builtin_bit_cast(uint16_t, h);
+#elif defined(__CUDA_ARCH__)
     return __half_as_ushort(__float2half(x));
 #else
     uint32_t u;
@@ -65,7 +71,9 @@ RAD_OZ_HD uint16_t f32_to_f16(float x) {
 }
 
 RAD_OZ_HD float f16_to_f32(uint16_t h) {
-#if defined(__HIP_DEVICE_COMPILE__) || defined(__CUDA_ARCH__)
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__)
+    return static_cast<float>(__builtin_bit_cast(_Float16, h));
+#elif defined(__CUDA_ARCH__)
     return __half2float(__ushort_as_half(h));
 #else
     const uint32_t s = (uint32_t)(h & 0x8000u) << 16;
@@ -115,6 +123,9 @@ RAD_OZ_HD float dot_3pass_ref(const uint16_t* a_hi, const uint16_t* a_lo,
 
 /* Device-side RDNA3/4 FP16 16x16x16 3-pass WMMA helper (compiles on gfx11* and gfx12*). */
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__) && (defined(__GFX11__) || defined(__GFX12__))
+__device__ __forceinline__ _Float16 u16_to_f16(uint16_t h) {
+    return __builtin_bit_cast(_Float16, h);
+}
 #if defined(__GFX12__)
 typedef _Float16 OzakiFrag __attribute__((ext_vector_type(8)));
 #else

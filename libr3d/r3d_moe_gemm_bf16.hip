@@ -289,10 +289,10 @@ R3D_MBE_BODY
 #undef MBE_KNAME MBE_MR MBE_VGPR MBE_ACC
 #undef R3D_MBE_BODY
 
-/* Decode / small-batch path (T <= 512, acc == 0): one 4-wave workgroup per (64-col tile, sorted row)
- * instead of MR=64 blocks that serialise up to 64 distinct experts inside a few workgroups (e.g. at
- * Concurrency 4 M=28 -> T=224, MR=64 launched only 4 blocks in Y). Zero LDS, zero barriers, exact
- * same 64-K-tile (4 x 16-wide) wmma_bf16 accumulation order -> bit-for-bit identical. */
+/* Parallel-expert grouped decode / verify path (T <= 512, acc == 0):
+ * One 4-wave workgroup per (64-col tile, up to 4 consecutive rows of the same expert).
+ * At M=1 fills all 96 CUs; at M=4..16 verify/batch reads each expert's weights ONCE for up to 4
+ * rows and computes all 4 rows in one wmma_bf16 call (blk[0] lanes 0..15 / 16..31, blk[1] lanes 0..15 / 16..31). */
 template <class CH>
 __global__ __launch_bounds__(4 * kWave) R3D_WAVES(4) void moe_bf16_dec_kernel(
     const uint16_t* __restrict__ a,
@@ -301,56 +301,90 @@ __global__ __launch_bounds__(4 * kWave) R3D_WAVES(4) void moe_bf16_dec_kernel(
     int n_expert, int top_k, int a_sorted)
 {
     if (CH::on) r3dh_chain_wait();
+    constexpr int kGrp = 4;
+    constexpr int kAP  = kKT / 2 + 1; /* 32 dwords + 1 bank-free padding */
+    __shared__ __align__(16) uint32_t s_a[kGrp * kAP];
+    __shared__ int32_t s_tok[kGrp];
+
     const uint32_t tid  = threadIdx.x;
     const uint32_t lane = tid & (kWave - 1);
     const uint32_t wv   = tid / kWave;
     const uint32_t r    = lane & 15;
 
-    const int m = (int)blockIdx.y;
+    const int m0 = (int)blockIdx.y;
     const uint32_t nc = ((uint32_t)blockIdx.x * 4u + wv) * 16u + r;
 
-    if (m >= off[0]) {
-        const int s = sorted[m];
-        const int tok = (s < 0) ? -1 : (a_sorted ? m : s / top_k);
+    if (m0 >= off[0] && m0 < T) {
         int e = -1;
         int lo = 0, hi = n_expert;
         while (lo < hi) {
             const int mid = (lo + hi) >> 1;
-            if (off[mid + 1] <= m) lo = mid + 1;
+            if (off[mid + 1] <= m0) lo = mid + 1;
             else hi = mid;
         }
-        if (lo < n_expert && off[lo] <= m && m < off[lo + 1]) e = lo;
+        if (lo < n_expert && off[lo] <= m0 && m0 < off[lo + 1]) e = lo;
 
-        float acc = 0.0f;
         if (e >= 0) {
-            const int n_real = (int)(nc < (uint32_t)N ? nc : (uint32_t)N - 1);
-            const uint16_t* wrow = (const uint16_t*)r3d_tab_at(tw, e) + (size_t)n_real * tw.ld;
-            const int rr = (tok < 0) ? 0 : tok;
-            const uint16_t* arow = a + (size_t)rr * a_ld;
-
-            for (int kt = 0; kt < K; kt += kKT) {
-                v8float blk = v8float{ 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
-#pragma unroll
-                for (int k = 0; k < kKT; k += 16) {
-                    const r3d_u32x4 aq0 = *(const r3d_u32x4*)(arow + kt + k);
-                    const r3d_u32x4 aq1 = *(const r3d_u32x4*)(arow + kt + k + 8);
-                    const r3d_u32x4 wq0 = *(const r3d_u32x4*)(wrow + kt + k);
-                    const r3d_u32x4 wq1 = *(const r3d_u32x4*)(wrow + kt + k + 8);
-                    const uint32_t adw[8] = { aq0.x, aq0.y, aq0.z, aq0.w, aq1.x, aq1.y, aq1.z, aq1.w };
-                    const uint32_t wdw[8] = { wq0.x, wq0.y, wq0.z, wq0.w, wq1.x, wq1.y, wq1.z, wq1.w };
-                    v16short fa, fb;
-#pragma unroll
-                    for (int g = 0; g < 8; ++g) {
-                        fa[2 * g] = (short)(adw[g] & 0xffffu); fa[2 * g + 1] = (short)(adw[g] >> 16);
-                        fb[2 * g] = (short)(wdw[g] & 0xffffu); fb[2 * g + 1] = (short)(wdw[g] >> 16);
+            const int e_start = off[e];
+            const int e_end   = off[e + 1] < T ? off[e + 1] : T;
+            if (((m0 - e_start) & (kGrp - 1)) == 0) {
+                const int cnt = (e_end - m0) < kGrp ? (e_end - m0) : kGrp;
+                if (tid < (uint32_t)kGrp) {
+                    const int mi = m0 + (int)tid;
+                    if ((int)tid < cnt) {
+                        const int s = sorted[mi];
+                        s_tok[tid] = (s < 0) ? -1 : (a_sorted ? mi : s / top_k);
+                    } else {
+                        s_tok[tid] = -1;
                     }
-                    blk = wmma_bf16(fa, fb, blk);
                 }
-                acc += blk[0];
+                group_barrier();
+
+                const int n_real = (int)(nc < (uint32_t)N ? nc : (uint32_t)N - 1);
+                const uint16_t* wrow = (const uint16_t*)r3d_tab_at(tw, e) + (size_t)n_real * tw.ld;
+                const int row_id0 = (int)(lane >> 4);
+                const int row_id1 = 2 + (int)(lane >> 4);
+                const bool ok0 = row_id0 < cnt && s_tok[row_id0] >= 0;
+                const bool ok1 = row_id1 < cnt && s_tok[row_id1] >= 0;
+                float acc0 = 0.0f, acc1 = 0.0f;
+
+                for (int kt = 0; kt < K; kt += kKT) {
+                    /* Stage 4 rows x 32 dwords = 128 dwords = 1 dword per thread! */
+                    const int srow = (int)(tid >> 5);
+                    const int d    = (int)(tid & 31u);
+                    const int rr   = (srow < cnt && s_tok[srow] >= 0) ? s_tok[srow] : 0;
+                    s_a[(size_t)srow * kAP + d] = *(const uint32_t*)(a + (size_t)rr * a_ld + kt + 2 * d);
+                    group_barrier();
+
+                    const uint32_t ar = (r < (uint32_t)kGrp) ? r : 0u;
+                    const uint32_t* ap = s_a + (size_t)ar * kAP;
+                    v8float blk = v8float{ 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
+#pragma unroll
+                    for (int k = 0; k < kKT; k += 16) {
+                        const r3d_u32x4 aq0 = *(const r3d_u32x4*)(ap + k / 2);
+                        const r3d_u32x4 aq1 = *(const r3d_u32x4*)(ap + k / 2 + 4);
+                        const r3d_u32x4 wq0 = *(const r3d_u32x4*)(wrow + kt + k);
+                        const r3d_u32x4 wq1 = *(const r3d_u32x4*)(wrow + kt + k + 8);
+                        const uint32_t adw[8] = { aq0.x, aq0.y, aq0.z, aq0.w, aq1.x, aq1.y, aq1.z, aq1.w };
+                        const uint32_t wdw[8] = { wq0.x, wq0.y, wq0.z, wq0.w, wq1.x, wq1.y, wq1.z, wq1.w };
+                        v16short fa, fb;
+#pragma unroll
+                        for (int g = 0; g < 8; ++g) {
+                            fa[2 * g] = (short)(adw[g] & 0xffffu); fa[2 * g + 1] = (short)(adw[g] >> 16);
+                            fb[2 * g] = (short)(wdw[g] & 0xffffu); fb[2 * g + 1] = (short)(wdw[g] >> 16);
+                        }
+                        blk = wmma_bf16(fa, fb, blk);
+                    }
+                    if (ok0) acc0 += blk[0];
+                    if (ok1) acc1 += blk[1];
+                    group_barrier();
+                }
+                if (nc < (uint32_t)N) {
+                    if (row_id0 < cnt) y[(size_t)(m0 + row_id0) * y_ld + nc] = f32_to_bf16(acc0);
+                    if (row_id1 < cnt) y[(size_t)(m0 + row_id1) * y_ld + nc] = f32_to_bf16(acc1);
+                }
             }
         }
-        if (lane < 16 && nc < (uint32_t)N)
-            y[(size_t)m * y_ld + nc] = f32_to_bf16(acc);
     }
     if (CH::on) r3dh_chain_done();
 }

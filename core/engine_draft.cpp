@@ -706,19 +706,18 @@ int Engine::issue_serial_drafter(int step, StepOut& so) {
      * mid-prompt sequence has hidden states the head needs but no token to propose from). */
     const int n = sched_.serial_begin(&rounds, serial_row_.data(), (int)serial_row_.size());
     if (rounds <= 0) return RAD_OK;
-    /* Neural-drafter skip rule (suffix_sticky.h): if every drafting sequence already has a
-     * high-confidence >=8-token suffix match and no history pass is pending, skip GPU drafting. */
+    /* Neural-drafter skip rule (suffix_sticky.h): single-lock check across all drafting rows.
+     * If no history rows are owed, skip the entire drafter; if history pass 0 is still needed for
+     * another mid-prompt sequence, cap to 1 round so history stays intact while skipping rounds 2..K. */
     if (!history_only && n > 0) {
-        bool all_skip = true;
-        for (int i = 0; i < n; ++i) {
-            if (!sched_.should_skip_neural_draft(serial_row_[(size_t)i].seq)) {
-                all_skip = false;
-                break;
+        std::vector<uint64_t> dids((size_t)n);
+        for (int i = 0; i < n; ++i) dids[(size_t)i] = serial_row_[(size_t)i].seq;
+        if (sched_.all_skip_neural_draft(dids.data(), n)) {
+            if (!sched_.serial_has_history()) {
+                sched_.serial_end(0);
+                return RAD_OK;
             }
-        }
-        if (all_skip) {
-            sched_.serial_end(0);
-            return RAD_OK;
+            if (rounds > 1) rounds = 1;
         }
     }
     serial_rounds_ = rounds;
@@ -1227,6 +1226,14 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
         RAD_TRY(ss);
     }
     if (n <= 0) return RAD_OK;
+    /* Neural-drafter skip rule for DFlash2 / block drafters: after context & checkpoints have
+     * been updated above, skip the GPU query forward pass when every drafting sequence already
+     * has a high-confidence >=8-token suffix match. */
+    {
+        std::vector<uint64_t> dids((size_t)n);
+        for (int i = 0; i < n; ++i) dids[(size_t)i] = block_row_[(size_t)i].seq;
+        if (sched_.all_skip_neural_draft(dids.data(), n)) return RAD_OK;
+    }
     const RadBatch* qb = sched_.block_query(step);
     if (!qb) return RAD_OK;
     /* --draft-coupling: stage draws only once a query batch will actually run. */

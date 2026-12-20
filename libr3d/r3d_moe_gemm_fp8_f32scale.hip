@@ -245,6 +245,9 @@ R3D_MFS_BODY
 
 }  // namespace
 
+/* Forward declaration for the parallel-expert grouped decode entry in r3d_moe_gemm_q.hip. */
+extern "C" int r3d_moe_gemm_q_dec_entry(const RadArgs* a, RadStream s);
+
 /* The RadArgs dispatch, moe_gemm_q's arm 2 (r3d_moe_gemm_q.hip): the contract's operands
  * (r3d_moe_tab.h) at fp8a8f32, the tune's register budget and accumulator. */
 extern "C" int r3d_moe_gemm_fp8_f32scale_run(const RadArgs* a, RadStream s, int vgpr, int acc)
@@ -267,6 +270,11 @@ extern "C" int r3d_moe_gemm_fp8_f32scale_run(const RadArgs* a, RadStream s, int 
     const int32_t* ps = (const int32_t*)r3d_p(c.sorted);
     const int32_t* po = (const int32_t*)r3d_p(c.off);
     uint16_t* py = (uint16_t*)r3d_wp(c.y);
+    /* For decode/verify heights (T <= 256), forward to the parallel-expert grouped decode kernel
+     * in r3d_moe_gemm_q.hip (64 cols/WG, up to 4 rows/expert/WG) so M=1 saturates all 96 CUs. */
+    if (T <= 256) {
+        return r3d_moe_gemm_q_dec_entry(a, s);
+    }
     const dim3 grid((N + kNBlock - 1) / kNBlock, (T + 16 - 1) / 16), block(kThreads);
 #define R3D_MFS_LAUNCH(KERN)                                                                  \
     R3D_KLAUNCH(KERN, grid, block, (hipStream_t)s, pa, pas, ps, po, tw, py, T, N, K, a_ld,    \

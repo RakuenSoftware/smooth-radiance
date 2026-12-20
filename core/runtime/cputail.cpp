@@ -131,6 +131,60 @@ void fwht128(float* v) {
             }
 }
 
+/* Vectorized AVX2 128-element FWHT + amax + int8 quantization in one register-friendly pass. */
+__attribute__((target("avx2,fma"))) void fwht128_quant_avx2(float* v, int8_t* q, float* out_sc) {
+    /* h = 1, 2, 4 inside 8-float YMM lanes (exact (a+b, a-b) butterfly). */
+    for (int i = 0; i < 128; i += 8) {
+        __m256 x = _mm256_loadu_ps(v + i);
+        /* h = 1: pairs (0,1), (2,3), (4,5), (6,7) */
+        __m256 a1 = _mm256_moveldup_ps(x); /* [x0,x0,x2,x2,x4,x4,x6,x6] */
+        __m256 b1 = _mm256_movehdup_ps(x); /* [x1,x1,x3,x3,x5,x5,x7,x7] */
+        x = _mm256_blend_ps(_mm256_add_ps(a1, b1), _mm256_sub_ps(a1, b1), 0xAA);
+        /* h = 2: pairs (0..1, 2..3) and (4..5, 6..7) */
+        __m256 a2 = _mm256_shuffle_ps(x, x, 0x44); /* [0,1,0,1 | 4,5,4,5] */
+        __m256 b2 = _mm256_shuffle_ps(x, x, 0xEE); /* [2,3,2,3 | 6,7,6,7] */
+        x = _mm256_blend_ps(_mm256_add_ps(a2, b2), _mm256_sub_ps(a2, b2), 0xCC);
+        /* h = 4: low 128 vs high 128 */
+        __m128 lo = _mm256_castps256_ps128(x);
+        __m128 hi = _mm256_extractf128_ps(x, 1);
+        x = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_add_ps(lo, hi)), _mm_sub_ps(lo, hi), 1);
+        _mm256_storeu_ps(v + i, x);
+    }
+    /* h = 8, 16, 32, 64 across 8-float YMM blocks. */
+    for (int h = 8; h < 128; h <<= 1) {
+        for (int i = 0; i < 128; i += 2 * h) {
+            for (int j = i; j < i + h; j += 8) {
+                __m256 a = _mm256_loadu_ps(v + j);
+                __m256 b = _mm256_loadu_ps(v + j + h);
+                _mm256_storeu_ps(v + j,     _mm256_add_ps(a, b));
+                _mm256_storeu_ps(v + j + h, _mm256_sub_ps(a, b));
+            }
+        }
+    }
+    /* Vectorized amax over 128 floats. */
+    const __m256 sign_mask = _mm256_set1_ps(-0.0f);
+    __m256 vmax = _mm256_setzero_ps();
+    for (int i = 0; i < 128; i += 8)
+        vmax = _mm256_max_ps(vmax, _mm256_andnot_ps(sign_mask, _mm256_loadu_ps(v + i)));
+    __m128 m4 = _mm_max_ps(_mm256_castps256_ps128(vmax), _mm256_extractf128_ps(vmax, 1));
+    m4 = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
+    m4 = _mm_max_ss(m4, _mm_shuffle_ps(m4, m4, 1));
+    const float amax = _mm_cvtss_f32(m4);
+    const float sc = amax > 0.f ? amax * (1.0f / 127.0f) : 1.0f;
+    *out_sc = sc;
+    const __m256 vinv = _mm256_set1_ps(1.0f / sc);
+    const __m256 vhi  = _mm256_set1_ps(127.0f);
+    const __m256 vlo  = _mm256_set1_ps(-127.0f);
+    for (int i = 0; i < 128; i += 8) {
+        __m256 c = _mm256_mul_ps(_mm256_loadu_ps(v + i), vinv);
+        c = _mm256_min_ps(vhi, _mm256_max_ps(vlo, c));
+        __m256i ci = _mm256_cvtps_epi32(_mm256_round_ps(c, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+        alignas(32) int32_t tmp[8];
+        _mm256_store_si256((__m256i*)tmp, ci);
+        for (int k = 0; k < 8; ++k) q[i + k] = (int8_t)tmp[k];
+    }
+}
+
 /* Signed activation codes and per-lane 128*sum(a) bias for each 128-element block (n % 128 == 0).
  * Biasing weights to unsigned (w ^ 0x80) and subtracting this per-lane bias avoids int8_t(-128)
  * negation overflow when a < 0 and w == -128 (clamp=full). */
@@ -727,14 +781,7 @@ void ct_worker(CtState& x, int id) {
         }
     }
     uint32_t last = 0;
-    uint64_t epoch = 0;
-    const int n_thr = x.nthr;
     const int isa = ct_isa();
-    auto barrier = [&] {
-        const uint64_t target = (++epoch) * (uint64_t)n_thr;
-        x.bar.fetch_add(1, std::memory_order_acq_rel);
-        while (x.bar.load(std::memory_order_acquire) < target) _mm_pause();
-    };
     auto wake_helpers_stop = [&] {
         x.go_stop.store(true, std::memory_order_release);
         x.go.fetch_add(1, std::memory_order_seq_cst);
@@ -768,11 +815,11 @@ void ct_worker(CtState& x, int id) {
                 }
             };
             if (x.last_expert_hint != 0 && x.last_expert_hint_bytes > 0 && load_seq() == last) {
-                /* Zen-5 safe volatile prefetch of next expert's weights while waiting on mailbox. */
-                std::atomic<uint32_t> ready_probe{ 0 };
-                (void)ct_prefetch_until_ready(reinterpret_cast<const void*>(x.last_expert_hint),
-                                              std::min<size_t>(x.last_expert_hint_bytes, 65536u),
-                                              ready_probe, 1u);
+                /* Zen-5 safe volatile prefetch of next expert's weights while waiting on mailbox;
+                 * polls live `b->seq != last` every 4 KiB so arrival aborts immediately. */
+                (void)ct_prefetch_until_seq(reinterpret_cast<const void*>(x.last_expert_hint),
+                                            std::min<size_t>(x.last_expert_hint_bytes, 65536u),
+                                            &b->seq, last);
                 x.last_expert_hint = 0;
             }
             if (!ct_wait(&b->seq, [&] { return load_seq() != last; }, idle, x.stop)) {
@@ -840,7 +887,10 @@ void ct_worker(CtState& x, int id) {
                 }
             }
             x.n_items[0] = ia; x.n_items[1] = ti; x.n_items[2] = ic;
-            for (int p = 0; p < 3; ++p) x.base[p] = x.items[p].load(std::memory_order_relaxed);
+            for (int p = 0; p < 3; ++p) x.base[p] = x.items[p].v.load(std::memory_order_relaxed);
+            /* Apply online ABBA hybrid P+E worker count for this layer (CtHybridTuner). */
+            x.active_nthr = std::clamp(x.hybrid_tuner.active_workers(), 1, x.nthr);
+            x.bar_base = x.bar.load(std::memory_order_relaxed);
             /* The test hook: one late answer, which the merge must survive. */
             if (x.stall_layer >= 0 && !x.stalled && x.rank == 0 && x.layer == x.stall_layer &&
                 x.n_layers >= x.stall_after) {
@@ -869,6 +919,15 @@ void ct_worker(CtState& x, int id) {
             seq = x.go.load(std::memory_order_acquire);
         }
         last = seq;
+        const int n_thr = x.active_nthr;
+        /* Helpers beyond the ABBA-chosen active worker count stay parked until the next layer. */
+        if (id >= n_thr) continue;
+        uint64_t bar_cur = x.bar_base;
+        auto barrier = [&] {
+            bar_cur += (uint64_t)n_thr;
+            x.bar.fetch_add(1, std::memory_order_acq_rel);
+            while (x.bar.load(std::memory_order_acquire) < bar_cur) _mm_pause();
+        };
         const int64_t wmax = x.wmax;
         const int n_embd = x.n_embd;
         const int ash = x.a_group == 256 ? 1 : 0;
@@ -1041,7 +1100,7 @@ void ct_worker(CtState& x, int id) {
         } else {
         /* Phase A: gate_up, items of kGuChunk weight rows of one job. */
         for (;;) {
-            const int64_t k = (int64_t)(x.items[0].fetch_add(1, std::memory_order_relaxed) - x.base[0]);
+            const int64_t k = (int64_t)(x.items[0].v.fetch_add(1, std::memory_order_relaxed) - x.base[0]);
             if (k >= x.n_items[0]) break;
             int j = 0;
             while (j + 1 < x.n_jobs && x.item0[0][j + 1] <= k) ++j;
@@ -1075,7 +1134,7 @@ void ct_worker(CtState& x, int id) {
 
         /* Phase B: per tail row, silu(gate) * up, the rotation and the int8 quantiser. */
         for (;;) {
-            const int64_t ti = (int64_t)(x.items[1].fetch_add(1, std::memory_order_relaxed) - x.base[1]);
+            const int64_t ti = (int64_t)(x.items[1].v.fetch_add(1, std::memory_order_relaxed) - x.base[1]);
             if (ti >= x.n_items[1]) break;
             const int64_t fc = x.wq[x.jobs[x.ti_job[ti]].cls & 1];
             const float* g = x.gbuf.data() + (size_t)ti * (2 * kCtMaxFf);
@@ -1086,17 +1145,22 @@ void ct_worker(CtState& x, int id) {
             }
             int8_t q[kCtMaxFf];
             for (int64_t b0 = 0; b0 < fc; b0 += 128) {
-                fwht128(v + b0);
-                float amax = 0.f;
-                for (int i = 0; i < 128; ++i) amax = std::max(amax, std::fabs(v[b0 + i]));
-                const float sc = amax > 0.f ? amax * (1.0f / 127.0f) : 1.0f;
-                const float inv = 1.0f / sc;
-                for (int i = 0; i < 128; ++i) {
-                    float c = v[b0 + i] * inv;
-                    c = c > 127.f ? 127.f : (c < -127.f ? -127.f : c);
-                    q[b0 + i] = (int8_t)std::nearbyint(c);
+                if (isa >= 1) {
+                    fwht128_quant_avx2(v + b0, q + b0,
+                                       &x.q_sc[(size_t)ti * (kCtMaxFf / 128) + b0 / 128]);
+                } else {
+                    fwht128(v + b0);
+                    float amax = 0.f;
+                    for (int i = 0; i < 128; ++i) amax = std::max(amax, std::fabs(v[b0 + i]));
+                    const float sc = amax > 0.f ? amax * (1.0f / 127.0f) : 1.0f;
+                    const float inv = 1.0f / sc;
+                    for (int i = 0; i < 128; ++i) {
+                        float c = v[b0 + i] * inv;
+                        c = c > 127.f ? 127.f : (c < -127.f ? -127.f : c);
+                        q[b0 + i] = (int8_t)std::nearbyint(c);
+                    }
+                    x.q_sc[(size_t)ti * (kCtMaxFf / 128) + b0 / 128] = sc;
                 }
-                x.q_sc[(size_t)ti * (kCtMaxFf / 128) + b0 / 128] = sc;
             }
             prep_sel(isa, q, (int)fc, x.q_q.data() + (size_t)ti * kCtMaxFf,
                      x.q_bias.data() + (size_t)ti * (kCtMaxFf / 8));
@@ -1105,7 +1169,7 @@ void ct_worker(CtState& x, int id) {
 
         /* Phase C: down, items of kDnChunk weight rows of one job, bf16 rows into the plane. */
         for (;;) {
-            const int64_t k = (int64_t)(x.items[2].fetch_add(1, std::memory_order_relaxed) - x.base[2]);
+            const int64_t k = (int64_t)(x.items[2].v.fetch_add(1, std::memory_order_relaxed) - x.base[2]);
             if (k >= x.n_items[2]) break;
             int j = 0;
             while (j + 1 < x.n_jobs && x.item0[2][j + 1] <= k) ++j;
@@ -1172,10 +1236,14 @@ void ct_worker(CtState& x, int id) {
             if (x.dynamic_split && x.done) {
                 const int reg = ct_regime_for_rows(x.rows);
                 /* Per-format PCIe share cap (Strata NVFP4.md:64-70): 4-bit FP4 blobs are ~1.8x
-                 * larger than 2-bit packs, so cap share to 0.25 unless overridden. */
+                 * larger than 2-bit packs, so cap share to 0.25 unless overridden. Use measured
+                 * CPU-tail bandwidth when available instead of a hardcoded 24 GB/s constant. */
                 if (x.kind == kCtKindMxFp4Relu2 && x.n_layers == 1 &&
                     !std::getenv("RADIANCE_CPU_TAIL_SHARE_MAX")) {
-                    x.split.configure_bw(24.0, 0.25, true,
+                    const double meas_gbps = x.busy_us > 0.0
+                        ? std::clamp((double)x.bytes_tot / (x.busy_us * 1e3), 8.0, 128.0)
+                        : 24.0;
+                    x.split.configure_bw(meas_gbps, 0.25, true,
                                          env_int("RADIANCE_CPU_TAIL_FAST_LINK", 0) != 0);
                 }
                 const uint32_t q16 = x.split.observe_bw(reg, layer_bytes, layer_us);

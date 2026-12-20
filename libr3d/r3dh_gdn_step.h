@@ -495,6 +495,11 @@ __device__ __forceinline__ void ru_update_body(RU_PARAMS)
   }
 
   if (ANC) {
+    /* Folded SSM decay replay (kernelcommon/rad_replay_ssm_fold.h): defer per-step h[j] *= eg
+     * rescales into a running scalar `scale` so accepted tokens run as pure FMA outer products
+     * and rescale the 64-float state row ONCE at the end (flushing only if scale < 1e-12). */
+    float scale = 1.0f;
+    float inv_scale = 1.0f;
     for (int t = 0; t < nacc; ++t) {
       const ST* f = fr + (size_t)t * RU_FSTR;
       float kk[RU_HK];
@@ -503,13 +508,26 @@ __device__ __forceinline__ void ru_update_body(RU_PARAMS)
       const float vv = (float)f[4 * RU_K + row];
       const float eg = __expf((float)f[4 * RU_K + RU_V + 2 * grp]);
       const float bt = (float)f[4 * RU_K + RU_V + 2 * grp + 1];
+      scale *= eg;
+      if (scale < 1e-12f) {
+#pragma unroll
+        for (int j = 0; j < RU_HK; ++j) h[j] *= scale;
+        scale = 1.0f;
+        inv_scale = 1.0f;
+      } else {
+        inv_scale = 1.0f / scale;
+      }
       float dot = 0.0f;
 #pragma unroll
-      for (int j = 0; j < RU_HK; ++j) { h[j] *= eg; dot += h[j] * kk[j]; }
-      dot += ru_shfl_xor(dot, 1);          // one lane exchange
-      const float u = (vv - dot) * bt;
+      for (int j = 0; j < RU_HK; ++j) dot += h[j] * kk[j];
+      dot = (dot + ru_shfl_xor(dot, 1)) * scale;   // one lane exchange + scalar scale
+      const float u_scaled = (vv - dot) * bt * inv_scale;
 #pragma unroll
-      for (int j = 0; j < RU_HK; ++j) h[j] += u * kk[j];
+      for (int j = 0; j < RU_HK; ++j) h[j] += u_scaled * kk[j];
+    }
+    if (scale != 1.0f) {
+#pragma unroll
+      for (int j = 0; j < RU_HK; ++j) h[j] *= scale;
     }
     // Publish the advanced anchor, then barrier: every replay read above must complete before the
     // token loop overwrites the factor block with this step's factors.

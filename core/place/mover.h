@@ -350,6 +350,7 @@ struct MoverConfig {
      * seeded from the slab at load if resident, so a demotion is a copyless drop -- no D2H. The
      * planner charges both the slab and the host copy. Off by default (classic overflow pool). */
     bool copyless_residents = false;
+    bool exchange_rotate    = false;
 
     /* The container, for the file tier. Empty means no file tier; a unit planned there is then
      * an error. */

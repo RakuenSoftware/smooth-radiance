@@ -150,65 +150,101 @@ __global__ __launch_bounds__(WV * kWave) R3D_WAVES(WV) void moe_int_i8_kernel(
     if (CH::on) r3dh_chain_done();
 }
 
-/* Decode path for moe_gemm_i8a8 (T <= 256): one workgroup per (64-col tile, sorted row),
- * 4 waves x 16 cols. Fills all 96 CUs at M=1 (T=8, N=2048 -> 256 blocks) instead of
- * serialising all 8 experts inside 16 MR=16 blocks. Reads the single activation row
- * directly from L1 (zero LDS, zero barriers), preserving exact wmma_i8 / scale-fold order. */
-template <class CH>
+/* Parallel-expert grouped decode path for moe_gemm_{i8a8,w4a8,w4a4} (T <= 256):
+ * One workgroup per (64-col tile, up to 4 consecutive rows of the same expert), 4 waves x 16 cols.
+ * - At M=1 (T=8, N=2048): launches 256 WGs across all 96 CUs (vs 16 WGs in MR=16 tiled kernel).
+ * - At verify/batch (M=4..16): groups up to 4 rows hitting the same expert into one WG, reading
+ *   the expert's weights ONCE instead of cnt times and consuming 4 WMMA M-rows per weight fetch. */
+template <typename Policy, class CH>
 __global__ __launch_bounds__(4 * kWave) R3D_WAVES(4) void moe_int_i8_dec_kernel(
-    const int8_t* __restrict__ a, const float* __restrict__ a_scale,
+    typename Policy::APtr __restrict__ a, const float* __restrict__ a_scale,
     const int32_t* __restrict__ sorted, const int32_t* __restrict__ off, R3dMoeTabs tw,
     uint16_t* __restrict__ y, int T, int N, int K, int a_ld, int as_ld, int y_ld,
     int n_expert, int top_k, int a_sorted, int agsh)
 {
     if (CH::on) r3dh_chain_wait();
+    constexpr int kGrp = 4;
+    __shared__ __align__(16) uint32_t s_a[kGrp * kPitch];
+    __shared__ int32_t s_tok[kGrp];
+
     const uint32_t tid  = threadIdx.x;
     const uint32_t lane = tid & (kWave - 1);
     const uint32_t wave = tid / kWave;
     const uint32_t r    = lane & 15;
 
-    const int m = (int)blockIdx.y;
+    const int m0 = (int)blockIdx.y;
     const uint32_t nc = ((uint32_t)blockIdx.x * 4u + wave) * 16u + r;
 
-    if (m >= off[0]) {
-        const int s = sorted[m];
-        const int tok = (s < 0) ? -1 : (a_sorted ? m : s / top_k);
+    if (m0 >= off[0] && m0 < T) {
         int e = -1;
         int lo = 0, hi = n_expert;
         while (lo < hi) {
             const int mid = (lo + hi) >> 1;
-            if (off[mid + 1] <= m) lo = mid + 1;
+            if (off[mid + 1] <= m0) lo = mid + 1;
             else hi = mid;
         }
-        if (lo < n_expert && off[lo] <= m && m < off[lo + 1]) e = lo;
+        if (lo < n_expert && off[lo] <= m0 && m0 < off[lo + 1]) e = lo;
 
-        float acc = 0.0f;
         if (e >= 0) {
-            const int n_real = (int)(nc < (uint32_t)N ? nc : (uint32_t)N - 1);
-            const int cls = e & 1, e2 = e >> 1;
-            const uint8_t* wrow = PolicyI8A8::wrow_at(tw.w[cls], e2, n_real);
-            const uint16_t* wsb = (const uint16_t*)r3d_tab_at(tw.s[cls], e2);
-            const int ws_ld = tw.s[cls].ld;
-            const int rr = (tok < 0) ? 0 : tok;
-            const int8_t* arow = a + (size_t)rr * a_ld;
-            const float* asrow = a_scale + (size_t)rr * as_ld;
-
-            for (int b = 0; b < K / kGroup; ++b) {
-                const int kt = b * kGroup;
-                v8int sub = v8int{ 0, 0, 0, 0, 0, 0, 0, 0 };
-#pragma unroll
-                for (int k = 0; k < kGroup; k += 16) {
-                    const r3d_u32x4 aq = *(const r3d_u32x4*)(arow + kt + k);
-                    const v4int af = v4int{ (int)aq.x, (int)aq.y, (int)aq.z, (int)aq.w };
-                    sub = wmma_i8(af, PolicyI8A8::load_b_frag(wrow, kt, k), sub);
+            const int e_start = off[e];
+            const int e_end   = off[e + 1] < T ? off[e + 1] : T;
+            /* Only chunk-start rows within an expert run execute; up to 4 rows share 1 weight fetch. */
+            if (((m0 - e_start) & (kGrp - 1)) == 0) {
+                const int cnt = (e_end - m0) < kGrp ? (e_end - m0) : kGrp;
+                if (tid < (uint32_t)kGrp) {
+                    const int mi = m0 + (int)tid;
+                    if ((int)tid < cnt) {
+                        const int s = sorted[mi];
+                        s_tok[tid] = (s < 0) ? -1 : (a_sorted ? mi : s / top_k);
+                    } else {
+                        s_tok[tid] = -1;
+                    }
                 }
-                const float sw = r3d_moe::bf16_f32(wsb[(size_t)n_real * ws_ld + b]);
-                const float sa = asrow[b >> agsh];
-                acc += ((float)sub[0] * sa) * sw;
+                group_barrier();
+
+                const int n_real = (int)(nc < (uint32_t)N ? nc : (uint32_t)N - 1);
+                const int cls = e & 1, e2 = e >> 1;
+                const uint8_t* wrow = Policy::wrow_at(tw.w[cls], e2, n_real);
+                const uint16_t* wsb = (const uint16_t*)r3d_tab_at(tw.s[cls], e2);
+                const int ws_ld = tw.s[cls].ld;
+
+                float acc0 = 0.0f, acc1 = 0.0f;
+                const int row_id0 = (int)(lane >> 4);       /* 0 for lanes 0..15, 1 for lanes 16..31 */
+                const int row_id1 = 2 + (int)(lane >> 4);   /* 2 for lanes 0..15, 3 for lanes 16..31 */
+                const int tok0 = s_tok[row_id0];
+                const int tok1 = s_tok[row_id1];
+                const float* as0 = (tok0 >= 0) ? (a_scale + (size_t)tok0 * as_ld) : nullptr;
+                const float* as1 = (tok1 >= 0) ? (a_scale + (size_t)tok1 * as_ld) : nullptr;
+
+                for (int b = 0; b < K / kGroup; ++b) {
+                    const int kt = b * kGroup;
+                    /* Stage up to 4 activation rows (4 * 32 = 128 dwords = 1 dword/thread!). */
+                    const int srow = (int)(tid >> 5);
+                    const int d    = (int)(tid & 31u);
+                    const int rr   = (srow < cnt && s_tok[srow] >= 0) ? s_tok[srow] : 0;
+                    s_a[(size_t)srow * kPitch + d] = Policy::stage_a_dword(a, rr, a_ld, kt, d);
+                    group_barrier();
+
+                    const uint32_t ar = (r < (uint32_t)kGrp) ? r : 0u;
+                    const uint32_t* ap = s_a + (size_t)ar * kPitch;
+                    v8int sub = v8int{ 0, 0, 0, 0, 0, 0, 0, 0 };
+#pragma unroll
+                    for (int k = 0; k < kGroup; k += 16) {
+                        const r3d_u32x4 aq = *(const r3d_u32x4*)(ap + k / 4);
+                        const v4int af = v4int{ (int)aq.x, (int)aq.y, (int)aq.z, (int)aq.w };
+                        sub = wmma_i8(af, Policy::load_b_frag(wrow, kt, k), sub);
+                    }
+                    const float sw = r3d_moe::bf16_f32(wsb[(size_t)n_real * ws_ld + b]);
+                    if (as0) acc0 += ((float)sub[0] * as0[b >> agsh]) * sw;
+                    if (as1) acc1 += ((float)sub[1] * as1[b >> agsh]) * sw;
+                    group_barrier();
+                }
+                if (nc < (uint32_t)N) {
+                    if (row_id0 < cnt) y[(size_t)(m0 + row_id0) * y_ld + nc] = f32_to_bf16(acc0);
+                    if (row_id1 < cnt) y[(size_t)(m0 + row_id1) * y_ld + nc] = f32_to_bf16(acc1);
+                }
             }
         }
-        if (lane < 16 && nc < (uint32_t)N)
-            y[(size_t)m * y_ld + nc] = f32_to_bf16(acc);
     }
     if (CH::on) r3dh_chain_done();
 }
@@ -353,25 +389,23 @@ int launch_int_i8(const RadArgs* a, const R3dMoeCall& c, const R3dMoeTabs& tw, i
 {
     const int as_ld = (int)c.a_scale->stride[0], y_ld = (int)c.y->stride[0];
     const bool ch   = r3d_geti_or(a, "chain", 0) != 0;
-    if constexpr (std::is_same<Policy, PolicyI8A8>::value) {
-        if (c.T <= 256 && (a_ld & 15) == 0) {
-            dim3 grid((unsigned)((c.N + 63) / 64), (unsigned)c.T);
-            dim3 blk(4 * kWave);
-            const int8_t* pa  = (const int8_t*)r3d_p(c.a);
-            const float* psa  = (const float*)r3d_p(c.a_scale);
-            const int32_t* ps = (const int32_t*)r3d_p(c.sorted);
-            const int32_t* po = (const int32_t*)r3d_p(c.off);
-            uint16_t* py      = (uint16_t*)r3d_wp(c.y);
-            if (ch)
-                moe_int_i8_dec_kernel<r4dchain><<<grid, blk, 0, (hipStream_t)s>>>(
-                    pa, psa, ps, po, tw, py, (int)c.T, (int)c.N, (int)c.K, a_ld, as_ld, y_ld,
-                    (int)c.n_expert, (int)c.top_k, c.a_sorted, agsh);
-            else
-                moe_int_i8_dec_kernel<HaloUnchained><<<grid, blk, 0, (hipStream_t)s>>>(
-                    pa, psa, ps, po, tw, py, (int)c.T, (int)c.N, (int)c.K, a_ld, as_ld, y_ld,
-                    (int)c.n_expert, (int)c.top_k, c.a_sorted, agsh);
-            return hipGetLastError() == hipSuccess ? RAD_OK : R3D_NO(RAD_E_DEVICE);
-        }
+    if (c.T <= 256) {
+        dim3 grid((unsigned)((c.N + 63) / 64), (unsigned)c.T);
+        dim3 blk(4 * kWave);
+        auto pa           = (typename Policy::APtr)r3d_p(c.a);
+        const float* psa  = (const float*)r3d_p(c.a_scale);
+        const int32_t* ps = (const int32_t*)r3d_p(c.sorted);
+        const int32_t* po = (const int32_t*)r3d_p(c.off);
+        uint16_t* py      = (uint16_t*)r3d_wp(c.y);
+        if (ch)
+            moe_int_i8_dec_kernel<Policy, r4dchain><<<grid, blk, 0, (hipStream_t)s>>>(
+                pa, psa, ps, po, tw, py, (int)c.T, (int)c.N, (int)c.K, a_ld, as_ld, y_ld,
+                (int)c.n_expert, (int)c.top_k, c.a_sorted, agsh);
+        else
+            moe_int_i8_dec_kernel<Policy, HaloUnchained><<<grid, blk, 0, (hipStream_t)s>>>(
+                pa, psa, ps, po, tw, py, (int)c.T, (int)c.N, (int)c.K, a_ld, as_ld, y_ld,
+                (int)c.n_expert, (int)c.top_k, c.a_sorted, agsh);
+        return hipGetLastError() == hipSuccess ? RAD_OK : R3D_NO(RAD_E_DEVICE);
     }
     const int mrows = (int)r3d_geti_or(a, "mrows", 16);
     const int wv    = (int)r3d_geti_or(a, "wv", 8);

@@ -20,6 +20,7 @@
 #include "r3dh_emit.h"
 #include "r3dh_fp8_wmma.h"
 #include "r3dh_wmma.h"
+#include "r3d_expdec_lds.h"
 
 #include <hip/hip_runtime.h>
 #include <cstdint>
@@ -112,10 +113,12 @@ __device__ __forceinline__ void levels(uint32_t nib, const Lv& t, h2& l01, h2& l
 }
 
 /* Block (x, y): columns 128x.., sorted row y, which serves only where it opens its expert's
- * run; the block at y == live zeroes the rows past the live ones. */
+ * run; the block at y == live zeroes the rows past the live ones. +16 B per row eliminates LDS
+ * bank conflicts across waves (r3d_expdec_lds.h). */
 __device__ __forceinline__ void w4nl_gemv_body(const Route& R, const Cls& c0, const Cls& c1,
                                                const Lv& lv) {
-    __shared__ __attribute__((aligned(16))) int8_t sa[kRows * kMaxK];
+    constexpr uint32_t kRowPad = 16u;
+    __shared__ __attribute__((aligned(16))) int8_t sa[kRows * (kMaxK + kRowPad)];
     __shared__ float ss[kRows * (kMaxK / 128)];
     const uint32_t tid = threadIdx.x, lane = tid & (kWave - 1u);
     const uint32_t y = blockIdx.y, n0 = blockIdx.x * (16u * kWaves) + (tid / kWave) * 16u;
@@ -136,7 +139,7 @@ __device__ __forceinline__ void w4nl_gemv_body(const Route& R, const Cls& c0, co
         uint4 v = make_uint4(0u, 0u, 0u, 0u);
         if (f >= 0)
             v = *(const uint4*)(R.A + (size_t)(R.a_sorted ? y + r : (uint32_t)f / R.top_k) * R.a_ld + o * 16u);
-        *(uint4*)(sa + r * K + o * 16u) = v;
+        *(uint4*)(sa + r * (K + kRowPad) + o * 16u) = v;
     }
     for (uint32_t i = tid; i < cnt * nsc; i += kWaves * kWave) {
         const uint32_t r = i / nsc, j = i % nsc;
@@ -189,7 +192,7 @@ __device__ __forceinline__ void w4nl_gemv_body(const Route& R, const Cls& c0, co
 #pragma unroll
         for (uint32_t r = 0; r < kRows; ++r) {
             if (!vr[r]) continue;
-            const int32_t av = *(const int32_t*)(sa + r * K + kb * 128u + 4u * lane);
+            const int32_t av = *(const int32_t*)(sa + r * (K + kRowPad) + kb * 128u + 4u * lane);
             const h2 a01 = { (_Float16)(float)((av << 24) >> 24), (_Float16)(float)((av << 16) >> 24) };
             const h2 a23 = { (_Float16)(float)((av << 8) >> 24), (_Float16)(float)(av >> 24) };
             float v[16];

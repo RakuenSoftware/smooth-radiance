@@ -21,7 +21,7 @@ __device__ __forceinline__ float warp_sum_f32(float v) {
     return v;
 }
 
-/* Stage 1: 1 warp per vocab row (8 rows per 256-thread block). */
+/* Stage 1: 1 warp per vocab row (8 rows per 256-thread block), vectorized 4-byte/float4 loads. */
 __global__ __launch_bounds__(kVhThreads)
 void r3d_vhead_stage1_kernel(
     const int8_t* __restrict__ hi6,
@@ -39,7 +39,21 @@ void r3d_vhead_stage1_kernel(
 
     const int8_t* row = hi6 + (size_t)warp * (size_t)K;
     float acc = 0.0f;
-    for (int k = lane; k < K; k += kVhWave) acc = fmaf((float)row[k], x[k], acc);
+    if ((K & 3) == 0 && (((uintptr_t)row & 3u) == 0u) && (((uintptr_t)x & 15u) == 0u)) {
+        const uint32_t* r4 = (const uint32_t*)row;
+        const float4*   x4 = (const float4*)x;
+        const int k4 = K >> 2;
+        for (int k = lane; k < k4; k += kVhWave) {
+            const uint32_t w = r4[k];
+            const float4   xv = x4[k];
+            acc = fmaf((float)(int8_t)(w & 0xFFu), xv.x, acc);
+            acc = fmaf((float)(int8_t)((w >> 8) & 0xFFu), xv.y, acc);
+            acc = fmaf((float)(int8_t)((w >> 16) & 0xFFu), xv.z, acc);
+            acc = fmaf((float)(int8_t)(w >> 24), xv.w, acc);
+        }
+    } else {
+        for (int k = lane; k < K; k += kVhWave) acc = fmaf((float)row[k], x[k], acc);
+    }
     acc = warp_sum_f32(acc);
 
     if (lane == 0) {
@@ -53,7 +67,58 @@ void r3d_vhead_stage1_kernel(
     }
 }
 
-/* Stage 2: exact low-2-bit refinement ONLY for rows with hi_in[v] >= thresh. */
+/* True bit-packed 6-bit Stage 1 (4 signed 6-bit weights packed into 3 bytes -> 25% BW saved):
+ * byte0 = w0[5:0] | (w1[1:0] << 6)
+ * byte1 = w1[5:2] | (w2[3:0] << 4)
+ * byte2 = w2[5:4] | (w3[5:0] << 2)
+ */
+__global__ __launch_bounds__(kVhThreads)
+void r3d_vhead_stage1_packed6_kernel(
+    const uint8_t* __restrict__ hi6_pk,
+    const float*   __restrict__ row_scale,
+    const float*   __restrict__ x,
+    float err_lo_base,
+    float err_hi_base,
+    float* __restrict__ base_dot,
+    float* __restrict__ lo_out,
+    float* __restrict__ hi_out,
+    int V, int K) {
+    const int warp = (int)(blockIdx.x * (kVhThreads / kVhWave) + (threadIdx.x / kVhWave));
+    const int lane = (int)(threadIdx.x & (kVhWave - 1));
+    if (warp >= V) return;
+
+    const int groups = K >> 2;
+    const uint8_t* row = hi6_pk + (size_t)warp * (size_t)(groups * 3);
+    const float4*  x4  = (const float4*)x;
+    float acc = 0.0f;
+    for (int g = lane; g < groups; g += kVhWave) {
+        const uint8_t b0 = row[g * 3 + 0];
+        const uint8_t b1 = row[g * 3 + 1];
+        const uint8_t b2 = row[g * 3 + 2];
+        const uint32_t u = (uint32_t)b0 | ((uint32_t)b1 << 8) | ((uint32_t)b2 << 16);
+        auto sext6 = [](uint32_t v) -> float {
+            const int32_t s = ((int32_t)(v & 0x3Fu) << 26) >> 26;
+            return (float)s;
+        };
+        const float4 xv = x4[g];
+        acc = fmaf(sext6(u),       xv.x, acc);
+        acc = fmaf(sext6(u >> 6),  xv.y, acc);
+        acc = fmaf(sext6(u >> 12), xv.z, acc);
+        acc = fmaf(sext6(u >> 18), xv.w, acc);
+    }
+    acc = warp_sum_f32(acc);
+    if (lane == 0) {
+        const float d4 = 4.0f * acc;
+        const float s  = row_scale[warp];
+        base_dot[warp] = d4;
+        const float a = (d4 + err_lo_base) * s;
+        const float b = (d4 + err_hi_base) * s;
+        lo_out[warp] = a < b ? a : b;
+        hi_out[warp] = a < b ? b : a;
+    }
+}
+
+/* Stage 2: exact low-2-bit refinement ONLY for rows with hi_in[v] >= thresh (vectorized 4-byte). */
 __global__ __launch_bounds__(kVhThreads)
 void r3d_vhead_stage2_kernel(
     const uint8_t* __restrict__ lo2,
@@ -73,9 +138,63 @@ void r3d_vhead_stage2_kernel(
 
     const uint8_t* row = lo2 + (size_t)warp * (size_t)K;
     float rem = 0.0f;
-    for (int k = lane; k < K; k += kVhWave) rem = fmaf((float)row[k], x[k], rem);
+    if ((K & 3) == 0 && (((uintptr_t)row & 3u) == 0u) && (((uintptr_t)x & 15u) == 0u)) {
+        const uint32_t* r4 = (const uint32_t*)row;
+        const float4*   x4 = (const float4*)x;
+        const int k4 = K >> 2;
+        for (int k = lane; k < k4; k += kVhWave) {
+            const uint32_t w = r4[k];
+            const float4   xv = x4[k];
+            rem = fmaf((float)(w & 0xFFu), xv.x, rem);
+            rem = fmaf((float)((w >> 8) & 0xFFu), xv.y, rem);
+            rem = fmaf((float)((w >> 16) & 0xFFu), xv.z, rem);
+            rem = fmaf((float)(w >> 24), xv.w, rem);
+        }
+    } else {
+        for (int k = lane; k < K; k += kVhWave) rem = fmaf((float)row[k], x[k], rem);
+    }
     rem = warp_sum_f32(rem);
 
+    if (lane == 0) {
+        const int idx = atomicAdd(out_count, 1);
+        if (idx < max_out) {
+            out_ids[idx]    = warp;
+            out_logits[idx] = (base_dot[warp] + rem) * row_scale[warp];
+        }
+    }
+}
+
+/* True bit-packed 2-bit Stage 2 (4 unsigned 2-bit residues per byte -> 75% Stage-2 BW saved). */
+__global__ __launch_bounds__(kVhThreads)
+void r3d_vhead_stage2_packed2_kernel(
+    const uint8_t* __restrict__ lo2_pk,
+    const float*   __restrict__ row_scale,
+    const float*   __restrict__ x,
+    const float*   __restrict__ base_dot,
+    const float*   __restrict__ hi_in,
+    float thresh,
+    int32_t* __restrict__ out_ids,
+    float*   __restrict__ out_logits,
+    int32_t* __restrict__ out_count,
+    int max_out, int V, int K) {
+    const int warp = (int)(blockIdx.x * (kVhThreads / kVhWave) + (threadIdx.x / kVhWave));
+    const int lane = (int)(threadIdx.x & (kVhWave - 1));
+    if (warp >= V) return;
+    if (hi_in[warp] < thresh) return;
+
+    const int groups = K >> 2;
+    const uint8_t* row = lo2_pk + (size_t)warp * (size_t)groups;
+    const float4*  x4  = (const float4*)x;
+    float rem = 0.0f;
+    for (int g = lane; g < groups; g += kVhWave) {
+        const uint8_t b = row[g];
+        const float4 xv = x4[g];
+        rem = fmaf((float)(b & 3u),        xv.x, rem);
+        rem = fmaf((float)((b >> 2) & 3u), xv.y, rem);
+        rem = fmaf((float)((b >> 4) & 3u), xv.z, rem);
+        rem = fmaf((float)(b >> 6),        xv.w, rem);
+    }
+    rem = warp_sum_f32(rem);
     if (lane == 0) {
         const int idx = atomicAdd(out_count, 1);
         if (idx < max_out) {
@@ -98,6 +217,36 @@ extern "C" int r3d_vhead_stage1_launch(
     hipLaunchKernelGGL(r3d_vhead_stage1_kernel, grid, dim3(kVhThreads), 0, (hipStream_t)stream,
                        hi6, row_scale, x, err_lo_base, err_hi_base,
                        base_dot, lo_out, hi_out, V, K);
+    return hipGetLastError() == hipSuccess ? 0 : -2;
+}
+
+extern "C" int r3d_vhead_stage1_packed6_launch(
+    const uint8_t* hi6_pk, const float* row_scale, const float* x,
+    float err_lo_base, float err_hi_base,
+    float* base_dot, float* lo_out, float* hi_out,
+    int V, int K, void* stream) {
+    if (!hi6_pk || !row_scale || !x || !base_dot || !lo_out || !hi_out || V <= 0 || K <= 0 || (K & 3))
+        return -1;
+    const int warps_per_blk = kVhThreads / kVhWave;
+    const dim3 grid((unsigned)((V + warps_per_blk - 1) / warps_per_blk));
+    hipLaunchKernelGGL(r3d_vhead_stage1_packed6_kernel, grid, dim3(kVhThreads), 0, (hipStream_t)stream,
+                       hi6_pk, row_scale, x, err_lo_base, err_hi_base,
+                       base_dot, lo_out, hi_out, V, K);
+    return hipGetLastError() == hipSuccess ? 0 : -2;
+}
+
+extern "C" int r3d_vhead_stage2_packed2_launch(
+    const uint8_t* lo2_pk, const float* row_scale, const float* x,
+    const float* base_dot, const float* hi_in, float thresh,
+    int32_t* out_ids, float* out_logits, int32_t* out_count,
+    int max_out, int V, int K, void* stream) {
+    if (!lo2_pk || !row_scale || !x || !base_dot || !hi_in || !out_ids || !out_logits || !out_count ||
+        V <= 0 || K <= 0 || (K & 3) || max_out <= 0) return -1;
+    const int warps_per_blk = kVhThreads / kVhWave;
+    const dim3 grid((unsigned)((V + warps_per_blk - 1) / warps_per_blk));
+    hipLaunchKernelGGL(r3d_vhead_stage2_packed2_kernel, grid, dim3(kVhThreads), 0, (hipStream_t)stream,
+                       lo2_pk, row_scale, x, base_dot, hi_in, thresh,
+                       out_ids, out_logits, out_count, max_out, V, K);
     return hipGetLastError() == hipSuccess ? 0 : -2;
 }
 

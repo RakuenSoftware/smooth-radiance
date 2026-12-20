@@ -743,11 +743,12 @@ void attn_kernel(const Args A)
 
     const KeyRange keys = visible_keys(pos, CAUSAL, A.window, jend_all);
 
-    /* Walk one: the scores' maximum. Only the inner loop varies by lane. */
+    /* Single-pass online-softmax walk (FlashAttention): stages K and V ONCE per block and
+     * computes Q.K ONCE (eliminating the former 2x global K read, 2x LDS staging, and 2x Q.K). */
     for (int b = b0; b < b1; ++b) {
         const int blk = (int)ld_ix(A.bt, (size_t)s * (size_t)A.bt_rs + (size_t)b * (size_t)A.bt_cs);
         group_barrier();
-        if (blk >= 0) stage<FP8, kNThr, false>(A, sK, sV, blk, kh, kds, vds, tid);
+        if (blk >= 0) stage<FP8, kNThr, true>(A, sK, sV, blk, kh, kds, vds, tid);
         group_barrier();
         if (blk < 0) continue;
         const int j0 = b * kBlock;
@@ -756,30 +757,18 @@ void attn_kernel(const Args A)
         for (int u = 0; u < stop; ++u) {
             if (j0 + u < keys.begin || j0 + u >= keys.end) continue;
             const float sc = score_of(qf, sK + u * kPitch, A.scale);
-            if (sc > mx) mx = sc;
-        }
-    }
-
-    /* Walk two: the same scores, exponentiated against the maximum, accumulated ascending.
-     *
-     * Every lane stages every block, whether or not it has a visible key: the tile is the
-     * workgroup's, and a lane that sat the walk out would leave its share of it unstaged. An idle
-     * row slot sits at a later position than the real rows, so under a window it can see no key of
-     * a slice whose real rows still see a few; with V staged in this walk alone, its share of V
-     * would then never have been written. The barriers are likewise reached by every lane. */
-    for (int b = b0; b < b1; ++b) {
-        const int blk = (int)ld_ix(A.bt, (size_t)s * (size_t)A.bt_rs + (size_t)b * (size_t)A.bt_cs);
-        group_barrier();
-        if (blk >= 0) stage<FP8, kNThr, true>(A, sK, sV, blk, kh, kds, vds, tid);
-        group_barrier();
-        if (blk < 0 || !(mx > -INFINITY)) continue;
-        const int j0 = b * kBlock;
-        // Keep u uniform so the whole wave broadcasts the same LDS words.
-        const int stop = jhi - j0 < kBlock ? jhi - j0 : kBlock;
-        for (int u = 0; u < stop; ++u) {
-            if (j0 + u < keys.begin || j0 + u >= keys.end) continue;
-            const float w = exp_ref(score_of(qf, sK + u * kPitch, A.scale) - mx);
-            sum += w;
+            float w;
+            if (sc > mx) {
+                const float alpha = (mx > -INFINITY) ? exp_ref(mx - sc) : 0.0f;
+                sum = sum * alpha + 1.0f;
+#pragma unroll
+                for (int d = 0; d < kHeadDim; ++d) acc[d] *= alpha;
+                mx = sc;
+                w = 1.0f;
+            } else {
+                w = exp_ref(sc - mx);
+                sum += w;
+            }
             const uint32_t* vp = sV + u * kPitch;
 #pragma unroll
             for (int p = 0; p < kPairs; ++p) {

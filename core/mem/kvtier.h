@@ -51,8 +51,10 @@
 #include "mem/disk_store.h"
 #include "mem/hostarena.h"
 #include "mem/kv.h"
+#include "mem/kv_swap.h"
 #include "mem/prefix.h"
 #include "mem/psi_guard.h"
+#include "mem/spill_policy.h"
 #include "rad_core.h"
 
 #include <atomic>
@@ -426,6 +428,7 @@ private:
     HostArena arena_;
     KvDiskStore disk_;
     PsiMemoryGuard psi_;
+    SpillCostModel spill_cost_;
     std::unordered_map<BlockHash, Rec, BlockHashHash> recs_;
     /* Host-only records by value, begin() least valuable (LruOrder). Keyed by the clock, not
      * arrival order: a record arrives when its VRAM copy goes, which says nothing about its last

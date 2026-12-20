@@ -100,6 +100,10 @@ struct SchedReq {
         draft_next   = 0;
         draft_suffix = false;
         suffix_hot   = false;
+        last_suffix_match = 0;
+        suffix_cached_n = 0;
+        suffix_cached_match = 0;
+        suffix_cached_len = -1;
         conv_cursor  = 0;
         draft_filled = 0;
         draft_lo     = 0;
@@ -118,6 +122,10 @@ struct SchedReq {
     bool        draft_suffix = false;
     bool        suffix_hot = false;
     int         last_suffix_match = 0;
+    int32_t     suffix_cached_n = 0;
+    int32_t     suffix_cached_match = 0;
+    int64_t     suffix_cached_len = -1;
+    int32_t     suffix_cached_buf[RAD_SCHED_MAX_SPEC] = {};
     SuffixIndex suffix_ix;
     std::unique_ptr<StickySuffixDrafter> sticky_suffix;
     uint64_t    sticky_owner = 0;
@@ -251,6 +259,11 @@ public:
     void set_vocab(const VocabView* v);
     /* Whether a running sequence's suffix lookup matched deeply enough to skip neural drafting. */
     bool should_skip_neural_draft(uint64_t id) const;
+    /* Single-lock check across a batch of drafting sequence IDs: returns true iff every listed
+     * sequence already has a high-confidence >=8-token suffix match. */
+    bool all_skip_neural_draft(const uint64_t* ids, int n) const;
+    /* Returns true if any sequence in the active serial drafter batch owes history rows (pass 0). */
+    bool serial_has_history() const;
 
     /* The batch the last build produced for one rank; see BatchBuilder::batch_for. */
     const RadBatch* batch_for(int rank) const { return builder_.batch_for(rank); }

@@ -270,9 +270,14 @@ struct CtState {
     /* Thread 0's futex sleeps, and those it left with a mailbox already waiting (a late wake). */
     uint64_t t0_sleeps = 0, t0_late = 0;
     alignas(64) std::atomic<uint64_t> bar{ 0 };
-    alignas(64) std::atomic<uint64_t> items[3] = {};
+    struct alignas(64) PaddedItem {
+        std::atomic<uint64_t> v{ 0 };
+    };
+    PaddedItem items[3] = {};
     uint64_t base[3] = { 0, 0, 0 };
     int      n_items[3] = { 0, 0, 0 };
+    int      active_nthr = 1;
+    uint64_t bar_base = 0;
 
     /* The layer being worked (written by thread 0 before `go`). */
     int      n_jobs = 0, rows = 0, top_k = 0, layer = 0, n_embd = 0, a_group = 128;

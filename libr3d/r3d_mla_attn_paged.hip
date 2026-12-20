@@ -46,6 +46,7 @@
 #include "r3d_args.h"
 #include "r3d_common.h"
 #include "r3d_launch.h"
+#include "r3d_mla_wmma_ozaki.h"
 
 #include <algorithm>
 #include <cmath>
@@ -142,54 +143,76 @@ __device__ __forceinline__ void paged_store(uint16_t* out, const uint16_t* gate,
  *
  * The launcher picks attend_paged_many for a batch wider than a verify (m.rows > kPagedRows) and
  * attend_paged otherwise. */
-__global__ __launch_bounds__(128) R3D_WAVES(4)
+/* 8-head LDS-shared KV-latent attention: all 256 threads (8 waves = 8 heads) cooperatively load
+ * each 576-bf16 KV latent row ONCE into LDS (1.15 KiB) instead of reloading it 8x from HBM/L2,
+ * cutting MLA KV memory traffic in half chip-wide while preserving exact online-softmax math. */
+__global__ __launch_bounds__(256) R3D_WAVES(4)
 void attend_paged(const uint16_t* __restrict__ q, const uint16_t* __restrict__ qrot,
                   const uint16_t* __restrict__ kv, const int* __restrict__ bt,
                   const int* __restrict__ used, const int* __restrict__ cu,
                   const uint16_t* __restrict__ gate, uint16_t* __restrict__ out,
                   float* __restrict__ scratch, PagedMeta m) {
-    const int lane = (int)threadIdx.x & 31, head = (int)blockIdx.y * 4 + ((int)threadIdx.x >> 5),
+    __shared__ __align__(16) uint16_t s_kv[D + RD];
+    const int tid = (int)threadIdx.x;
+    const int lane = tid & 31, head = (int)blockIdx.y * 8 + (tid >> 5),
               r = (int)blockIdx.x, split = (int)blockIdx.z;
-    if (head >= m.heads) return;
     const int s = paged_seq(cu, m.seqs, r);
     const int qlen = cu[s + 1] - cu[s], i = r - cu[s];
     const int live = std::min(std::max(used[s] - qlen + i + 1, 0), m.blocks * m.bs);
-    /* A short row takes the coarser split and merge_paged reads only those partials, so the row
-     * gives the same bytes as a launch of short_splits. */
+    /* Block-uniform split check: every wave in the block shares the same r, s, live, splits. */
     const int splits = live < kLongCtx ? m.short_splits : m.splits;
     if (split >= splits) return;
     const int begin = (int)((long)live * split / splits),
               end = (int)((long)live * (split + 1) / splits);
-    float query[16], value[16] = {};
-    load_latent(q + (long)r * m.qr + (long)head * m.qh + lane * 16, query);
-    const uint16_t* const qp = qrot + (long)r * m.rr + (long)head * m.rh + lane * 2;
-    const float rq0 = bf16_to_f32((uint16_t)ldg_u16(qp)),
-                rq1 = bf16_to_f32((uint16_t)ldg_u16(qp + 1));
+    const bool valid_head = head < m.heads;
+    float query[16] = {}, value[16] = {};
+    float rq0 = 0.0f, rq1 = 0.0f;
+    if (valid_head) {
+        load_latent(q + (long)r * m.qr + (long)head * m.qh + lane * 16, query);
+        const uint16_t* const qp = qrot + (long)r * m.rr + (long)head * m.rh + lane * 2;
+        rq0 = bf16_to_f32((uint16_t)ldg_u16(qp));
+        rq1 = bf16_to_f32((uint16_t)ldg_u16(qp + 1));
+    }
     float max_score = -INFINITY, den = 0;
     for (int token = begin; token < end; ++token) {
         const int page = bt[(long)s * m.bp + (token / m.bs) * m.bc];
         if (page < 0 || page >= m.pages) continue;
         const uint16_t* const row = kv + (long)page * m.kp + (token % m.bs) * m.kt;
-        float key[16];
-        load_latent(row + lane * 16, key);
-        float score = rq0 * bf16_to_f32((uint16_t)ldg_u16(row + D + lane * 2)) +
-                      rq1 * bf16_to_f32((uint16_t)ldg_u16(row + D + lane * 2 + 1));
+        /* Cooperatively stage 576 bf16 elements ONCE for all 8 heads (2-3 loads per thread). */
+        s_kv[tid] = (uint16_t)ldg_u16(row + tid);
+        s_kv[tid + 256] = (uint16_t)ldg_u16(row + tid + 256);
+        if (tid < 64) s_kv[tid + 512] = (uint16_t)ldg_u16(row + tid + 512);
+        __syncthreads();
+        if (valid_head) {
+            float key[16];
+            const uint32_t* kp = (const uint32_t*)(s_kv + lane * 16);
 #pragma unroll
-        for (int j = 0; j < 16; ++j) score += query[j] * key[j];
-        score = wave_sum(score) * m.scale;
-        const bool higher = score > max_score;
-        const float weight = expf(higher ? max_score - score : score - max_score);
-        if (higher) {
+            for (int j = 0; j < 8; ++j) {
+                const uint32_t pk = kp[j];
+                key[2 * j]     = bf16_to_f32((uint16_t)(pk & 0xffffu));
+                key[2 * j + 1] = bf16_to_f32((uint16_t)(pk >> 16));
+            }
+            float score = rq0 * bf16_to_f32(s_kv[D + lane * 2]) +
+                          rq1 * bf16_to_f32(s_kv[D + lane * 2 + 1]);
 #pragma unroll
-            for (int j = 0; j < 16; ++j) value[j] = value[j] * weight + key[j];
-            den = den * weight + 1;
-            max_score = score;
-        } else {
+            for (int j = 0; j < 16; ++j) score += query[j] * key[j];
+            score = wave_sum(score) * m.scale;
+            const bool higher = score > max_score;
+            const float weight = expf(higher ? max_score - score : score - max_score);
+            if (higher) {
 #pragma unroll
-            for (int j = 0; j < 16; ++j) value[j] += key[j] * weight;
-            den += weight;
+                for (int j = 0; j < 16; ++j) value[j] = value[j] * weight + key[j];
+                den = den * weight + 1;
+                max_score = score;
+            } else {
+#pragma unroll
+                for (int j = 0; j < 16; ++j) value[j] += key[j] * weight;
+                den += weight;
+            }
         }
+        __syncthreads();
     }
+    if (!valid_head) return;
     if (m.splits == 1) {
         paged_store(out, gate, m, r, head, lane, value, den);
     } else {
@@ -203,54 +226,71 @@ void attend_paged(const uint16_t* __restrict__ q, const uint16_t* __restrict__ q
     }
 }
 
-__global__ __launch_bounds__(128)
+__global__ __launch_bounds__(256)
 void attend_paged_many(const uint16_t* __restrict__ q, const uint16_t* __restrict__ qrot,
                        const uint16_t* __restrict__ kv, const int* __restrict__ bt,
                        const int* __restrict__ used, const int* __restrict__ cu,
                        const uint16_t* __restrict__ gate, uint16_t* __restrict__ out,
                        float* __restrict__ scratch, PagedMeta m) {
-    const int lane = (int)threadIdx.x & 31, head = (int)blockIdx.y * 4 + ((int)threadIdx.x >> 5),
+    __shared__ __align__(16) uint16_t s_kv[D + RD];
+    const int tid = (int)threadIdx.x;
+    const int lane = tid & 31, head = (int)blockIdx.y * 8 + (tid >> 5),
               r = (int)blockIdx.x, split = (int)blockIdx.z;
-    if (head >= m.heads) return;
     const int s = paged_seq(cu, m.seqs, r);
     const int qlen = cu[s + 1] - cu[s], i = r - cu[s];
     const int live = std::min(std::max(used[s] - qlen + i + 1, 0), m.blocks * m.bs);
-    /* A short row takes the coarser split and merge_paged reads only those partials, so the row
-     * gives the same bytes as a launch of short_splits. */
     const int splits = live < kLongCtx ? m.short_splits : m.splits;
     if (split >= splits) return;
     const int begin = (int)((long)live * split / splits),
               end = (int)((long)live * (split + 1) / splits);
-    float query[16], value[16] = {};
-    load_latent(q + (long)r * m.qr + (long)head * m.qh + lane * 16, query);
-    const uint16_t* const qp = qrot + (long)r * m.rr + (long)head * m.rh + lane * 2;
-    const float rq0 = bf16_to_f32((uint16_t)ldg_u16(qp)),
-                rq1 = bf16_to_f32((uint16_t)ldg_u16(qp + 1));
+    const bool valid_head = head < m.heads;
+    float query[16] = {}, value[16] = {};
+    float rq0 = 0.0f, rq1 = 0.0f;
+    if (valid_head) {
+        load_latent(q + (long)r * m.qr + (long)head * m.qh + lane * 16, query);
+        const uint16_t* const qp = qrot + (long)r * m.rr + (long)head * m.rh + lane * 2;
+        rq0 = bf16_to_f32((uint16_t)ldg_u16(qp));
+        rq1 = bf16_to_f32((uint16_t)ldg_u16(qp + 1));
+    }
     float max_score = -INFINITY, den = 0;
     for (int token = begin; token < end; ++token) {
         const int page = bt[(long)s * m.bp + (token / m.bs) * m.bc];
         if (page < 0 || page >= m.pages) continue;
         const uint16_t* const row = kv + (long)page * m.kp + (token % m.bs) * m.kt;
-        float key[16];
-        load_latent(row + lane * 16, key);
-        float score = rq0 * bf16_to_f32((uint16_t)ldg_u16(row + D + lane * 2)) +
-                      rq1 * bf16_to_f32((uint16_t)ldg_u16(row + D + lane * 2 + 1));
+        s_kv[tid] = (uint16_t)ldg_u16(row + tid);
+        s_kv[tid + 256] = (uint16_t)ldg_u16(row + tid + 256);
+        if (tid < 64) s_kv[tid + 512] = (uint16_t)ldg_u16(row + tid + 512);
+        __syncthreads();
+        if (valid_head) {
+            float key[16];
+            const uint32_t* kp = (const uint32_t*)(s_kv + lane * 16);
 #pragma unroll
-        for (int j = 0; j < 16; ++j) score += query[j] * key[j];
-        score = wave_sum(score) * m.scale;
-        const bool higher = score > max_score;
-        const float weight = expf(higher ? max_score - score : score - max_score);
-        if (higher) {
+            for (int j = 0; j < 8; ++j) {
+                const uint32_t pk = kp[j];
+                key[2 * j]     = bf16_to_f32((uint16_t)(pk & 0xffffu));
+                key[2 * j + 1] = bf16_to_f32((uint16_t)(pk >> 16));
+            }
+            float score = rq0 * bf16_to_f32(s_kv[D + lane * 2]) +
+                          rq1 * bf16_to_f32(s_kv[D + lane * 2 + 1]);
 #pragma unroll
-            for (int j = 0; j < 16; ++j) value[j] = value[j] * weight + key[j];
-            den = den * weight + 1;
-            max_score = score;
-        } else {
+            for (int j = 0; j < 16; ++j) score += query[j] * key[j];
+            score = wave_sum(score) * m.scale;
+            const bool higher = score > max_score;
+            const float weight = expf(higher ? max_score - score : score - max_score);
+            if (higher) {
 #pragma unroll
-            for (int j = 0; j < 16; ++j) value[j] += key[j] * weight;
-            den += weight;
+                for (int j = 0; j < 16; ++j) value[j] = value[j] * weight + key[j];
+                den = den * weight + 1;
+                max_score = score;
+            } else {
+#pragma unroll
+                for (int j = 0; j < 16; ++j) value[j] += key[j] * weight;
+                den += weight;
+            }
         }
+        __syncthreads();
     }
+    if (!valid_head) return;
     if (m.splits == 1) {
         paged_store(out, gate, m, r, head, lane, value, den);
     } else {
@@ -261,6 +301,185 @@ void attend_paged_many(const uint16_t* __restrict__ q, const uint16_t* __restric
             dst[D] = max_score;
             dst[D + 1] = den;
         }
+    }
+}
+
+/* Ozaki 3-pass FP16 WMMA prefill kernel (r3d_mla_wmma_ozaki.h): tiles 16 heads x 16 keys per
+ * 256-thread block, loading each 576-dim KV latent row ONCE across 16 heads (16x KV HBM reduction)
+ * and executing Q.K in 64-dim Ozaki kF16x2 chunks (~26 KiB total LDS, fits 2 blocks/WGP on gfx1100). */
+__global__ __launch_bounds__(256)
+void attend_paged_ozaki_wmma(const uint16_t* __restrict__ q, const uint16_t* __restrict__ qrot,
+                             const uint16_t* __restrict__ kv, const int* __restrict__ bt,
+                             const int* __restrict__ used, const int* __restrict__ cu,
+                             const uint16_t* __restrict__ gate, uint16_t* __restrict__ out,
+                             PagedMeta m) {
+    constexpr int kTileK = 16;
+    constexpr int kDim   = rad::mla_ozaki::kTotalDim;      /* 576 = 9 * 64 */
+    constexpr int kChunk = 64;
+    constexpr int kCStr  = kChunk + 8;                     /* 72 halves: bank-conflict free */
+    __shared__ __align__(16) uint16_t s_q_hi[16 * kCStr];
+    __shared__ __align__(16) uint16_t s_q_lo[16 * kCStr];
+    __shared__ __align__(16) uint16_t s_k_hi[kTileK * kCStr];
+    __shared__ __align__(16) uint16_t s_k_lo[kTileK * kCStr];
+    __shared__ __align__(16) uint16_t s_kv_v[kTileK * (D + RD)];
+    __shared__ float s_scores[16 * kTileK];
+
+    const int tid = (int)threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int r = (int)blockIdx.x;
+    const int h0 = (int)blockIdx.y * 16;
+    const int s = paged_seq(cu, m.seqs, r);
+    const int qlen = cu[s + 1] - cu[s], i = r - cu[s];
+    const int live = std::min(std::max(used[s] - qlen + i + 1, 0), m.blocks * m.bs);
+
+    /* Each of the 8 waves owns 2 of the 16 heads for online-softmax value accumulation. */
+    float val_acc[2][16] = {};
+    float mx[2] = { -INFINITY, -INFINITY };
+    float dn[2] = { 0.0f, 0.0f };
+
+    for (int t0 = 0; t0 < live; t0 += kTileK) {
+        const int cnt = (live - t0) < kTileK ? (live - t0) : kTileK;
+        /* Load up to 16 KV latent rows [576 bf16] ONCE for all 16 heads into s_kv_v. */
+        for (int idx = tid; idx < kTileK * kDim; idx += 256) {
+            const int tk = idx / kDim;
+            const int d  = idx % kDim;
+            uint16_t raw = 0u;
+            if (tk < cnt) {
+                const int tok = t0 + tk;
+                const int page = bt[(long)s * m.bp + (tok / m.bs) * m.bc];
+                if (page >= 0 && page < m.pages) {
+                    const uint16_t* row = kv + (long)page * m.kp + (tok % m.bs) * m.kt;
+                    raw = (uint16_t)ldg_u16(row + d);
+                }
+            }
+            s_kv_v[tk * kDim + d] = raw;
+        }
+        __syncthreads();
+
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__) && (defined(__GFX11__) || defined(__GFX12__))
+        rad::mla_ozaki::OzakiAcc hh_acc = { 0, 0, 0, 0, 0, 0, 0, 0 };
+        rad::mla_ozaki::OzakiAcc hl_acc = { 0, 0, 0, 0, 0, 0, 0, 0 };
+#else
+        if (tid < 16 * kTileK) s_scores[tid] = 0.0f;
+        __syncthreads();
+#endif
+        /* Stream Q[16,576] and K[16,576] in 64-dim Ozaki chunks (9 chunks -> ~9 KiB LDS). */
+        for (int c0 = 0; c0 < kDim; c0 += kChunk) {
+            for (int idx = tid; idx < 16 * kChunk; idx += 256) {
+                const int hh = idx / kChunk;
+                const int cd = idx % kChunk;
+                const int d  = c0 + cd;
+                const int h  = h0 + hh;
+                float qv = 0.0f;
+                if (h < m.heads) {
+                    qv = (d < D)
+                             ? bf16_to_f32((uint16_t)ldg_u16(q + (long)r * m.qr + (long)h * m.qh + d))
+                             : bf16_to_f32((uint16_t)ldg_u16(qrot + (long)r * m.rr + (long)h * m.rh + (d - D)));
+                }
+                uint16_t qhi, qlo, khi, klo;
+                rad::mla_ozaki::split_f16x2(qv, qhi, qlo);
+                s_q_hi[hh * kCStr + cd] = qhi;
+                s_q_lo[hh * kCStr + cd] = qlo;
+                const float kvf = bf16_to_f32(s_kv_v[hh * kDim + d]);
+                rad::mla_ozaki::split_f16x2(kvf, khi, klo);
+                s_k_hi[hh * kCStr + cd] = khi;
+                s_k_lo[hh * kCStr + cd] = klo;
+            }
+            __syncthreads();
+
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__) && (defined(__GFX11__) || defined(__GFX12__))
+            if (wave == 0) {
+                const int rc = lane & 15;
+                for (int kd = 0; kd < kChunk; kd += 16) {
+                    rad::mla_ozaki::OzakiFrag qa_hi, qa_lo, kb_hi, kb_lo;
+#if defined(__GFX12__)
+                    const int base_k = (lane >> 4) * 8;
+#pragma unroll
+                    for (int g = 0; g < 8; ++g) {
+                        qa_hi[g] = rad::mla_ozaki::u16_to_f16(s_q_hi[rc * kCStr + kd + base_k + g]);
+                        qa_lo[g] = rad::mla_ozaki::u16_to_f16(s_q_lo[rc * kCStr + kd + base_k + g]);
+                        kb_hi[g] = rad::mla_ozaki::u16_to_f16(s_k_hi[rc * kCStr + kd + base_k + g]);
+                        kb_lo[g] = rad::mla_ozaki::u16_to_f16(s_k_lo[rc * kCStr + kd + base_k + g]);
+                    }
+#else
+#pragma unroll
+                    for (int g = 0; g < 16; ++g) {
+                        qa_hi[g] = rad::mla_ozaki::u16_to_f16(s_q_hi[rc * kCStr + kd + g]);
+                        qa_lo[g] = rad::mla_ozaki::u16_to_f16(s_q_lo[rc * kCStr + kd + g]);
+                        kb_hi[g] = rad::mla_ozaki::u16_to_f16(s_k_hi[rc * kCStr + kd + g]);
+                        kb_lo[g] = rad::mla_ozaki::u16_to_f16(s_k_lo[rc * kCStr + kd + g]);
+                    }
+#endif
+                    rad::mla_ozaki::wmma_ozaki_3pass(qa_hi, qa_lo, kb_hi, kb_lo, hh_acc, hl_acc);
+                }
+            }
+#else
+            if (tid < 16 * kTileK) {
+                const int hh = tid / kTileK;
+                const int tk = tid % kTileK;
+                s_scores[hh * kTileK + tk] += rad::mla_ozaki::dot_3pass_ref(
+                    &s_q_hi[hh * kCStr], &s_q_lo[hh * kCStr],
+                    &s_k_hi[tk * kCStr], &s_k_lo[tk * kCStr], kChunk);
+            }
+#endif
+            __syncthreads();
+        }
+
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__) && (defined(__GFX11__) || defined(__GFX12__))
+        if (wave == 0) {
+            const int rc = lane & 15;
+            const rad::mla_ozaki::OzakiAcc sc = rad::mla_ozaki::wmma_ozaki_combine(hh_acc, hl_acc);
+#pragma unroll
+            for (int g = 0; g < 8; ++g) {
+#if defined(__GFX12__)
+                const int row_h = (lane >> 4) * 8 + g;
+#else
+                const int row_h = 2 * g + (lane >> 4);
+#endif
+                s_scores[row_h * kTileK + rc] = sc[g] * m.scale;
+            }
+        }
+#else
+        if (tid < 16 * kTileK) s_scores[tid] *= m.scale;
+#endif
+        __syncthreads();
+
+        /* Online softmax update for this wave's 2 heads against the 16 cached keys in s_kv_v. */
+        for (int tk = 0; tk < cnt; ++tk) {
+            float kv_v[16];
+            const uint32_t* kp = (const uint32_t*)(s_kv_v + tk * kDim + lane * 16);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const uint32_t pk = kp[j];
+                kv_v[2 * j]     = bf16_to_f32((uint16_t)(pk & 0xffffu));
+                kv_v[2 * j + 1] = bf16_to_f32((uint16_t)(pk >> 16));
+            }
+#pragma unroll
+            for (int hw = 0; hw < 2; ++hw) {
+                const int hh = wave * 2 + hw;
+                const float score = s_scores[hh * kTileK + tk];
+                const bool higher = score > mx[hw];
+                const float weight = expf(higher ? mx[hw] - score : score - mx[hw]);
+                if (higher) {
+#pragma unroll
+                    for (int j = 0; j < 16; ++j) val_acc[hw][j] = val_acc[hw][j] * weight + kv_v[j];
+                    dn[hw] = dn[hw] * weight + 1.0f;
+                    mx[hw] = score;
+                } else {
+#pragma unroll
+                    for (int j = 0; j < 16; ++j) val_acc[hw][j] += kv_v[j] * weight;
+                    dn[hw] += weight;
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int hw = 0; hw < 2; ++hw) {
+        const int h = h0 + wave * 2 + hw;
+        if (h < m.heads) paged_store(out, gate, m, r, h, lane, val_acc[hw], dn[hw]);
     }
 }
 
@@ -350,13 +569,18 @@ int paged_body(const RadArgs* a, RadStream stream) {
                        (int)bs,      (int)kv.shape[0], splits,           short_splits, scale };
     const uint16_t* gp = gate ? (const uint16_t*)gate->data : nullptr;
     (void)hipGetLastError();
-    if (m.rows > kPagedRows)
-        R3D_KLAUNCH(attend_paged_many, dim3(m.rows, (m.heads + 3) / 4, m.splits), dim3(128),
+    if (m.rows > kPagedRows && m.splits == 1 && m.heads >= 16 && (m.heads & 15) == 0) {
+        R3D_KLAUNCH(attend_paged_ozaki_wmma, dim3(m.rows, m.heads / 16), dim3(256),
+                    (hipStream_t)stream, (const uint16_t*)q.data, (const uint16_t*)qr.data,
+                    (const uint16_t*)kv.data, (const int*)bt.data, (const int*)su.data,
+                    (const int*)cu.data, gp, (uint16_t*)o.data, m);
+    } else if (m.rows > kPagedRows)
+        R3D_KLAUNCH(attend_paged_many, dim3(m.rows, (m.heads + 7) / 8, m.splits), dim3(256),
                     (hipStream_t)stream, (const uint16_t*)q.data, (const uint16_t*)qr.data,
                     (const uint16_t*)kv.data, (const int*)bt.data, (const int*)su.data,
                     (const int*)cu.data, gp, (uint16_t*)o.data, (float*)a->scratch, m);
     else
-        R3D_KLAUNCH(attend_paged, dim3(m.rows, (m.heads + 3) / 4, m.splits), dim3(128),
+        R3D_KLAUNCH(attend_paged, dim3(m.rows, (m.heads + 7) / 8, m.splits), dim3(256),
                     (hipStream_t)stream, (const uint16_t*)q.data, (const uint16_t*)qr.data,
                     (const uint16_t*)kv.data, (const int*)bt.data, (const int*)su.data,
                     (const int*)cu.data, gp, (uint16_t*)o.data, (float*)a->scratch, m);

@@ -568,7 +568,7 @@ ROW_DEV_NOTUNE("sample_argmax_f32", "sample_argmax", "sample",
     "greedy argmax over a logits row, lowest id wins ties",
     D_7,
     "f32 logits, RadSampleParams, i32 tokens out",
-    GEN_PRIO_ONLY, cSampleVoc, gen_rad_sample_argmax, nullptr, nullptr, nullptr, gen_shape_sample_argmax, nullptr),
+    GEN_PRIO_ONLY, cSampleVoc, gen_rad_sample_argmax, gen_rad_sample_argmax_scratch, nullptr, nullptr, gen_shape_sample_argmax, nullptr),
 
 ROW_DEV_NOTUNE("sample_logprobs_f32", "sample_logprobs", "sample",
     "row logsumexp, max, and top-k logprobs in one pass over the logits row",

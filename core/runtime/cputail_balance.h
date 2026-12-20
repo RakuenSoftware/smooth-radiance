@@ -218,6 +218,21 @@ inline size_t ct_prefetch_until_ready(const void* data, size_t bytes,
     return off;
 }
 
+/* Raw-mailbox overload: polls `*seq_ptr != last_seq` every 4 KiB so thread 0 immediately aborts
+ * prefetching the instant the GPU publishes the next layer sequence number. */
+inline size_t ct_prefetch_until_seq(const void* data, size_t bytes,
+                                    const uint32_t* seq_ptr, uint32_t last_seq) {
+    const auto* p = static_cast<const volatile uint8_t*>(data);
+    uint8_t sink = 0;
+    size_t off = 0;
+    for (; off < bytes; off += 64) {
+        if ((off & 4095u) == 0 && __atomic_load_n(seq_ptr, __ATOMIC_ACQUIRE) != last_seq) break;
+        sink ^= p[off];
+    }
+    (void)sink;
+    return off;
+}
+
 /* Online ABBA worker-count auto-tuner for hybrid P+E CPUs (Basalt pool.cpp tune_step):
  * compares full worker count `n_hi` (P-1 + E) vs trimmed `n_lo` (P-1 + E/2) in A-B-B-A order
  * to cancel monotonic thermal/cache drift, then commits the faster configuration. */
