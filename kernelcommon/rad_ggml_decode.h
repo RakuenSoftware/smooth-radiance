@@ -158,7 +158,20 @@ RAD_GG_HD int32_t rad_ggml_sdot4(int32_t a, int32_t b, int32_t c) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
     return __dp4a(a, b, c);
 #elif defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__)
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__)
+    return __builtin_amdgcn_sudot4(true, a, true, b, c, false);
+#elif defined(__gfx906__) || defined(__gfx908__) || defined(__gfx90a__) || defined(__gfx942__) || \
+      defined(__gfx1012__) || defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || \
+      defined(__gfx1034__) || defined(__gfx1035__) || defined(__gfx1036__)
     return __builtin_amdgcn_sdot4(a, b, c, false);
+#else
+    const int32_t a0 = (int8_t)(a & 0xFF), a1 = (int8_t)((a >> 8) & 0xFF),
+                  a2 = (int8_t)((a >> 16) & 0xFF), a3 = (int8_t)((a >> 24) & 0xFF);
+    const int32_t b0 = (int8_t)(b & 0xFF), b1 = (int8_t)((b >> 8) & 0xFF),
+                  b2 = (int8_t)((b >> 16) & 0xFF), b3 = (int8_t)((b >> 24) & 0xFF);
+    return c + a0 * b0 + a1 * b1 + a2 * b2 + a3 * b3;
+#endif
 #else
     const int32_t a0 = (int8_t)(a & 0xFF), a1 = (int8_t)((a >> 8) & 0xFF),
                   a2 = (int8_t)((a >> 16) & 0xFF), a3 = (int8_t)((a >> 24) & 0xFF);
