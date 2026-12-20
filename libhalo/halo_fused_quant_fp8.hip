@@ -34,6 +34,7 @@
 
 #include "halo.h"
 #include "halo_ar_seq.h"   // the all-reduce sequence step the fused all-reduce + norm takes
+#include "halo_ar_wide.h"  // wide (4-rank) peer transport, handshake, and link gate
 #include "halo_fp8_args.h"
 #include "halo_emit.h"
 #include "halo_chain.h"    // the chained forms of the rotated int8 producers
@@ -731,6 +732,303 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_quant_fp8_kernel(
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Four-rank exact one-shot all-reduce + optional residual add + RMS norm + 128-wide Hadamard +
+// IQ8R (256-group) int8 quantisation in one launch (ar_rmsnorm_had_quant_iq8r_4rank).
+template <int WS>
+struct HaloFqArWideKargs {
+    HaloArWidePeers<int4, WS - 1> peers;
+    uint16_t*     x;
+    uint16_t*     res;
+    const void*   w;
+    uint16_t*     y;
+    uint8_t*      q;
+    float*        s;
+    const int4*   my_base;
+    unsigned int* my_flags;
+    unsigned int* seq_ctrs;
+    long long*    gate;
+    unsigned int* gate_ctr;
+    int           M;
+    uint32_t      n;
+    uint32_t      nkb;
+    float         eps;
+    float         wadd;
+    uint32_t      r_ld;
+    uint32_t      y_ld;
+    uint32_t      q_ld;
+    uint32_t      s_ld;
+    int           slot_stride16;
+    int           rank;
+    int           drain;
+    int           acq;
+    int           pub;
+};
+static_assert(sizeof(HaloFqArWideKargs<4>) <= RAD_CHAIN_KARG_OFF,
+              "HaloFqArWideKargs overlaps chain record");
+
+template <int WS>
+__device__ __forceinline__ int4 halo_fq_fold_word8(const int4* const* src4, size_t k) {
+    int4 v[WS];
+#pragma unroll
+    for (int r = 0; r < WS; ++r) v[r] = src4[r][k];
+    float acc[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) acc[j] = 0.0f;
+#pragma unroll
+    for (int r = 0; r < WS; ++r) {
+        const uint16_t* pv = reinterpret_cast<const uint16_t*>(&v[r]);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) acc[j] += bf2f(pv[j]);
+    }
+    int4 a;
+    uint16_t* pa = reinterpret_cast<uint16_t*>(&a);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) pa[j] = f2bf(acc[j]);
+    return a;
+}
+
+template <bool WF32, bool RES, uint32_t THR, uint32_t SUB, int WS, class CH = HaloUnchained>
+__global__ __launch_bounds__(THR) void ar_rmsnorm_had_quant_i8g_wide_kernel(
+    HaloFqArWideKargs<WS> K) {
+    if constexpr (CH::on) halo_chain_wait();
+    constexpr int NPEERS = WS - 1;
+    extern __shared__ uint16_t rowbuf[];
+    __shared__ float lds[THR / kWave];
+    __shared__ unsigned int s_seq, s_slot;
+    __shared__ long long s_gate_word;
+    const int b = (int)blockIdx.x, nb = (int)gridDim.x;
+    const uint32_t tid = threadIdx.x;
+
+    const long long gw = halo_ar_link_word(K.gate, tid);
+    if (tid == 0u) s_gate_word = gw;
+    const int r0 = (int)(((long)b * K.M) / nb);
+    const int r1 = (int)(((long)(b + 1) * K.M) / nb);
+    halo_ar_seq_take(K.seq_ctrs, HALO_AR_WIDE_MAX_BLOCKS, s_seq, s_slot);
+
+    const int parity = (int)s_slot;
+    const int wpr = (int)(K.n >> 3);
+    int4* ps[NPEERS];
+#pragma unroll
+    for (int p = 0; p < NPEERS; ++p)
+        ps[p] = K.peers.scratch[p] + ((size_t)parity * WS + K.rank) * (size_t)K.slot_stride16;
+    const int4* const in4 = (const int4*)K.x;
+    for (int k = r0 * wpr + (int)tid; k < r1 * wpr; k += (int)THR) {
+        const int4 v = in4[k];
+#pragma unroll
+        for (int p = 0; p < NPEERS; ++p) ps[p][k] = v;
+    }
+
+    halo_ar_handshake<WS>(K.peers, K.my_flags, b, K.rank, 2u * s_seq, K.drain, K.acq, K.pub);
+    halo_ar_link_landed(K.gate, (tid == 0u) ? s_gate_word : 0LL, K.gate_ctr, (unsigned int)nb, tid);
+
+    const int4* src4[WS];
+#pragma unroll
+    for (int r = 0; r < WS; ++r)
+        src4[r] = r == K.rank
+                      ? (const int4*)K.x
+                      : K.my_base + ((size_t)parity * WS + r) * (size_t)K.slot_stride16;
+
+    for (int row = r0; row < r1; ++row) {
+        uint16_t* __restrict__ xr = K.x + (size_t)row * K.n;
+        uint16_t* __restrict__ rr = RES ? K.res + (size_t)row * K.r_ld : nullptr;
+        for (int k = (int)tid; k < wpr; k += (int)THR) {
+            const int4 folded = halo_fq_fold_word8<WS>(src4, (size_t)row * wpr + k);
+            ((int4*)xr)[k] = folded;
+            ((int4*)rowbuf)[k] = folded;
+        }
+        __syncthreads();
+        float ss = 0.0f;
+        if constexpr (RES) {
+            for (uint32_t i = tid; i < K.n; i += THR) {
+                const uint16_t h = f2bf(bf2f(rr[i]) + bf2f(rowbuf[i]));
+                rr[i] = h;
+                rowbuf[i] = h;
+                const float v = bf2f(h);
+                ss += v * v;
+            }
+            __syncthreads();
+        } else {
+            for (uint32_t i = tid; i < K.n; i += THR) {
+                const float v = bf2f(rowbuf[i]);
+                ss += v * v;
+            }
+        }
+        const float rs = rsqrtf(block_sum<THR / kWave>(ss, lds) / (float)K.n + K.eps);
+        norm_quant_row<WF32, THR, true, SUB>(
+            rowbuf, K.w, K.y ? K.y + (size_t)row * K.y_ld : nullptr,
+            K.q + (size_t)row * K.q_ld, K.s, (size_t)row * K.s_ld, K.n, K.nkb, rs, K.wadd);
+        if (row + 1 < r1) __syncthreads();
+    }
+    if constexpr (CH::on) halo_chain_done();
+}
+
+// ---------------------------------------------------------------------------------------------
+// Two-rank MoE gather + exact all-reduce + RMS norm + 128-wide Hadamard + int8 group quant
+// (ar_gather_rmsnorm_had_quant_i8g / iq8r).
+struct HaloFqGatherArKargs {
+    const uint16_t* ye;
+    const void*     ew;
+    const int*      inv;
+    const void*     w;
+    uint8_t*        q;
+    float*          s;
+    uint16_t*       y;
+    uint16_t*       x_out;
+    int4*           peer_base;
+    const int4*     my_base;
+    unsigned int*   peer_flags;
+    unsigned int*   my_flags;
+    unsigned int*   seq_ctrs;
+    int4*           ring_buf;
+    long long*      gate;
+    unsigned int*   gate_ctr;
+    int             M;
+    uint32_t        n;
+    int             top_k;
+    uint32_t        nkb;
+    float           eps;
+    float           wadd;
+    uint32_t        ye_ld;
+    uint32_t        ew_ld;
+    uint32_t        y_ld;
+    uint32_t        x_ld;
+    uint32_t        q_ld;
+    uint32_t        s_ld;
+    int             slot_stride16;
+    int             lds_rows;
+    int             drain;
+    int             acq;
+    unsigned int    nbw;
+};
+static_assert(sizeof(HaloFqGatherArKargs) <= RAD_CHAIN_KARG_OFF,
+              "HaloFqGatherArKargs overlaps chain record");
+
+template <bool EW_F32>
+__device__ __forceinline__ int4 halo_fq_gather_word8(
+    const uint16_t* __restrict__ ye, const void* __restrict__ ew, const int* __restrict__ inv,
+    int row, int top_k, uint32_t ye_ld, uint32_t ew_ld, int col_w) {
+    float acc[8] = { 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
+    const int col = col_w << 3;
+    const int* inv_r = inv + (size_t)row * (size_t)top_k;
+    for (int e = 0; e < top_k; ++e) {
+        const int src = inv_r[e];
+        if (src < 0) continue;
+        const float wt = EW_F32 ? ((const float*)ew)[(size_t)row * ew_ld + e]
+                                : bf2f(((const uint16_t*)ew)[(size_t)row * ew_ld + e]);
+        const int4 raw = *(const int4*)(ye + (size_t)src * ye_ld + col);
+        const uint16_t* pv = reinterpret_cast<const uint16_t*>(&raw);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) acc[j] += bf2f(pv[j]) * wt;
+    }
+    int4 out;
+    uint16_t* po = reinterpret_cast<uint16_t*>(&out);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) po[j] = f2bf(acc[j]);
+    return out;
+}
+
+template <bool EW_F32, bool WF32, uint32_t THR, uint32_t SUB, class CH = HaloUnchained>
+__global__ __launch_bounds__(THR) void ar_gather_rmsnorm_had_quant_i8g_kernel(
+    HaloFqGatherArKargs K) {
+    if constexpr (CH::on) halo_chain_wait();
+    extern __shared__ uint16_t d_row[];
+    int4* const d_row4 = reinterpret_cast<int4*>(d_row);
+    __shared__ float lds[THR / kWave];
+    __shared__ unsigned int s_seq, s_slot;
+    __shared__ long long s_gate_word;
+    const int b = (int)blockIdx.x, nb = (int)gridDim.x;
+    const uint32_t tid = threadIdx.x;
+
+    const long long gw = halo_ar_link_word(K.gate, tid);
+    if (tid == 0u) s_gate_word = gw;
+    const int r0 = (int)(((long)b * K.M) / nb);
+    const int r1 = (int)(((long)(b + 1) * K.M) / nb);
+    const bool use_lds_lv = (r1 > r0) && ((r1 - r0) <= K.lds_rows);
+    halo_ar_seq_take(K.seq_ctrs, K.nbw, s_seq, s_slot);
+
+    const unsigned int sq = s_seq;
+    const unsigned int slot = s_slot;
+    const int wpr = (int)(K.n >> 3);
+    const int x_wpr = (int)(K.x_ld >> 3);
+    int4* const ps = K.peer_base + (size_t)slot * (size_t)K.slot_stride16;
+    const int4* const ms = K.my_base + (size_t)slot * (size_t)K.slot_stride16;
+    int4* const loc_buf4 = use_lds_lv ? nullptr : K.ring_buf;
+    int4* const x_out4 = reinterpret_cast<int4*>(K.x_out);
+    const bool keep_in_xout = !use_lds_lv && !loc_buf4 && x_out4 != nullptr;
+
+    unsigned int hck = 0u;
+    const int s0 = r0 * wpr, e = r1 * wpr;
+    for (int k = s0 + (int)tid; k < e; k += (int)THR) {
+        const int row = k / wpr;
+        const int col_w = k - row * wpr;
+        const int4 v = halo_fq_gather_word8<EW_F32>(K.ye, K.ew, K.inv, row, K.top_k,
+                                                    K.ye_ld, K.ew_ld, col_w);
+        if (use_lds_lv) d_row4[k - s0] = v;
+        else if (loc_buf4) loc_buf4[k] = v;
+        else if (keep_in_xout) x_out4[(size_t)row * x_wpr + col_w] = v;
+        ps[k] = v;
+        hck += halo_archk_u4(v, 4u * (unsigned)k);
+    }
+
+    halo_archk_put(hck, K.peer_flags, K.nbw, slot, (unsigned)b, sq);
+    if (K.drain == 1) __threadfence_system();
+    else if (K.drain == 3) halo_ar_wait_stores();
+    __syncthreads();
+    if (tid == 0u) {
+        if (K.drain == 2) __threadfence_system();
+        arq_store_rel(&K.peer_flags[b], sq);
+        unsigned long long z = 0;
+        while (halo_ar_seq_behind(__hip_atomic_load(&K.my_flags[b], __ATOMIC_RELAXED,
+                                                    __HIP_MEMORY_SCOPE_SYSTEM), sq)) {
+            if (++z > HALO_ARQ_SPIN_MAX) __builtin_trap();
+        }
+    }
+    __syncthreads();
+    if (K.acq) __threadfence_system();
+    halo_archk_wait(K.my_flags, K.nbw, slot, (unsigned)b, sq, [&](unsigned int& h) {
+        for (int k = s0 + (int)tid; k < e; k += (int)THR)
+            h += halo_archk_u4(ms[k], 4u * (unsigned)k);
+    });
+    halo_ar_link_landed(K.gate, (tid == 0u) ? s_gate_word : 0LL, K.gate_ctr, (unsigned int)nb, tid);
+
+    for (int row = r0; row < r1; ++row) {
+        const int ro = row - r0;
+        int4* const d_this4 = use_lds_lv ? (d_row4 + (size_t)ro * wpr) : d_row4;
+        const uint16_t* const nr = use_lds_lv ? (d_row + (size_t)ro * K.n) : d_row;
+        for (int col_w = (int)tid; col_w < wpr; col_w += (int)THR) {
+            const int k = row * wpr + col_w;
+            const int4 pv = ms[k];
+            int4 lv;
+            if (use_lds_lv) lv = d_this4[col_w];
+            else if (loc_buf4) lv = loc_buf4[k];
+            else if (keep_in_xout) lv = x_out4[(size_t)row * x_wpr + col_w];
+            else lv = halo_fq_gather_word8<EW_F32>(K.ye, K.ew, K.inv, row, K.top_k,
+                                                   K.ye_ld, K.ew_ld, col_w);
+            const uint16_t* pl = reinterpret_cast<const uint16_t*>(&lv);
+            const uint16_t* pp = reinterpret_cast<const uint16_t*>(&pv);
+            int4 sum;
+            uint16_t* ps4 = reinterpret_cast<uint16_t*>(&sum);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) ps4[j] = f2bf(bf2f(pl[j]) + bf2f(pp[j]));
+            if (x_out4) x_out4[(size_t)row * x_wpr + col_w] = sum;
+            d_this4[col_w] = sum;
+        }
+        __syncthreads();
+        float ss = 0.0f;
+        for (uint32_t i = tid; i < K.n; i += THR) {
+            const float v = bf2f(nr[i]);
+            ss += v * v;
+        }
+        const float rs = rsqrtf(block_sum<THR / kWave>(ss, lds) / (float)K.n + K.eps);
+        norm_quant_row<WF32, THR, true, SUB>(
+            nr, K.w, K.y ? K.y + (size_t)row * K.y_ld : nullptr,
+            K.q + (size_t)row * K.q_ld, K.s, (size_t)row * K.s_ld, K.n, K.nkb, rs, K.wadd);
+        if (row + 1 < r1) __syncthreads();
+    }
+    if constexpr (CH::on) halo_chain_done();
+}
+
 }  // namespace
 
 // `w` is the norm gain, f32 when `w_f32` and bf16 otherwise (see halo_model_bf16's rmsnorm). `y`
@@ -1097,6 +1395,225 @@ extern "C" int halo_ar_rmsnorm_bf16(long peer_scratch, long my_scratch, long pee
                                    slot_stride16, x, res, w, y, 0, 0, M, n, eps, wadd, w_f32,
                                    r_ld, y_ld, 0, 0, stream, nblocks, nthreads, drain, acq,
                                    0, 0, 0, 0, false, false, false);
+}
+
+extern "C" int halo_ar_rmsnorm_had_quant_i8g_4rank(
+    long peer_scratch0, long peer_scratch1, long peer_scratch2,
+    long peer_flags0, long peer_flags1, long peer_flags2,
+    long my_scratch, long my_flags, long seq_ctrs, long slot_stride16,
+    long x, long res, long w, long y, long q, long s,
+    int M, int n, float eps, float wadd, int w_f32,
+    int r_ld, int y_ld, int q_ld, int s_ld,
+    int rank, long stream, int nblocks, int drain, int acq, int pub,
+    long gate, long gate_ctr, int group, int chain) {
+    constexpr int WS = 4, NPEERS = WS - 1;
+    const long ps[NPEERS] = { peer_scratch0, peer_scratch1, peer_scratch2 };
+    const long pf[NPEERS] = { peer_flags0, peer_flags1, peer_flags2 };
+    if (!x || !w || !q || !s) return -1;
+    if (!my_scratch || !my_flags || !seq_ctrs) return -1;
+    if (gate && !gate_ctr) return -1;
+    if (rank < 0 || rank >= WS) return -1;
+    if (M <= 0 || n <= 0) return -2;
+    if (group != 2 * (int)kGroup) return -12;
+    if (n % group) return -3;
+    if ((size_t)n * sizeof(uint16_t) > 56 * 1024) return -6;
+    if ((long)M * n / 8 > slot_stride16) return -7;
+    if (!r_ld) r_ld = n;
+    if (!y_ld) y_ld = n;
+    if (!q_ld) q_ld = n;
+    const int nkb = n / group;
+    if (!s_ld) s_ld = nkb;
+
+    HaloArWidePeers<int4, NPEERS> peers{};
+    for (int i = 0; i < NPEERS; ++i) {
+        if (!ps[i] || !pf[i]) return -1;
+        peers.scratch[i] = (int4*)ps[i];
+        peers.flags[i] = (unsigned int*)pf[i];
+        peers.rank[i] = i < rank ? i : i + 1;
+    }
+    int nb = nblocks < 1 ? 1 : nblocks;
+    if (nb > M) nb = M;
+    if (nb > HALO_AR_WIDE_MAX_BLOCKS) nb = HALO_AR_WIDE_MAX_BLOCKS;
+    try {
+        const long slot_bytes = 2L * WS * slot_stride16 * 16;
+        const long flag_bytes = (long)nb * WS * (long)sizeof(unsigned int);
+        halo_ar_check_extent(my_scratch, slot_bytes, "ar_rmsnorm_had_quant_i8g_4rank", "my_scratch");
+        halo_ar_check_extent(my_flags, flag_bytes, "ar_rmsnorm_had_quant_i8g_4rank", "my_flags");
+        halo_ar_check_extent(seq_ctrs, 2L * HALO_AR_WIDE_MAX_BLOCKS * (long)sizeof(unsigned int),
+                             "ar_rmsnorm_had_quant_i8g_4rank", "seq_ctrs");
+        for (int i = 0; i < NPEERS; ++i) {
+            halo_ar_check_extent(ps[i], slot_bytes, "ar_rmsnorm_had_quant_i8g_4rank", "peer scratch");
+            halo_ar_check_extent(pf[i], flag_bytes, "ar_rmsnorm_had_quant_i8g_4rank", "peer flags");
+        }
+    } catch (...) {
+        return -8;
+    }
+
+    HaloFqArWideKargs<WS> K{};
+    K.peers         = peers;
+    K.x             = (uint16_t*)x;
+    K.res           = (uint16_t*)res;
+    K.w             = (const void*)w;
+    K.y             = (uint16_t*)y;
+    K.q             = (uint8_t*)q;
+    K.s             = (float*)s;
+    K.my_base       = (const int4*)my_scratch;
+    K.my_flags      = (unsigned int*)my_flags;
+    K.seq_ctrs      = (unsigned int*)seq_ctrs;
+    K.gate          = (long long*)gate;
+    K.gate_ctr      = (unsigned int*)gate_ctr;
+    K.M             = M;
+    K.n             = (uint32_t)n;
+    K.nkb           = (uint32_t)nkb;
+    K.eps           = eps;
+    K.wadd          = wadd;
+    K.r_ld          = (uint32_t)r_ld;
+    K.y_ld          = (uint32_t)y_ld;
+    K.q_ld          = (uint32_t)q_ld;
+    K.s_ld          = (uint32_t)s_ld;
+    K.slot_stride16 = (int)slot_stride16;
+    K.rank          = rank;
+    K.drain         = drain;
+    K.acq           = acq;
+    K.pub           = pub;
+
+    const int thr = (n == 2048) ? 256 : halo_act_threads(M, n);
+    const size_t lds_bytes = (size_t)n * sizeof(uint16_t);
+    int emit_rc = RAD_OK;
+#define HALO_ARH4_LAUNCH(WF, RS, T, CH)                                                            \
+    emit_rc = HALO_EMIT((RadStream)(uintptr_t)stream,                                              \
+                        (ar_rmsnorm_had_quant_i8g_wide_kernel<WF, RS, T, 2u, WS, CH>),             \
+                        dim3((uint32_t)nb), dim3(T), lds_bytes, K)
+#define HALO_ARH4_C(WF, RS, T)                                                                     \
+    do { if (chain) HALO_ARH4_LAUNCH(WF, RS, T, r4dchain);                                         \
+         else       HALO_ARH4_LAUNCH(WF, RS, T, HaloUnchained); } while (0)
+#define HALO_ARH4_T(WF, RS)                                                                        \
+    do { if (thr == 256)      HALO_ARH4_C(WF, RS, 256);                                            \
+         else if (thr == 512) HALO_ARH4_C(WF, RS, 512);                                            \
+         else                 HALO_ARH4_C(WF, RS, 1024); } while (0)
+    if (w_f32) { if (res) HALO_ARH4_T(true, true);  else HALO_ARH4_T(true, false); }
+    else       { if (res) HALO_ARH4_T(false, true); else HALO_ARH4_T(false, false); }
+#undef HALO_ARH4_T
+#undef HALO_ARH4_C
+#undef HALO_ARH4_LAUNCH
+    if (emit_rc != RAD_OK) return -4;
+    return hipGetLastError() == hipSuccess ? 0 : -4;
+}
+
+extern "C" int halo_ar_gather_rmsnorm_had_quant_i8g(
+    long peer_scratch, long my_scratch, long peer_flags, long my_flags,
+    long seq_ctrs, long slot_stride16,
+    long ye, long ew, long sorted_or_inv, long w, long q, long s, long y, long x_out,
+    int M, int n, int top_k, float eps, float wadd, int w_f32, int ew_f32, int inv_given,
+    int ye_ld, int ew_ld, int y_ld, int x_ld, int q_ld, int s_ld,
+    long stream, int nblocks, int nthreads, int drain, int acq,
+    long inv_scratch, long ring_scratch, long ring_bytes,
+    int group, int chain, long gate, long gate_ctr) {
+    if (!peer_scratch || !my_scratch || !peer_flags || !my_flags || !seq_ctrs) return -1;
+    if (!ye || !ew || !sorted_or_inv || !w || !q || !s) return -1;
+    if (gate && !gate_ctr) return -1;
+    if (M <= 0 || n <= 0 || top_k < 1 || top_k > 64) return -2;
+    if (group != (int)kGroup && group != 2 * (int)kGroup) return -12;
+    if (n % group) return -12;
+    if ((size_t)n * sizeof(uint16_t) > 56 * 1024) return -6;
+    if (!ye_ld) ye_ld = n;
+    if (!ew_ld) ew_ld = top_k;
+    if (!y_ld) y_ld = n;
+    if (!x_ld) x_ld = n;
+    if (!q_ld) q_ld = n;
+    if ((ye_ld % 8) || (((uintptr_t)ye & 15u) != 0u)) return -5;
+    if (x_out && ((x_ld % 8) || (((uintptr_t)x_out & 15u) != 0u))) return -5;
+
+    const int wpr = n >> 3;
+    const long n16 = (long)M * wpr;
+    if (n16 > slot_stride16) return -7;
+    const bool wide = (group == 2 * (int)kGroup);
+    const int nkb = n / group;
+    if (!s_ld) s_ld = nkb;
+
+    if (!inv_given) {
+        if (!inv_scratch) return -9;
+        if (halo_ar_gather_inv(inv_scratch, sorted_or_inv, (long)M * top_k, stream) != 0)
+            return -4;
+    }
+    const int* inv_ptr = inv_given ? (const int*)sorted_or_inv : (const int*)inv_scratch;
+
+    int nb = nblocks < 1 ? 1 : nblocks;
+    if (nb > M) nb = M;
+    const int nbw = halo_ar_max_blocks();
+    if (nb > nbw) nb = nbw;
+    const int max_rpb = (M + nb - 1) / nb;
+
+    int4* loc_buf = (ring_scratch && (((uintptr_t)ring_scratch & 15u) == 0u) &&
+                     ring_bytes > 0 && (size_t)ring_bytes >= (size_t)n16 * 16u)
+                        ? (int4*)ring_scratch
+                        : nullptr;
+    constexpr size_t kGatherLdsCap = 32768u;
+    const size_t row_bytes = (size_t)n * sizeof(uint16_t);
+    const bool fit_lds_lv = (max_rpb == 1) || ((size_t)max_rpb * row_bytes <= kGatherLdsCap);
+    const int lds_rows = fit_lds_lv ? max_rpb : 0;
+    const size_t lds_bytes = (fit_lds_lv ? (size_t)max_rpb : 1u) * row_bytes;
+
+    HaloFqGatherArKargs K{};
+    K.ye            = (const uint16_t*)ye;
+    K.ew            = (const void*)ew;
+    K.inv           = inv_ptr;
+    K.w             = (const void*)w;
+    K.q             = (uint8_t*)q;
+    K.s             = (float*)s;
+    K.y             = (uint16_t*)y;
+    K.x_out         = (uint16_t*)x_out;
+    K.peer_base     = (int4*)peer_scratch;
+    K.my_base       = (const int4*)my_scratch;
+    K.peer_flags    = (unsigned int*)peer_flags;
+    K.my_flags      = (unsigned int*)my_flags;
+    K.seq_ctrs      = (unsigned int*)seq_ctrs;
+    K.ring_buf      = loc_buf;
+    K.gate          = (long long*)gate;
+    K.gate_ctr      = (unsigned int*)gate_ctr;
+    K.M             = M;
+    K.n             = (uint32_t)n;
+    K.top_k         = top_k;
+    K.nkb           = (uint32_t)nkb;
+    K.eps           = eps;
+    K.wadd          = wadd;
+    K.ye_ld         = (uint32_t)ye_ld;
+    K.ew_ld         = (uint32_t)ew_ld;
+    K.y_ld          = (uint32_t)y_ld;
+    K.x_ld          = (uint32_t)x_ld;
+    K.q_ld          = (uint32_t)q_ld;
+    K.s_ld          = (uint32_t)s_ld;
+    K.slot_stride16 = (int)slot_stride16;
+    K.lds_rows      = lds_rows;
+    K.drain         = drain;
+    K.acq           = acq;
+    K.nbw           = (unsigned int)nbw;
+
+    const int thr = nthreads ? nthreads : 256;
+    if (thr != 256 && thr != 512) return -6;
+    const bool ch = chain && inv_given && M <= 64;
+    int emit_rc = RAD_OK;
+#define HALO_AGQ_LAUNCH(EF, WF, T, SUB, CH)                                                        \
+    emit_rc = HALO_EMIT((RadStream)(uintptr_t)stream,                                              \
+                        (ar_gather_rmsnorm_had_quant_i8g_kernel<EF, WF, T, SUB, CH>),              \
+                        dim3((uint32_t)nb), dim3(T), lds_bytes, K)
+#define HALO_AGQ_C(EF, WF, T, SUB)                                                                 \
+    do { if (ch) HALO_AGQ_LAUNCH(EF, WF, T, SUB, r4dchain);                                        \
+         else    HALO_AGQ_LAUNCH(EF, WF, T, SUB, HaloUnchained); } while (0)
+#define HALO_AGQ_S(EF, WF, T)                                                                      \
+    do { if (wide) HALO_AGQ_C(EF, WF, T, 2u);                                                      \
+         else      HALO_AGQ_C(EF, WF, T, 1u); } while (0)
+#define HALO_AGQ_T(EF, WF)                                                                         \
+    do { if (thr == 512) HALO_AGQ_S(EF, WF, 512);                                                  \
+         else            HALO_AGQ_S(EF, WF, 256); } while (0)
+    if (ew_f32) { if (w_f32) HALO_AGQ_T(true, true);  else HALO_AGQ_T(true, false); }
+    else        { if (w_f32) HALO_AGQ_T(false, true); else HALO_AGQ_T(false, false); }
+#undef HALO_AGQ_T
+#undef HALO_AGQ_S
+#undef HALO_AGQ_C
+#undef HALO_AGQ_LAUNCH
+    if (emit_rc != RAD_OK) return -4;
+    return hipGetLastError() == hipSuccess ? 0 : -4;
 }
 
 // ============================================================== the plugin ABI entry points

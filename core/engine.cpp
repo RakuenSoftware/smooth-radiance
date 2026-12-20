@@ -18,6 +18,7 @@
 #include "build/rad_build.h"
 #include "device/device.h"
 #include "device/kfd_guard.h"
+#include "device/topo.h"
 #include "diag/trace_ring.h"
 #include "format/radfile.h"
 #include "gen_config.h"
@@ -1568,6 +1569,10 @@ void Engine::rank_loop(int index) {
     if (r.ctx.bind_thread() < 0) {
         RAD_ERR("rank %d: could not bind its device", index);
         step_status_.store(RAD_E_DEVICE, std::memory_order_release);
+    }
+    if (const int numa = rad::topo::pin_thread_for_device(r.device); numa >= 0) {
+        RAD_DEBUG("rank %d (device %d): pinned worker thread to NUMA node %d",
+                  index, r.device, numa);
     }
 
     for (;;) {

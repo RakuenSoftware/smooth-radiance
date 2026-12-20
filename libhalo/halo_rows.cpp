@@ -1809,6 +1809,23 @@ static const RadConstraint cArRmsNormHadQuantIq8r[] = {
     C_EQ("world_size", 2),
     C_P2P,
 };
+static const RadConstraint cArRmsNormHadQuantIq8r4[] = {
+    C_DIV("n", HALO_I8_GROUP_WIDE), C_EQ("group", HALO_I8_GROUP_WIDE), C_LE("n", 28672),
+    C_IN("dtype", "bf16"), C_EQ("world_size", 4), C_EQ("wire", 0),
+    C_P2P,
+};
+static const RadConstraint cArGatherRmsNormHadQuantI8g[] = {
+    C_GE("M", 1), C_DIV("n", HALO_FP8_BLOCK), C_EQ("group", HALO_FP8_BLOCK),
+    C_GE("top_k", 1), C_LE("top_k", 64), C_IN("dtype", "bf16"),
+    C_EQ("world_size", 2),
+    C_P2P,
+};
+static const RadConstraint cArGatherRmsNormHadQuantIq8r[] = {
+    C_GE("M", 1), C_DIV("n", HALO_I8_GROUP_WIDE), C_EQ("group", HALO_I8_GROUP_WIDE),
+    C_GE("top_k", 1), C_LE("top_k", 64), C_IN("dtype", "bf16"),
+    C_EQ("world_size", 2),
+    C_P2P,
+};
 /* hc_write's own bounds plus the all-reduce's: `n DIV 8` because `y` is pushed as 16B words, and
  * world_size 2 because the handshake is one peer flag per block. */
 static const RadConstraint cArHcWrite[] = {
@@ -3822,7 +3839,7 @@ ROW_DEV("ar_twoshot_4rank_exact", "all_reduce", "ar",
   HALO_XSTR(HALO_AR_WIDE_ONESHOT_MAX_ELEMS) " elements, two hops; shares the wide family's "
   "flag/seq/scratch set; message must shard evenly over the ranks; in place; cudagraph-safe",
     D_19,
-    HALO_PRIO_AR_TWOSHOT, cArTsExact4, ROW(tAr), nullptr, halo_rad_ar_init, halo_rad_ar_fini, halo_rad_ar_twoshot_4rank_exact, nullptr, nullptr, nullptr, halo_shape_all_reduce),
+    HALO_PRIO_AR_TWOSHOT, cArTsExact4, ROW(tAr), nullptr, halo_rad_ar_win_init, halo_rad_ar_fini, halo_rad_ar_twoshot_4rank_exact, nullptr, nullptr, nullptr, halo_shape_all_reduce),
 
 /* The row above at `overlap` 1: the same entry point and the same arithmetic, a narrow launch
  * that leaves the CUs to the compute running beside it (tArTs4Lane). */
@@ -3832,7 +3849,7 @@ ROW_DEV("ar_twoshot_4rank_exact_lane", "all_reduce", "ar",
   HALO_XSTR(HALO_AR_WIDE_ONESHOT_MAX_ELEMS) " elements; message must shard evenly over the ranks; "
   "in place; cudagraph-safe",
     "bf16 / fp16 / fp32 payload, fp32 accumulate in ascending rank order, bit-identical across ranks and to the wide row",
-    HALO_PRIO_AR_TWOSHOT + 1, cArTsExact4Lane, ROW(tArTs4Lane), nullptr, halo_rad_ar_init, halo_rad_ar_fini, halo_rad_ar_twoshot_4rank_exact, nullptr, nullptr, nullptr, halo_shape_all_reduce),
+    HALO_PRIO_AR_TWOSHOT + 1, cArTsExact4Lane, ROW(tArTs4Lane), nullptr, halo_rad_ar_win_init, halo_rad_ar_fini, halo_rad_ar_twoshot_4rank_exact, nullptr, nullptr, nullptr, halo_shape_all_reduce),
 
 ROW_DEV("ar_twoshot_8rank_exact", "all_reduce", "ar",
     D_34,
@@ -3846,7 +3863,7 @@ ROW_DEV("ar_gather_2rank", "all_gather", "ar",
     "all-gather, one-shot push over P2P IPC scratch, per-block flag handshake",
     "exactly 2 ranks, peer-accessible; y is [2 * numel] with rank r's input at r * numel; scratch sized by the full message; cudagraph-safe",
     D_15,
-    HALO_PRIO_AR_ONESHOT, cArGather2, ROW(tAr), nullptr, halo_rad_ar_init, halo_rad_ar_fini, halo_rad_ar_gather_2rank, nullptr, nullptr, nullptr, halo_shape_all_gather),
+    HALO_PRIO_AR_ONESHOT, cArGather2, ROW(tAr), nullptr, halo_rad_ar_win_init, halo_rad_ar_fini, halo_rad_ar_gather_2rank, nullptr, nullptr, nullptr, halo_shape_all_gather),
 
 ROW_DEV("ar_gather_4rank", "all_gather", "ar",
     "all-gather, one-shot push over P2P IPC scratch, per-block handshake",
@@ -3864,13 +3881,13 @@ ROW_DEV("ar_oneshot_2rank_exact", "all_reduce", "ar",
     "all-reduce (sum), one-shot push over P2P IPC scratch",
     "exactly 2 ranks, peer-accessible; scratch sized by the full message; cudagraph-safe",
     "bf16 / fp16 / fp32 payload, fp32 accumulate, bit-identical across ranks",
-    HALO_PRIO_AR_ONESHOT, cArExact, ROW(tAr), nullptr, halo_rad_ar_init, halo_rad_ar_fini, halo_rad_ar_oneshot_2rank_exact, nullptr, nullptr, nullptr, halo_shape_all_reduce),
+    HALO_PRIO_AR_ONESHOT, cArExact, ROW(tAr), nullptr, halo_rad_ar_win_init, halo_rad_ar_fini, halo_rad_ar_oneshot_2rank_exact, nullptr, nullptr, nullptr, halo_shape_all_reduce),
 
 ROW_DEV("ar_oneshot_2rank_wht6", "all_reduce", "ar",
     "all-reduce (sum) with a Walsh-Hadamard-rotated 6-bit wire payload -- lossy",
     "exactly 2 ranks, peer-accessible; groups of 64 elements; cudagraph-safe",
     "bf16 / fp16 payload, 6 bits + bf16 scale per group on the wire, fp32 accumulate",
-    HALO_PRIO_AR_ONESHOT, cArWht6, ROW(tAr), nullptr, halo_rad_ar_init, halo_rad_ar_fini, halo_rad_ar_oneshot_2rank_wht6, nullptr, nullptr, nullptr, halo_shape_all_reduce),
+    HALO_PRIO_AR_ONESHOT, cArWht6, ROW(tAr), nullptr, halo_rad_ar_win_init, halo_rad_ar_fini, halo_rad_ar_oneshot_2rank_wht6, nullptr, nullptr, nullptr, halo_shape_all_reduce),
 
 /* The two above at `overlap` 1: same entry points and arithmetic, with a launch that leaves the
  * CUs to the compute running beside it (tArLane). */
@@ -3878,13 +3895,13 @@ ROW_DEV("ar_oneshot_2rank_exact_lane", "all_reduce", "ar",
     "all-reduce (sum), one-shot push over P2P IPC scratch, narrow launch beside compute",
     "exactly 2 ranks, peer-accessible, overlap 1; scratch sized by the full message; cudagraph-safe",
     "bf16 / fp16 / fp32 payload, fp32 accumulate, bit-identical across ranks and to the wide row",
-    HALO_PRIO_AR_ONESHOT + 1, cArExactLane, ROW(tArLane), nullptr, halo_rad_ar_init, halo_rad_ar_fini, halo_rad_ar_oneshot_2rank_exact, nullptr, nullptr, nullptr, halo_shape_all_reduce),
+    HALO_PRIO_AR_ONESHOT + 1, cArExactLane, ROW(tArLane), nullptr, halo_rad_ar_win_init, halo_rad_ar_fini, halo_rad_ar_oneshot_2rank_exact, nullptr, nullptr, nullptr, halo_shape_all_reduce),
 
 ROW_DEV("ar_oneshot_2rank_wht6_lane", "all_reduce", "ar",
     "all-reduce (sum) with a Walsh-Hadamard-rotated 6-bit wire payload -- lossy; narrow launch beside compute",
     "exactly 2 ranks, peer-accessible, overlap 1; groups of 64 elements; cudagraph-safe",
     "bf16 / fp16 payload, 6 bits + bf16 scale per group on the wire, fp32 accumulate",
-    HALO_PRIO_AR_ONESHOT + 1, cArWht6Lane, ROW(tArLane), nullptr, halo_rad_ar_init, halo_rad_ar_fini, halo_rad_ar_oneshot_2rank_wht6, nullptr, nullptr, nullptr, halo_shape_all_reduce),
+    HALO_PRIO_AR_ONESHOT + 1, cArWht6Lane, ROW(tArLane), nullptr, halo_rad_ar_win_init, halo_rad_ar_fini, halo_rad_ar_oneshot_2rank_wht6, nullptr, nullptr, nullptr, halo_shape_all_reduce),
 
 ROW_DEV("ar_gather_3rank", "all_gather", "ar",
     "all-gather, one-shot push over P2P IPC scratch, the wide family's per-block handshake",
@@ -3897,12 +3914,12 @@ ROW_DEV("ar_oneshot_3rank_exact", "all_reduce", "ar",
   "above " HALO_XSTR(HALO_AR_WIDE_ONESHOT_MAX_ELEMS) " elements ar_twoshot_3rank_exact outranks it; "
   "cudagraph-safe",
     D_19,
-    HALO_PRIO_AR_ONESHOT, cArExact3, ROW(tAr), nullptr, halo_rad_ar_init, halo_rad_ar_fini, halo_rad_ar_oneshot_3rank_exact, nullptr, nullptr, nullptr, halo_shape_all_reduce),
+    HALO_PRIO_AR_ONESHOT, cArExact3, ROW(tAr), nullptr, halo_rad_ar_win_init, halo_rad_ar_fini, halo_rad_ar_oneshot_3rank_exact, nullptr, nullptr, nullptr, halo_shape_all_reduce),
 ROW_DEV("ar_oneshot_4rank_exact", "all_reduce", "ar",
     D_50,
     "exactly 4 ranks, all peer-accessible; one scratch slot per (parity, source rank); in place; cudagraph-safe",
     D_19,
-    HALO_PRIO_AR_ONESHOT, cArExact4, ROW(tAr), nullptr, halo_rad_ar_init, halo_rad_ar_fini, halo_rad_ar_oneshot_4rank_exact, nullptr, nullptr, nullptr, halo_shape_all_reduce),
+    HALO_PRIO_AR_ONESHOT, cArExact4, ROW(tAr), nullptr, halo_rad_ar_win_init, halo_rad_ar_fini, halo_rad_ar_oneshot_4rank_exact, nullptr, nullptr, nullptr, halo_shape_all_reduce),
 
 ROW_DEV("ar_oneshot_8rank_exact", "all_reduce", "ar",
     D_50,
@@ -4441,7 +4458,7 @@ ROW_DEV("ar_rmsnorm_quant_i8", "ar_rmsnorm_quant_i8", "quant",
     "the two-rank exact all-reduce and the junction after it -- post-norm of the reduced sum, residual add, scalar, RMS norm and quant_act_i8's quantiser -- in one kernel",
     "exactly 2 ranks; n a multiple of 16, x unpitched (it is the message); one block a row; exact wire",
     "bf16 in, int8 out in the w4a8 GEMM's fragment order with an f32 per-row scale; the reduced sum rounded to bf16 as the standalone exact all-reduce stores it",
-    HALO_PRIO_ONLY, cArRmsNormQuantI8, ROW(tAr), nullptr, halo_rad_ar_ln_init, halo_rad_ar_fini, halo_rad_ar_rmsnorm_quant_i8),
+    HALO_PRIO_ONLY, cArRmsNormQuantI8, ROW(tAr), nullptr, halo_rad_ar_ln_win_init, halo_rad_ar_fini, halo_rad_ar_rmsnorm_quant_i8),
 
 /* Its quant_act_i8g twin: the two-rank kernel with rmsnorm_quant_i8g's epilogue. No four-rank
  * form yet; a four-rank caller finds no row and issues the all-reduce apart. */
@@ -4449,7 +4466,7 @@ ROW_DEV("ar_rmsnorm_quant_i8g", "ar_rmsnorm_quant_i8g", "quant",
     "the two-rank exact all-reduce and the junction after it -- post-norm of the reduced sum, residual add, scalar, RMS norm and quant_act_i8g's quantiser -- in one kernel",
     "exactly 2 ranks; n a multiple of 128, x unpitched (it is the message); one block a row; exact wire; out_bf16 may be x's own buffer",
     "bf16 in, int8 out row-major with an f32 scale per (row, 128 columns); the reduced sum rounded to bf16 as the standalone exact all-reduce stores it",
-    HALO_PRIO_ONLY, cArRmsNormQuantI8g, ROW(tAr), nullptr, halo_rad_ar_ln_init, halo_rad_ar_fini, halo_rad_ar_rmsnorm_quant_i8g),
+    HALO_PRIO_ONLY, cArRmsNormQuantI8g, ROW(tAr), nullptr, halo_rad_ar_ln_win_init, halo_rad_ar_fini, halo_rad_ar_rmsnorm_quant_i8g),
 
 /* Its arithmetic is the four-rank exact all-reduce's fold followed by the two-rank form's
  * junction, each the code those two run, in every form (one-shot, tail, split). halo_selftest's
@@ -4459,7 +4476,7 @@ ROW_DEV("ar_rmsnorm_quant_i8_4rank", "ar_rmsnorm_quant_i8", "quant",
     "the four-rank exact one-shot all-reduce and the junction after it -- post-norm of the reduced sum, residual add, scalar, RMS norm and quant_act_i8's quantiser -- in one kernel",
     "exactly 4 ranks; n a multiple of 16, x unpitched (it is the message); a block owns whole rows; exact wire; one-shot ((ranks - 1) x the message a rank) -- for decode heights; from 5 to 32 rows (axis `tail`) the standalone two-shot with the junction as its tail; with `sp` the all-reduce split around the junction (reduce-scatter, the junction on this rank's rows, all-gather of the int8 codes), a block per local row, P2P",
     "bf16 in, int8 out in the w4a8 GEMM's fragment order with an f32 per-row scale; the reduced sum rounded to bf16 as the standalone exact all-reduce stores it",
-    HALO_PRIO_ONLY, cArRmsNormQuantI84, ROW(tArQ84), nullptr, halo_rad_ar_hc_wide_init, halo_rad_ar_fini, halo_rad_ar_rmsnorm_quant_i8_4rank, nullptr, nullptr, nullptr, nullptr),
+    HALO_PRIO_ONLY, cArRmsNormQuantI84, ROW(tArQ84), nullptr, halo_rad_ar_hc_wide_win_init, halo_rad_ar_fini, halo_rad_ar_rmsnorm_quant_i8_4rank, nullptr, nullptr, nullptr, nullptr),
 
 /* Unvalidated: the DPP row_xmask form of the fused all-reduce (the halo_xor_lane exchanges in
  * halo_ar_ln_had_quant_i8.hip) is compile-verified only, not measured or correctness-gated. */
@@ -4473,19 +4490,37 @@ ROW_DEV("ar_rmsnorm_quant_fp8", "ar_rmsnorm_quant_fp8", "quant",
     "the two-rank all-reduce and the residual add, RMS norm and block-scaled fp8 quantisation that always follow it, in one kernel; the all-reduce's output is never read back",
     "exactly 2 ranks; n a multiple of 8 and x unpitched, because x is the message and a block pushes its rows as 16B words; group 128; a block owns whole ROWS, so the block count is clamped to M; either wire, chosen by `wire` -- the rotated 6-bit payload additionally needs n to be a multiple of 512, so that a chunk never straddles a row; residual and out_bf16 may be null",
     "bf16 in, E4M3 out with an f32 scale per (row, 128 columns) and an optional bf16 out; codes taken over the BF16-ROUNDED norm output, and the reduced sum rounded to bf16 exactly as the standalone all-reduce of the SAME wire stores it -- byte-identical to the pair it replaces",
-    HALO_PRIO_ONLY, cArRmsNormQuantFp8, ROW(tAr), nullptr, halo_rad_ar_ln_init, halo_rad_ar_fini, halo_rad_ar_rmsnorm_quant_fp8, nullptr, nullptr, nullptr, halo_shape_ar_rmsnorm_quant_fp8, nullptr, halo_fuse_ar_rmsnorm_quant_fp8),
+    HALO_PRIO_ONLY, cArRmsNormQuantFp8, ROW(tAr), nullptr, halo_rad_ar_ln_win_init, halo_rad_ar_fini, halo_rad_ar_rmsnorm_quant_fp8, nullptr, nullptr, nullptr, halo_shape_ar_rmsnorm_quant_fp8, nullptr, halo_fuse_ar_rmsnorm_quant_fp8),
 
 ROW_DEV("ar_rmsnorm_had_quant_i8g", "ar_rmsnorm_had_quant_i8g", "quant",
     "the two-rank all-reduce and the residual add, RMS norm, 128-wide Hadamard and per-(row, 128) int8 quantisation that always follow it, in one kernel; the all-reduce's output is never read back",
     "exactly 2 ranks; n a multiple of 128 (a rotation block cannot straddle a row) and x unpitched; group 128; a block owns whole ROWS, so the block count is clamped to M; either wire, chosen by `wire` -- the rotated 6-bit payload additionally needs n to be a multiple of 512; residual and out_bf16 may be null",
     "bf16 in, int8 out with an f32 scale per (row, 128 columns) and an optional bf16 out of the UNROTATED norm output; x and the residual are ar_rmsnorm_quant_fp8's bytes, and the codes rmsnorm_had_quant_i8g's over the same norm output",
-    HALO_PRIO_ONLY, cArRmsNormHadQuantI8g, ROW(tAr), nullptr, halo_rad_ar_ln_init, halo_rad_ar_fini, halo_rad_ar_rmsnorm_had_quant_i8g, nullptr, nullptr, nullptr, halo_shape_ar_rmsnorm_had_quant_i8g),
+    HALO_PRIO_ONLY, cArRmsNormHadQuantI8g, ROW(tAr), nullptr, halo_rad_ar_ln_win_init, halo_rad_ar_fini, halo_rad_ar_rmsnorm_had_quant_i8g, nullptr, nullptr, nullptr, halo_shape_ar_rmsnorm_had_quant_i8g),
 
 ROW_DEV("ar_rmsnorm_had_quant_iq8r", "ar_rmsnorm_had_quant_i8g", "quant",
     "ar_rmsnorm_had_quant_i8g at IQ8R's group: each 128-wide half of a 256-column group rotated on its own, one int8 scale for the pair",
     "exactly 2 ranks; n a multiple of 256 and group 256; otherwise as ar_rmsnorm_had_quant_i8g",
     "bf16 in, int8 out with an f32 scale per (row, 256 columns) and an optional bf16 out of the UNROTATED norm output; x and the residual are ar_rmsnorm_quant_fp8's bytes, and the codes rmsnorm_had_quant_iq8r's over the same norm output",
-    HALO_PRIO_ONLY, cArRmsNormHadQuantIq8r, ROW(tAr), nullptr, halo_rad_ar_ln_init, halo_rad_ar_fini, halo_rad_ar_rmsnorm_had_quant_i8g, nullptr, nullptr, nullptr, halo_shape_ar_rmsnorm_had_quant_i8g),
+    HALO_PRIO_ONLY, cArRmsNormHadQuantIq8r, ROW(tAr), nullptr, halo_rad_ar_ln_win_init, halo_rad_ar_fini, halo_rad_ar_rmsnorm_had_quant_i8g, nullptr, nullptr, nullptr, halo_shape_ar_rmsnorm_had_quant_i8g),
+
+ROW_DEV("ar_rmsnorm_had_quant_iq8r_4rank", "ar_rmsnorm_had_quant_i8g", "quant",
+    "four-rank exact one-shot all-reduce and RMS norm + 128-wide Hadamard + IQ8R (256-group) int8 quantisation in one kernel",
+    "exactly 4 ranks, all peer-accessible; exact wire only (wire 0); n a multiple of 256 (n <= 28672) and group 256; x unpitched; wide transport; cudagraph-safe",
+    "bf16 in, int8 out with an f32 scale per (row, 256 columns) and optional bf16 out; ascending-rank fp32 fold into x, byte-identical to all_reduce + rmsnorm_had_quant_iq8r",
+    HALO_PRIO_ONLY, cArRmsNormHadQuantIq8r4, ROW(tAr), nullptr, halo_rad_ar_hc_wide_win_init, halo_rad_ar_fini, halo_rad_ar_rmsnorm_had_quant_i8g_4rank, nullptr, nullptr, nullptr, halo_shape_ar_rmsnorm_had_quant_i8g),
+
+ROW_DEV("ar_gather_rmsnorm_had_quant_i8g", "ar_gather_rmsnorm_had_quant_i8g", "quant",
+    "moe_gather, two-rank exact all-reduce, RMS norm, 128-wide Hadamard and per-(row, 128) int8 quantisation in one kernel",
+    "exactly 2 ranks; n a multiple of 128; top_k 1..64; group 128; exact wire only; optional out_bf16 and x_out",
+    "bf16 y_expert, f32/bf16 expert_w and norm gain, i32 sorted/inv; int8 codes and f32 scales out; byte-identical to moe_gather + exact all_reduce + rmsnorm_had_quant_i8g",
+    HALO_PRIO_ONLY, cArGatherRmsNormHadQuantI8g, ROW(tAr), nullptr, halo_rad_ar_ln_win_init, halo_rad_ar_fini, halo_rad_ar_gather_rmsnorm_had_quant_i8g, halo_rad_ar_gather_rmsnorm_had_quant_i8g_scratch, nullptr, nullptr, nullptr),
+
+ROW_DEV("ar_gather_rmsnorm_had_quant_iq8r", "ar_gather_rmsnorm_had_quant_i8g", "quant",
+    "ar_gather_rmsnorm_had_quant_i8g at IQ8R's 256-column scale group",
+    "exactly 2 ranks; n a multiple of 256; top_k 1..64; group 256; exact wire only; optional out_bf16 and x_out",
+    "bf16 y_expert, f32/bf16 expert_w and norm gain, i32 sorted/inv; int8 codes and f32 scales per 256 columns out",
+    HALO_PRIO_ONLY, cArGatherRmsNormHadQuantIq8r, ROW(tAr), nullptr, halo_rad_ar_ln_win_init, halo_rad_ar_fini, halo_rad_ar_gather_rmsnorm_had_quant_i8g, halo_rad_ar_gather_rmsnorm_had_quant_i8g_scratch, nullptr, nullptr, nullptr),
 
 ROW_DEV("ar_rmsnorm_post_quant_fp8", "ar_rmsnorm_post_quant_fp8", "quant",
     "the two-rank all-reduce, a post-norm of the reduced sum, the residual add, RMS norm and block-scaled fp8 quantisation in one kernel: a sandwich-norm junction (Gemma 3)",
@@ -4917,9 +4952,12 @@ struct HostTwin {
 };
 
 RadInitFn host_init_for(RadInitFn f) {
-    if (f == halo_rad_ar_init)         return halo_rad_ar_host_init;
-    if (f == halo_rad_ar_ln_init)      return halo_rad_ar_ln_host_init;
-    if (f == halo_rad_ar_hc_wide_init) return halo_rad_ar_hc_wide_host_init;
+    if (f == halo_rad_ar_init)             return halo_rad_ar_host_init;
+    if (f == halo_rad_ar_win_init)         return halo_rad_ar_win_host_init;
+    if (f == halo_rad_ar_ln_init)          return halo_rad_ar_ln_host_init;
+    if (f == halo_rad_ar_ln_win_init)      return halo_rad_ar_ln_win_host_init;
+    if (f == halo_rad_ar_hc_wide_init)     return halo_rad_ar_hc_wide_host_init;
+    if (f == halo_rad_ar_hc_wide_win_init) return halo_rad_ar_hc_wide_win_host_init;
     return nullptr;
 }
 
@@ -5168,7 +5206,15 @@ extern "C" int rad_kernel_chain(int i) {
                                                 "moe_gather_bf16", "plane_copy_bf16" };
     for (const char* p : kChainedHalo)
         if (std::strcmp(k->name, p) == 0) return 1;
-    static const char* const kChainedHostTwins[] = { "ar_hc_write_host", "ar_gather_hc_write_host" };
+    static const char* const kChainedHostTwins[] = {
+        "ar_hc_write_host", "ar_gather_hc_write_host",
+        "ar_oneshot_2rank_exact_host", "ar_oneshot_2rank_exact_lane_host",
+        "ar_twoshot_4rank_exact_host", "ar_twoshot_4rank_exact_lane_host",
+        "ar_gather_2rank_host", "ar_gather_4rank_host",
+        "ar_rmsnorm_had_quant_iq8r_4rank", "ar_rmsnorm_had_quant_iq8r_4rank_host",
+        "ar_gather_rmsnorm_had_quant_i8g", "ar_gather_rmsnorm_had_quant_iq8r",
+        "ar_gather_rmsnorm_had_quant_i8g_host", "ar_gather_rmsnorm_had_quant_iq8r_host",
+    };
     for (const char* p : kChainedHostTwins)
         if (std::strcmp(k->name, p) == 0) return 1;
     return 0;
@@ -5181,8 +5227,13 @@ extern "C" int rad_kernel_chain(int i) {
 extern "C" int rad_kernel_collective(int i) {
     const RadKernelInfo* k = rad_kernel_at(i);
     if (!k || !k->init) return 0;
-    const bool coll = host_init_for(k->init) != nullptr || k->init == halo_rad_ar_host_init ||
-                      k->init == halo_rad_ar_ln_host_init || k->init == halo_rad_ar_hc_wide_host_init;
+    const bool coll = host_init_for(k->init) != nullptr ||
+                      k->init == halo_rad_ar_host_init ||
+                      k->init == halo_rad_ar_win_host_init ||
+                      k->init == halo_rad_ar_ln_host_init ||
+                      k->init == halo_rad_ar_ln_win_host_init ||
+                      k->init == halo_rad_ar_hc_wide_host_init ||
+                      k->init == halo_rad_ar_hc_wide_win_host_init;
     if (!coll) return 0;
     /* The rows that end the engine's link hold themselves, through `link_gate`, as soon as the
      * peers' pushes have landed over P2P (RAD_LINK_ENDED); through the host mailbox they leave it
@@ -5201,6 +5252,8 @@ extern "C" int rad_kernel_collective(int i) {
         halo_rad_ar_twoshot_4rank_ti8, halo_rad_ar_gather_4rank,
         halo_rad_ar_hc_write_4rank, halo_rad_ar_gather_hc_write_4rank,
         halo_rad_ar_rmsnorm_quant_i8_4rank,
+        halo_rad_ar_rmsnorm_had_quant_i8g_4rank,
+        halo_rad_ar_gather_rmsnorm_had_quant_i8g,
     };
     for (RadLaunchFn f : kReleasing)
         if (k->launch == f) return 2;

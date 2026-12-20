@@ -40,6 +40,8 @@ int rad_cuda_blit_ranges(void* dst, const void* src, uint64_t prefix, const RadC
                          int n, void* stream);
 int rad_cuda_blit_copy(void* dst, const void* src, uint64_t bytes, void* stream);
 int rad_cuda_gate_wait(volatile uint32_t* flag, void* stream);
+int rad_cuda_link_gate_add(uint64_t* gate, int64_t delta, void* stream);
+int rad_cuda_link_yield_wait(const volatile uint64_t* gate, void* stream);
 }
 
 namespace rad {
@@ -218,6 +220,9 @@ const NvmlState& nvml() {
 
 constexpr int kMaxCudaDevices = 64;
 std::atomic<void*> g_nvml_handle[kMaxCudaDevices] = {};
+std::mutex         g_peer_mu;
+bool               g_peer_enabled[kMaxCudaDevices][kMaxCudaDevices] = {};
+uint64_t           g_claimed_cards_mask = 0;
 
 /* ------------------------------------------------------------------ devices */
 
@@ -363,6 +368,10 @@ int c_enable_peer(int self, int peer) {
     if (e != cudaSuccess && e != cudaErrorPeerAccessAlreadyEnabled)
         return cuda_fail(e, "cudaDeviceEnablePeerAccess");
     if (e == cudaErrorPeerAccessAlreadyEnabled) (void)cudaGetLastError();
+    if (self >= 0 && self < kMaxCudaDevices && peer >= 0 && peer < kMaxCudaDevices) {
+        std::lock_guard<std::mutex> lk(g_peer_mu);
+        g_peer_enabled[self][peer] = true;
+    }
     return RAD_OK;
 }
 
@@ -531,6 +540,64 @@ struct CudaGate {
 std::mutex                         g_gate_mu;
 std::unordered_map<RadStream, int> g_stream_gates;
 
+std::mutex                         g_stream_meta_mu;
+cudaStream_t                       g_primary_stream[kMaxCudaDevices] = {};
+cudaStream_t                       g_dma_stream[kMaxCudaDevices]     = {};
+uint64_t*                          g_link_gate[kMaxCudaDevices]      = {};
+std::unordered_map<RadStream, int> g_stream_dev;
+
+int stream_device(RadStream s) {
+    std::lock_guard<std::mutex> lk(g_stream_meta_mu);
+    auto it = g_stream_dev.find(s);
+    return it != g_stream_dev.end() ? it->second : current_cuda_device();
+}
+
+cudaStream_t primary_stream_for(int dev) {
+    if (dev < 0 || dev >= kMaxCudaDevices) return nullptr;
+    std::lock_guard<std::mutex> lk(g_stream_meta_mu);
+    return g_primary_stream[dev];
+}
+
+cudaStream_t dma_stream_for(int dev) {
+    if (dev < 0 || dev >= kMaxCudaDevices) return nullptr;
+    std::lock_guard<std::mutex> lk(g_stream_meta_mu);
+    if (g_dma_stream[dev]) return g_dma_stream[dev];
+    int prev = -1;
+    (void)cudaGetDevice(&prev);
+    (void)cudaSetDevice(dev);
+    cudaStream_t st = nullptr;
+    int lo = 0, hi = 0;
+    if (cudaDeviceGetStreamPriorityRange(&lo, &hi) == cudaSuccess && hi < lo) {
+        (void)cudaStreamCreateWithPriority(&st, cudaStreamNonBlocking, lo);
+    } else {
+        (void)cudaGetLastError();
+        (void)cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking);
+    }
+    if (prev >= 0 && prev != dev) (void)cudaSetDevice(prev);
+    g_dma_stream[dev] = st;
+    return st;
+}
+
+uint64_t* link_gate_for(int dev) {
+    if (dev < 0 || dev >= kMaxCudaDevices) return nullptr;
+    std::lock_guard<std::mutex> lk(g_stream_meta_mu);
+    if (g_link_gate[dev]) return g_link_gate[dev];
+    void* mem = nullptr;
+    if (cudaHostAlloc(&mem, 64, cudaHostAllocPortable | cudaHostAllocMapped) != cudaSuccess || !mem) {
+        (void)cudaGetLastError();
+        return nullptr;
+    }
+    *reinterpret_cast<uint64_t*>(mem) = 0ull;
+    void* dptr = nullptr;
+    if (cudaHostGetDevicePointer(&dptr, mem, 0) == cudaSuccess && dptr) {
+        g_link_gate[dev] = reinterpret_cast<uint64_t*>(dptr);
+    } else {
+        (void)cudaGetLastError();
+        g_link_gate[dev] = reinterpret_cast<uint64_t*>(mem);
+    }
+    return g_link_gate[dev];
+}
+
 int c_stream_create(RadStream* out, int high_priority) {
     if (!out) return RAD_E_INVAL;
     *out = nullptr;
@@ -546,7 +613,14 @@ int c_stream_create(RadStream* out, int high_priority) {
     } else {
         CUDA_TRY(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
     }
+    const int dev = current_cuda_device();
     *out = reinterpret_cast<RadStream>(st);
+    {
+        std::lock_guard<std::mutex> lk(g_stream_meta_mu);
+        g_stream_dev[*out] = dev;
+        if (!high_priority && dev >= 0 && dev < kMaxCudaDevices && !g_primary_stream[dev])
+            g_primary_stream[dev] = st;
+    }
     return RAD_OK;
 }
 
@@ -555,6 +629,17 @@ void c_stream_destroy(RadStream s) {
     {
         std::lock_guard<std::mutex> lk(g_gate_mu);
         g_stream_gates.erase(s);
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_stream_meta_mu);
+        auto it = g_stream_dev.find(s);
+        if (it != g_stream_dev.end()) {
+            const int dev = it->second;
+            if (dev >= 0 && dev < kMaxCudaDevices &&
+                g_primary_stream[dev] == reinterpret_cast<cudaStream_t>(s))
+                g_primary_stream[dev] = nullptr;
+            g_stream_dev.erase(it);
+        }
     }
     CUDA_NOTE(cudaStreamDestroy(reinterpret_cast<cudaStream_t>(s)));
 }
@@ -794,16 +879,304 @@ int c_memcpy_ranges_async(void* dst, const void* src, int64_t prefix, const RadC
     return RAD_OK;
 }
 
-int c_memcpy_list_async(const RadCopySeg* segs, int n, unsigned /*flags*/, RadStream s) {
-    RAD_TRY(check_stream(s, "rad_memcpy_list_async"));
-    if (n < 0 || (n > 0 && !segs)) return RAD_E_INVAL;
-    if (n == 0) return RAD_OK;
-    cudaStream_t st = reinterpret_cast<cudaStream_t>(s);
+constexpr int64_t kYieldChunkBytes = 2ll * 1024ll * 1024ll;
+
+int enqueue_copy_list(const RadCopySeg* segs, int n, unsigned flags, int dev, cudaStream_t st) {
+    const bool yield = (flags & RAD_COPY_YIELD) != 0u;
+    uint64_t* gate = yield ? link_gate_for(dev) : nullptr;
     for (int i = 0; i < n; ++i) {
         if (segs[i].bytes == 0) continue;
         if (!segs[i].dst || !segs[i].src || segs[i].bytes < 0) return RAD_E_INVAL;
-        CUDA_TRY(cudaMemcpyAsync(segs[i].dst, segs[i].src, (size_t)segs[i].bytes,
-                                 cudaMemcpyDefault, st));
+        if (gate && segs[i].bytes > kYieldChunkBytes) {
+            int64_t off = 0;
+            while (off < segs[i].bytes) {
+                const int64_t chunk = std::min<int64_t>(kYieldChunkBytes, segs[i].bytes - off);
+                if (rad_cuda_link_yield_wait(gate, (void*)st) != 0)
+                    return cuda_fail(cudaGetLastError(), "rad_cuda_link_yield_wait");
+                CUDA_TRY(cudaMemcpyAsync(static_cast<char*>(segs[i].dst) + off,
+                                         static_cast<const char*>(segs[i].src) + off,
+                                         (size_t)chunk, cudaMemcpyDefault, st));
+                off += chunk;
+            }
+        } else {
+            if (gate) {
+                if (rad_cuda_link_yield_wait(gate, (void*)st) != 0)
+                    return cuda_fail(cudaGetLastError(), "rad_cuda_link_yield_wait");
+            }
+            CUDA_TRY(cudaMemcpyAsync(segs[i].dst, segs[i].src, (size_t)segs[i].bytes,
+                                     cudaMemcpyDefault, st));
+        }
+    }
+    return RAD_OK;
+}
+
+int c_memcpy_list_async(const RadCopySeg* segs, int n, unsigned flags, RadStream s) {
+    RAD_TRY(check_stream(s, "rad_memcpy_list_async"));
+    if (n < 0 || (n > 0 && !segs)) return RAD_E_INVAL;
+    if (n == 0) return RAD_OK;
+    return enqueue_copy_list(segs, n, flags, stream_device(s), reinterpret_cast<cudaStream_t>(s));
+}
+
+int c_memcpy_list_event(const RadCopySeg* segs, int n, unsigned flags, const RadEvent* after,
+                        int n_after, const RadEvent* done, int n_done, RadStream s) {
+    RAD_TRY(check_stream(s, "rad_memcpy_list_event"));
+    if (n < 0 || (n > 0 && !segs) || n_after < 0 || n_done < 1 || !done) return RAD_E_INVAL;
+    const int dev = stream_device(s);
+    cudaStream_t dst_st = dma_stream_for(dev);
+    if (!dst_st) dst_st = reinterpret_cast<cudaStream_t>(s);
+    for (int i = 0; i < n_after; ++i) {
+        if (!after || !after[i]) return RAD_E_INVAL;
+        auto* ev = reinterpret_cast<CudaEvent*>(after[i]);
+        CUDA_TRY(cudaStreamWaitEvent(dst_st, ev->ev, 0));
+    }
+    if (n > 0) {
+        RAD_TRY(enqueue_copy_list(segs, n, flags, dev, dst_st));
+    }
+    for (int i = 0; i < n_done; ++i) {
+        if (!done[i]) return RAD_E_INVAL;
+        auto* ev = reinterpret_cast<CudaEvent*>(done[i]);
+        CUDA_TRY(cudaEventRecord(ev->ev, dst_st));
+    }
+    return RAD_OK;
+}
+
+int c_link_hold(RadStream s, int on) {
+    RAD_TRY(check_stream(s, "rad_link_hold"));
+    if (on < 0 || on > 2) return RAD_E_INVAL;
+    if (on == 2) return RAD_OK; /* already early-released by the collective kernel */
+    const int dev = stream_device(s);
+    uint64_t* gate = link_gate_for(dev);
+    if (!gate) return RAD_E_NOMEM;
+    const int64_t delta = (on == 1) ? 1ll : -1ll;
+    if (rad_cuda_link_gate_add(gate, delta, (void*)s) != 0)
+        return cuda_fail(cudaGetLastError(), "rad_cuda_link_gate_add");
+    return RAD_OK;
+}
+
+void* c_link_gate(RadStream s) {
+    if (!s) return nullptr;
+    return link_gate_for(stream_device(s));
+}
+
+int c_dma_lane(int device, char* out, int cap) {
+    if (!out || cap <= 0 || device < 0 || device >= c_count()) return RAD_E_INVAL;
+    std::snprintf(out, (size_t)cap,
+                  "CUDA Copy Engine (dedicated non-blocking DMA stream with link-yield)");
+    return RAD_OK;
+}
+
+/* ------------------------------------------------------------------ recorded passes (CUDA Graphs) */
+
+struct CudaTapeSeg {
+    cudaGraphExec_t exec    = nullptr;
+    cudaStream_t    stream  = nullptr;
+    int             n_nodes = 0;
+};
+
+struct CudaTape {
+    std::vector<CudaTapeSeg> segs;
+};
+
+struct CudaTapeRec {
+    cudaStream_t             stream      = nullptr;
+    bool                     capturing   = false;
+    bool                     failed      = false;
+    int                      pause_depth = 0;
+    std::vector<CudaTapeSeg> segs;
+};
+
+thread_local CudaTapeRec* t_cuda_rec = nullptr;
+
+bool cuda_graphs_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("RADIANCE_CUDA_GRAPH");
+        return !(e && e[0] == '0' && e[1] == '\0');
+    }();
+    return on;
+}
+
+bool cuda_tape_close_seg(CudaTapeRec* rec, bool launch_live) {
+    if (!rec || !rec->capturing) return true;
+    rec->capturing = false;
+    cudaGraph_t g = nullptr;
+    const cudaError_t ee = cudaStreamEndCapture(rec->stream, &g);
+    if (ee != cudaSuccess || !g) {
+        (void)cudaGetLastError();
+        if (g) (void)cudaGraphDestroy(g);
+        rec->failed = true;
+        device_set_error("cudaStreamEndCapture: %s", cudaGetErrorString(ee));
+        return false;
+    }
+    size_t n_nodes = 0;
+    (void)cudaGraphGetNodes(g, nullptr, &n_nodes);
+    cudaGraphExec_t exec = nullptr;
+    const cudaError_t ie = cudaGraphInstantiate(&exec, g, nullptr, nullptr, 0);
+    (void)cudaGraphDestroy(g);
+    if (ie != cudaSuccess || !exec) {
+        (void)cudaGetLastError();
+        rec->failed = true;
+        device_set_error("cudaGraphInstantiate: %s", cudaGetErrorString(ie));
+        return false;
+    }
+    if (launch_live) {
+        const cudaError_t le = cudaGraphLaunch(exec, rec->stream);
+        if (le != cudaSuccess) {
+            (void)cudaGetLastError();
+            (void)cudaGraphExecDestroy(exec);
+            rec->failed = true;
+            device_set_error("cudaGraphLaunch (initial): %s", cudaGetErrorString(le));
+            return false;
+        }
+    }
+    rec->segs.push_back(CudaTapeSeg{ exec, rec->stream, (int)n_nodes });
+    return true;
+}
+
+int c_tape_begin(void) {
+    if (!cuda_graphs_enabled()) return RAD_E_UNSUPPORTED;
+    if (t_cuda_rec) return RAD_E_STATE;
+    const int dev = current_cuda_device();
+    cudaStream_t st = primary_stream_for(dev);
+    if (!st) return RAD_E_UNSUPPORTED;
+    const cudaError_t be = cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal);
+    if (be != cudaSuccess) return cuda_fail(be, "cudaStreamBeginCapture");
+    auto* rec = new (std::nothrow) CudaTapeRec{};
+    if (!rec) {
+        cudaGraph_t g = nullptr;
+        (void)cudaStreamEndCapture(st, &g);
+        if (g) (void)cudaGraphDestroy(g);
+        return RAD_E_NOMEM;
+    }
+    rec->stream = st;
+    rec->capturing = true;
+    t_cuda_rec = rec;
+    return RAD_OK;
+}
+
+int c_tape_mark(void) {
+    if (!t_cuda_rec) return 0;
+    return (int)t_cuda_rec->segs.size() + (t_cuda_rec->capturing ? 1 : 0);
+}
+
+void c_tape_pause(int on) {
+    CudaTapeRec* rec = t_cuda_rec;
+    if (!rec) return;
+    if (on) {
+        if (++rec->pause_depth == 1 && rec->capturing) {
+            (void)cuda_tape_close_seg(rec, /*launch_live=*/true);
+        }
+    } else if (rec->pause_depth > 0) {
+        if (--rec->pause_depth == 0 && !rec->failed && !rec->capturing) {
+            const cudaError_t be =
+                cudaStreamBeginCapture(rec->stream, cudaStreamCaptureModeThreadLocal);
+            if (be == cudaSuccess) {
+                rec->capturing = true;
+            } else {
+                (void)cudaGetLastError();
+                rec->failed = true;
+                device_set_error("cudaStreamBeginCapture (resume): %s", cudaGetErrorString(be));
+            }
+        }
+    }
+}
+
+RadTape c_tape_end(int keep) {
+    CudaTapeRec* rec = t_cuda_rec;
+    t_cuda_rec = nullptr;
+    if (!rec) return nullptr;
+    if (rec->capturing) {
+        (void)cuda_tape_close_seg(rec, /*launch_live=*/keep != 0 && !rec->failed);
+    }
+    if (!keep || rec->failed || rec->segs.empty()) {
+        for (CudaTapeSeg& s : rec->segs)
+            if (s.exec) (void)cudaGraphExecDestroy(s.exec);
+        delete rec;
+        return nullptr;
+    }
+    auto* tape = new (std::nothrow) CudaTape{};
+    if (!tape) {
+        for (CudaTapeSeg& s : rec->segs)
+            if (s.exec) (void)cudaGraphExecDestroy(s.exec);
+        delete rec;
+        return nullptr;
+    }
+    tape->segs = std::move(rec->segs);
+    delete rec;
+    return reinterpret_cast<RadTape>(tape);
+}
+
+int c_tape_len(RadTape t) {
+    if (!t) return 0;
+    return (int)reinterpret_cast<CudaTape*>(t)->segs.size();
+}
+
+int c_tape_play(RadTape t, int from, int to) {
+    if (!t) return RAD_E_INVAL;
+    auto* tape = reinterpret_cast<CudaTape*>(t);
+    if (from < 0 || to < from || to > (int)tape->segs.size()) return RAD_E_INVAL;
+    for (int i = from; i < to; ++i) {
+        const CudaTapeSeg& seg = tape->segs[(size_t)i];
+        CUDA_TRY(cudaGraphLaunch(seg.exec, seg.stream));
+    }
+    return RAD_OK;
+}
+
+int c_tape_diff(RadTape a, RadTape b, char* why, int cap) {
+    auto* ta = reinterpret_cast<CudaTape*>(a);
+    auto* tb = reinterpret_cast<CudaTape*>(b);
+    if (!ta || !tb) {
+        if (why && cap > 0) std::snprintf(why, (size_t)cap, "null tape");
+        return 0;
+    }
+    if (ta->segs.size() != tb->segs.size()) {
+        if (why && cap > 0)
+            std::snprintf(why, (size_t)cap, "%zu CUDA graph segment(s) vs %zu",
+                          ta->segs.size(), tb->segs.size());
+        return (int)std::min(ta->segs.size(), tb->segs.size());
+    }
+    for (size_t i = 0; i < ta->segs.size(); ++i) {
+        if (ta->segs[i].stream != tb->segs[i].stream ||
+            ta->segs[i].n_nodes != tb->segs[i].n_nodes) {
+            if (why && cap > 0)
+                std::snprintf(why, (size_t)cap, "segment %zu: %d nodes vs %d",
+                              i, ta->segs[i].n_nodes, tb->segs[i].n_nodes);
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+void c_tape_destroy(RadTape t) {
+    if (!t) return;
+    auto* tape = reinterpret_cast<CudaTape*>(t);
+    for (CudaTapeSeg& s : tape->segs)
+        if (s.exec) CUDA_NOTE(cudaGraphExecDestroy(s.exec));
+    delete tape;
+}
+
+int c_tape_record(RadTape t, int i, int* kind, uint32_t* queue) {
+    if (!t || !kind || !queue) return RAD_E_INVAL;
+    auto* tape = reinterpret_cast<CudaTape*>(t);
+    if (i < 0 || i >= (int)tape->segs.size()) return RAD_E_INVAL;
+    *kind = 0;
+    *queue = (uint32_t)(uintptr_t)tape->segs[(size_t)i].stream;
+    return RAD_OK;
+}
+
+int c_tape_set_overlap(RadTape /*t*/, int /*i*/, int /*on*/) {
+    return RAD_OK;
+}
+
+void c_peer_launch(int /*on*/) {}
+
+int c_cards_claim(const int* cards, int n, int on) {
+    if (n < 0 || (n > 0 && !cards)) return RAD_E_INVAL;
+    std::lock_guard<std::mutex> lk(g_peer_mu);
+    for (int i = 0; i < n; ++i) {
+        if (cards[i] >= 0 && cards[i] < kMaxCudaDevices) {
+            if (on) g_claimed_cards_mask |= (1ull << (unsigned)cards[i]);
+            else    g_claimed_cards_mask &= ~(1ull << (unsigned)cards[i]);
+        }
     }
     return RAD_OK;
 }
@@ -913,16 +1286,63 @@ int c_vmem_protect(void* addr, int64_t bytes) {
     const VmmFns& v = vmm_fns();
     if (!v.ok || !addr || bytes <= 0) return RAD_E_INVAL;
     const int dev = current_cuda_device();
-    CUmemAccessDesc access{};
-    access.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-    access.location.id   = dev;
-    access.flags         = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-    const CUresult r = v.set_access(reinterpret_cast<CUdeviceptr>(addr), (size_t)bytes, &access, 1);
+    CUmemAccessDesc access[kMaxCudaDevices]{};
+    size_t n_acc = 0;
+    access[n_acc].location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    access[n_acc].location.id   = dev;
+    access[n_acc].flags         = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+    ++n_acc;
+    if (dev >= 0 && dev < kMaxCudaDevices) {
+        std::lock_guard<std::mutex> lk(g_peer_mu);
+        for (int p = 0; p < kMaxCudaDevices; ++p) {
+            if (p != dev && g_peer_enabled[p][dev]) {
+                access[n_acc].location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+                access[n_acc].location.id   = p;
+                access[n_acc].flags         = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+                ++n_acc;
+            }
+        }
+    }
+    const CUresult r =
+        v.set_access(reinterpret_cast<CUdeviceptr>(addr), (size_t)bytes, access, n_acc);
     if (r != CUDA_SUCCESS) {
         device_set_error("cuMemSetAccess(%p, %lld): %s (%d)", addr, (long long)bytes,
                          cu_err_name(r), (int)r);
         return RAD_E_DEVICE;
     }
+    return RAD_OK;
+}
+
+int c_vmem_swap(void* a, void* b, int64_t bytes) {
+    const VmmFns& v = vmm_fns();
+    if (!v.ok || !a || !b || bytes <= 0) return RAD_E_INVAL;
+    if (a == b) return RAD_OK;
+    const uintptr_t ua = reinterpret_cast<uintptr_t>(a);
+    const uintptr_t ub = reinterpret_cast<uintptr_t>(b);
+    VmmMapping ma{}, mb{};
+    {
+        std::lock_guard<std::mutex> lk(g_vmm_mu);
+        auto ita = g_vmm_maps.find(ua);
+        auto itb = g_vmm_maps.find(ub);
+        if (ita == g_vmm_maps.end() || itb == g_vmm_maps.end() ||
+            ita->second.bytes != bytes || itb->second.bytes != bytes)
+            return RAD_E_UNSUPPORTED;
+        ma = ita->second;
+        mb = itb->second;
+    }
+    if (v.unmap(static_cast<CUdeviceptr>(ua), (size_t)bytes) != CUDA_SUCCESS ||
+        v.unmap(static_cast<CUdeviceptr>(ub), (size_t)bytes) != CUDA_SUCCESS)
+        return RAD_E_DEVICE;
+    if (v.map(static_cast<CUdeviceptr>(ua), (size_t)bytes, 0, mb.handle, 0) != CUDA_SUCCESS ||
+        v.map(static_cast<CUdeviceptr>(ub), (size_t)bytes, 0, ma.handle, 0) != CUDA_SUCCESS)
+        return RAD_E_DEVICE;
+    {
+        std::lock_guard<std::mutex> lk(g_vmm_mu);
+        g_vmm_maps[ua] = mb;
+        g_vmm_maps[ub] = ma;
+    }
+    RAD_TRY(c_vmem_protect(a, bytes));
+    RAD_TRY(c_vmem_protect(b, bytes));
     return RAD_OK;
 }
 
@@ -1002,9 +1422,10 @@ const DeviceBackend g_cuda = {
     c_host_wrote,
     c_memcpy_async, c_memcpy_2d_async, c_memset_async, c_memcpy_ranges_async,
     c_memcpy_list_async,
-    nullptr, nullptr,   /* link_hold, link_gate */
-    /* Recorded passes (tape_*): null for now; engine issues passes directly. */
-    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+    c_link_hold, c_link_gate,
+    /* Recorded passes (CUDA Graphs). */
+    c_tape_begin, c_tape_mark, c_tape_pause, c_tape_end, c_tape_len,
+    c_tape_play, c_tape_diff, c_tape_destroy, c_tape_record, c_tape_set_overlap,
 
     /* Elastic memory (CUDA Driver VMM). */
     c_vmem_granularity, c_vmem_reserve, c_vmem_release, c_vmem_commit, c_vmem_decommit,
@@ -1016,21 +1437,21 @@ const DeviceBackend g_cuda = {
     c_peer_access,
     c_pci_address,
     c_runtime_version,
-    nullptr,            /* dma_lane */
-    /* Expert prefetch (xp_*): null -> rad_xp_supported() == 0 cleanly. */
+    c_dma_lane,
+    /* Expert prefetch (xp_*): null -> rad_xp_supported() == 0 cleanly until CUDA xp kernels land. */
     nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
 
     c_stream_gate, c_gate_open, c_gate_room,
     nullptr,                     /* event_dma */
     c_map_file,                  /* map_file */
     nullptr,                     /* stuck_ms */
-    nullptr, nullptr,            /* vmem_commit_host, vmem_swap */
+    nullptr, c_vmem_swap,        /* vmem_commit_host, vmem_swap */
     c_vmem_commit_units,
     nullptr,                     /* vmem_trim */
-    nullptr, nullptr,            /* peer_launch, cards_claim */
+    c_peer_launch, c_cards_claim,
     nullptr, nullptr,            /* stream_counts, stream_trim */
     c_memcpy_2d_cvt_async,
-    nullptr,                     /* memcpy_list_event */
+    c_memcpy_list_event,
     nullptr,                     /* xp_after */
     nullptr,                     /* event_dma_complete */
 };

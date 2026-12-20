@@ -861,7 +861,6 @@ extern "C" int RAD_AR_FN(rad_ar_init)(const RadParam* p, int n_p, int rank, int 
 extern "C" int RAD_AR_FN(rad_ar_host_init)(const RadParam* p, int n_p, int rank, int world, void** out) {
     return ar_init(p, n_p, rank, world, 1, 0, out);
 }
-#if RAD_AR_EXTENDED
 /* A row opts its entry in by naming this as its init - the row's gate, and only that: the instance is
  * bounded as well only when the model asks for bounded slots (`--ar-slots`, ar_gates above). */
 extern "C" int RAD_AR_FN(rad_ar_win_init)(const RadParam* p, int n_p, int rank, int world,
@@ -872,7 +871,6 @@ extern "C" int RAD_AR_FN(rad_ar_win_host_init)(const RadParam* p, int n_p, int r
                                                void** out) {
     return ar_init(p, n_p, rank, world, 1, 1, out);
 }
-#endif
 
 /* The fused all-reduce + norm declares `M` (range) and `n` instead of `numel`; the bound is
  * M * n, over the same world and buffers. */
@@ -904,7 +902,6 @@ static int ar_ln_init(const RadParam* p, int n_p, int rank, int world, int host,
     return ar_mn_acquire(p, n_p, rank, world, host, row_window, out);
 }
 
-#if RAD_AR_EXTENDED
 extern "C" int RAD_AR_FN(rad_ar_ln_win_init)(const RadParam* p, int n_p, int rank, int world,
                                              void** out) {
     return ar_ln_init(p, n_p, rank, world, 0, 1, out);
@@ -913,7 +910,6 @@ extern "C" int RAD_AR_FN(rad_ar_ln_win_host_init)(const RadParam* p, int n_p, in
                                                   void** out) {
     return ar_ln_init(p, n_p, rank, world, 1, 1, out);
 }
-#endif
 extern "C" int RAD_AR_FN(rad_ar_ln_init)(const RadParam* p, int n_p, int rank, int world, void** out) {
     return ar_ln_init(p, n_p, rank, world, 0, 0, out);
 }
@@ -940,7 +936,6 @@ static int ar_hc_wide_init(const RadParam* p, int n_p, int rank, int world, int 
     return ar_mn_acquire(p, n_p, rank, world, host, row_window, out);
 }
 
-#if RAD_AR_EXTENDED
 extern "C" int RAD_AR_FN(rad_ar_hc_wide_win_init)(const RadParam* p, int n_p, int rank, int world,
                                                   void** out) {
     return ar_hc_wide_init(p, n_p, rank, world, 0, 1, out);
@@ -949,7 +944,6 @@ extern "C" int RAD_AR_FN(rad_ar_hc_wide_win_host_init)(const RadParam* p, int n_
                                                        int world, void** out) {
     return ar_hc_wide_init(p, n_p, rank, world, 1, 1, out);
 }
-#endif
 extern "C" int RAD_AR_FN(rad_ar_hc_wide_init)(const RadParam* p, int n_p, int rank, int world,
                                        void** out) {
     return ar_hc_wide_init(p, n_p, rank, world, 0, 0, out);
@@ -1010,12 +1004,10 @@ extern "C" void RAD_AR_FN(rad_ar_fini)(void* instance) {
     release((ArInst*)instance);
 }
 
-#if RAD_AR_EXTENDED
 /* Whether an instance's slot holds a whole message (1) or one window (0). */
 extern "C" int RAD_AR_FN(ar_instance_whole)(const void* instance) {
     return instance ? ((const ArInst*)instance)->whole : -1;
 }
-#endif
 
 /* ------------------------------------------------------------------ launch helpers */
 
@@ -2175,12 +2167,13 @@ extern "C" int RAD_AR_FN(rad_ar_rmsnorm_quant_fp8)(const RadArgs* a, RadStream s
 extern "C" int RAD_AR_FN(rad_ar_rmsnorm_had_quant_i8g)(const RadArgs* a, RadStream s) {
     return rad_ar_rmsnorm_quant(a, s, true);
 }
-#if RAD_AR_EXTENDED
 
 /* Four-rank exact one-shot all-reduce + RMS norm + 128-wide Hadamard + IQ8R (256-group) int8
- * quantisation on the wide transport (r4d_fused_quant.hip's ar_rmsnorm_had_quant_i8g_wide_kernel). */
+ * quantisation on the wide transport (ar_rmsnorm_had_quant_i8g_wide_kernel). */
 extern "C" int RAD_AR_FN(rad_ar_rmsnorm_had_quant_i8g_4rank)(const RadArgs* a, RadStream s) {
+#if RAD_AR_EXTENDED
     traffic_uncounted_rank();
+#endif
     const ArInst* in = (const ArInst*)(a ? a->instance : nullptr);
     if (!in) return RAD_E_STATE;
     if (in->world != 4) return RAD_E_SHAPE;
@@ -2257,7 +2250,6 @@ extern "C" int RAD_AR_FN(rad_ar_rmsnorm_had_quant_i8g_4rank)(const RadArgs* a, R
     }
     return RAD_OK;
 }
-#endif
 
 /* ar_rmsnorm: ar_rmsnorm_quant_fp8 without the quantiser, for a block whose linears read the bf16
  * norm output (arch/common's bf16 blocks). Its operands are that op's minus `q` and `scale`, with
@@ -3183,6 +3175,7 @@ int RAD_AR_FN(ar_traffic_rank)(int rank, long long* to, int cap, long long* rout
     if (uncounted) *uncounted = g_ar_uncounted[rank].load(std::memory_order_relaxed);
     return kTrRoutes;
 }
+#endif
 
 /* Whether an init is one of the windowed ones - the row's half of the two gates. */
 extern "C" int RAD_AR_FN(ar_init_windows)(RadInitFn init) {
@@ -3206,7 +3199,6 @@ extern "C" int RAD_AR_FN(ar_row_decl_ok)(RadInitFn init, RadLaunchFn launch) {
            launch == RAD_AR_FN(rad_ar_rmsnorm_quant_i8g) ||
            launch == RAD_AR_FN(rad_ar_rmsnorm_quant_i8_4rank);
 }
-#endif
 
 #undef RAD_AR_SYM
 #undef RAD_AR_FN
