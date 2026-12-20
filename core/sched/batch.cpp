@@ -1180,7 +1180,9 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
             const int64_t gq = (k_bound_tokens + bs - 1) / bs;
             pitch = ((reach + bs - 1) / bs + gq - 1) / gq * gq;
             if (need > pitch) pitch = bound_bucket(need, gq);
-            if (pitch > s.groups[gi].max_blocks) pitch = s.groups[gi].max_blocks;
+            const int64_t ctx_blocks = (max_ctx_ + bs - 1) / bs;
+            const int64_t pitch_cap = std::min(s.groups[gi].max_blocks, std::max(need, ctx_blocks));
+            if (pitch > pitch_cap) pitch = pitch_cap;
         }
         pitch_[gi] = pitch;
         pay_need += n_seq * pitch * (int64_t)sizeof(int32_t);

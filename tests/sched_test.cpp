@@ -12117,3 +12117,144 @@ TEST(fail_media_item_fails_owning_request_and_cancels_siblings) {
     REQUIRE(got != nullptr);
     CHECK_EQ((int)got->state, (int)ReqState::Failed);
 }
+
+/* Near max_ctx, BatchBuilder's rounded reach = ctx_bound + max_q + 2*(n_spec+1) overshoots max_ctx.
+ * block_table_pitch must stay within ceil(max_ctx / block_size) unless a sequence genuinely holds
+ * more blocks; otherwise sparse-attention score planes sized at max_ctx (mistrallarge5 sdsa) abort
+ * on pass 2 of the final prefill step. */
+TEST(block_table_pitch_does_not_exceed_max_ctx_blocks_near_context_limit) {
+    Fixture f(/*blocks=*/320, /*states=*/64, /*max_tok=*/2048, /*max_ctx=*/4096);
+    f.cfg.max_seqs = 2;
+    f.cfg.prefix_cache = false;
+    f.cfg.n_spec = 3;
+    f.cfg.draft_window = DraftWindow::Fixed;
+    f.prog.drafter.kind = RAD_DRAFT_SERIAL;
+    f.prog.drafter.depth = 3;
+    CHECK_OK(f.start());
+
+    /* 3968 > 3072 -> bound_bucket(3968, 1024) == 4096 == max_ctx. */
+    const uint64_t id = f.submit(3968, 64);
+    REQUIRE(id != 0);
+    const RadBatch* last_prefill = nullptr;
+    for (;;) {
+        last_prefill = f.step_req();
+        REQUIRE(last_prefill != nullptr);
+        if (f.sch.plan().e[0].produces_token) break;
+        f.commit_plain();
+    }
+
+    int rounds = 3;
+    Scheduler::SerialRow rows[4];
+    CHECK_EQ(f.sch.serial_begin(&rounds, rows, 4), 1);
+    const RadBatch* hb = f.sch.serial_batch(0, 16);
+    REQUIRE(hb != nullptr);
+    CHECK(hb->kv[0].block_table_pitch <= 256);
+
+    const RadBatch* r2 = f.sch.serial_batch(2, 16);
+    REQUIRE(r2 != nullptr);
+    CHECK_EQ(r2->draft_pass, 2);
+    CHECK(r2->kv[0].block_table_pitch <= 256);
+    f.sch.serial_end(2);
+    f.commit_plain();
+
+    /* Next decode step also has ctx_len == 3969 -> ctx_bound == 4096. */
+    const RadBatch* b3 = f.step_req();
+    REQUIRE(b3 != nullptr);
+    CHECK(b3->kv[0].block_table_pitch <= 256);
+    f.commit_plain();
+}
+
+/* Fixed-depth load throttling (--draft-depth-load on, --draft-depth fixed, --draft-depth-load-from
+ * 2, --draft-depth-load-min 0): MTP runs ONLY when 1 session is active. Any 2+ active sessions
+ * (both decoding, 1 decoding + 1 prefilling, or 1 running + 1 queued) disable speculation while
+ * keeping the history pass synced so 1-session MTP resumes immediately once load drops. */
+TEST(fixed_depth_load_disables_mtp_whenever_two_or_more_sessions_active) {
+    {
+        Fixture f(/*blocks=*/256, /*states=*/64, /*max_tok=*/128, /*max_ctx=*/4096);
+        f.cfg.max_seqs = 4;
+        f.cfg.prefix_cache = false;
+        f.cfg.n_spec = 3;
+        f.cfg.draft_window = DraftWindow::Fixed;
+        f.cfg.draft_depth_adaptive = false;
+        f.cfg.draft_depth_load = true;
+        f.cfg.draft_depth_load_from = 2;
+        f.cfg.draft_depth_load_min = 0;
+        f.prog.drafter.kind = RAD_DRAFT_SERIAL;
+        f.prog.drafter.depth = 3;
+        CHECK_OK(f.start());
+
+        /* 1 active session: MTP drafts normally. */
+        const uint64_t a = f.submit(32, 64);
+        REQUIRE(a != 0);
+        REQUIRE(f.step_req() != nullptr);
+        int rounds = 3;
+        Scheduler::SerialRow rows[4];
+        CHECK_EQ(f.sch.serial_begin(&rounds, rows, 4), 1);
+        CHECK_EQ(rounds, 3);
+        f.commit_plain();
+        f.sch.serial_end(3);
+
+        /* 1 decoding + 1 prefilling (256 tokens > max_tok 128): only 1 produces_token row,
+         * yet 2 sessions are active -> MTP must NOT draft, history pass still runs. */
+        const uint64_t b = f.submit(256, 64);
+        REQUIRE(b != 0);
+        REQUIRE(f.step_req() != nullptr);
+        rounds = 3;
+        CHECK_EQ(f.sch.serial_begin(&rounds, rows, 4), 0);
+        const RadBatch* hb = f.sch.serial_batch(0, 2);
+        REQUIRE(hb != nullptr);
+        CHECK_EQ(hb->n_draft_out, 0);
+        CHECK(f.sch.serial_batch(2, 2) == nullptr);
+        f.commit_plain();
+        f.sch.serial_end(0);
+
+        /* Finish B's prefill -> both A and B decoding -> still 0 draft rows. */
+        while (f.sch.find(b)->n_computed < 256) {
+            REQUIRE(f.step_req() != nullptr);
+            rounds = 3;
+            CHECK_EQ(f.sch.serial_begin(&rounds, rows, 4), 0);
+            f.commit_plain();
+            f.sch.serial_end(0);
+        }
+        REQUIRE(f.step_req() != nullptr);
+        rounds = 3;
+        CHECK_EQ(f.sch.serial_begin(&rounds, rows, 4), 0);
+        f.commit_plain();
+        f.sch.serial_end(0);
+
+        /* Cancel B -> back to 1 active session -> MTP immediately resumes. */
+        CHECK_OK(f.sch.cancel(b));
+        REQUIRE(f.step_req() != nullptr);
+        rounds = 3;
+        CHECK_EQ(f.sch.serial_begin(&rounds, rows, 4), 1);
+        CHECK_EQ(rounds, 3);
+        f.commit_plain();
+        f.sch.serial_end(3);
+    }
+
+    /* 1 running + 1 waiting in queue -> 2 active sessions -> MTP disabled. */
+    {
+        Fixture f(/*blocks=*/256, /*states=*/64, /*max_tok=*/128, /*max_ctx=*/4096);
+        f.cfg.max_seqs = 1;
+        f.cfg.prefix_cache = false;
+        f.cfg.n_spec = 3;
+        f.cfg.draft_window = DraftWindow::Fixed;
+        f.cfg.draft_depth_adaptive = false;
+        f.cfg.draft_depth_load = true;
+        f.cfg.draft_depth_load_from = 2;
+        f.cfg.draft_depth_load_min = 0;
+        f.prog.drafter.kind = RAD_DRAFT_SERIAL;
+        f.prog.drafter.depth = 3;
+        CHECK_OK(f.start());
+
+        const uint64_t a = f.submit(32, 64);
+        const uint64_t b = f.submit(32, 64);
+        REQUIRE(a != 0 && b != 0);
+        REQUIRE(f.step_req() != nullptr);
+        int rounds = 3;
+        Scheduler::SerialRow rows[4];
+        CHECK_EQ(f.sch.serial_begin(&rounds, rows, 4), 0);
+        f.commit_plain();
+        f.sch.serial_end(0);
+    }
+}
