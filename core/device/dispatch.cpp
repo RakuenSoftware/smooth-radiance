@@ -907,6 +907,7 @@ int  rad_stream_sync(RadStream s) {
 namespace rad {
 
 bool    tape_supported()       { return dev()->tape_begin != nullptr; }
+void    tape_set_stream(RadStream s) { if (dev()->tape_set_stream) dev()->tape_set_stream(s); }
 int     dev_vram_used(int device, int64_t* out) {
     return dev()->vram_used ? dev()->vram_used(device, out) : RAD_E_UNSUPPORTED;
 }

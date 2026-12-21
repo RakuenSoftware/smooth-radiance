@@ -480,6 +480,9 @@ struct DeviceBackend {
     /* ---- rad_event_dma_complete; null wherever event_dma is. Last, so a backend that fills this
      * table by position leaves it null. */
     int     (*event_dma_complete)(RadEvent e, RadStream s);
+    /* ---- bind the stream that the calling thread's next tape_begin() should capture (CUDA Graphs
+     * capture one stream; AQL captures all streams of the thread and leaves this null). */
+    void    (*tape_set_stream)(RadStream s);
 };
 
 
@@ -487,6 +490,7 @@ const DeviceBackend* host_backend(void);
 
 /* The current backend's recorded passes; RAD_E_UNSUPPORTED (or null) from one that has none. */
 bool    tape_supported();
+void    tape_set_stream(RadStream s);
 int     tape_begin();
 int     tape_mark();
 void    tape_pause(bool on);

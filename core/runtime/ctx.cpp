@@ -1216,6 +1216,7 @@ Ctx::LinkTraffic Ctx::traffic() const {
 int Ctx::record_pass(const RadBatch* b, uint64_t key, PassTape* out) {
     *out = PassTape{};
     out->key = key;
+    tape_set_stream(stream_);
     if (tape_begin() < 0) { arch_step_(this, b); return 0; }
     const int64_t i0 = n_issues_, c0 = ar_calls_.load(), y0 = ar_bytes_.load();
     LinkTraffic tr0;

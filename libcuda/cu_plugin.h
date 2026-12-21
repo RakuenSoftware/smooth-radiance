@@ -56,6 +56,7 @@ int cu_rad_gate_had_quant_i8g(const RadArgs*, RadStream);
 int cu_rad_gated_had_quant_i8g(const RadArgs*, RadStream);
 int cu_rad_quant_act_fp8(const RadArgs*, RadStream);
 int cu_rad_rmsnorm_quant_fp8(const RadArgs*, RadStream);
+int cu_rad_gated_quant_fp8(const RadArgs*, RadStream);
 
 /* --- MoE GEMM, Router, Scatter & Gather (cu_moe.cu) --- */
 int cu_rad_moe_gemm_bf16(const RadArgs*, RadStream);

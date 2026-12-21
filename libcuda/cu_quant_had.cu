@@ -8,6 +8,7 @@
  *   - gate_had_quant_i8g      (silu/sigmoid over strided gate & x, optional bf16 out)
  *   - quant_act_fp8           (group 128 E4M3)
  *   - rmsnorm_quant_fp8       (group 128 E4M3 + GemmaRMSNorm)
+ *   - gated_quant_fp8         (silu/sigmoid over packed [M, 2n], group 128 E4M3, optional bf16 out)
  *
  * Numeric contract: matches libref bit-for-bit on FWHT128 butterfly order and int8/fp8 rounding.
  */
@@ -264,6 +265,41 @@ __global__ __launch_bounds__(kThr) void quant_act_fp8_kernel(
     const int col = g * 128 + lane * 4;
     float v[4];
     ld_bf4(x + row * xp + col, v);
+    float m = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+    m = wave_max(m);
+    const float sc = m > 0.0f ? m * (1.0f / 448.0f) : 1.0f;
+    const float inv = 1.0f / sc;
+    if (lane == 0) s[row * sp + g] = sc;
+    uint32_t pk = 0u;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) pk |= (f32_to_e4m3(v[j] * inv) & 0xffu) << (8 * j);
+    *reinterpret_cast<uint32_t*>(q + row * qp + col) = pk;
+}
+
+template <int ACT, bool WOUT>
+__global__ __launch_bounds__(kThr) void gated_quant_fp8_kernel(
+    const uint16_t* __restrict__ gu, uint16_t* __restrict__ ob, uint8_t* __restrict__ q,
+    float* __restrict__ s, int n, int nkb, int gp, int yp, int qp, int sp, int64_t work) {
+    const int lane = (int)threadIdx.x & 31;
+    const int wave = (int)threadIdx.x >> 5;
+    const int64_t idx = (int64_t)blockIdx.x * 4 + wave;
+    if (idx >= work) return;
+
+    const int64_t row = idx / nkb;
+    const int g = (int)(idx % nkb);
+    const int col = g * 128 + lane * 4;
+    float ga[4], up[4], v[4];
+    ld_bf4(gu + row * gp + col, ga);
+    ld_bf4(gu + row * gp + n + col, up);
+    uint16_t h[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float sig = 1.0f / (1.0f + expf(-ga[j]));
+        const float act = (ACT == 0) ? (ga[j] * sig) : sig;
+        h[j] = f32_to_bf16(act * up[j]);
+        v[j] = bf16_to_f32(h[j]);
+    }
+    if constexpr (WOUT) st_bf4(ob + row * yp + col, h);
     float m = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
     m = wave_max(m);
     const float sc = m > 0.0f ? m * (1.0f / 448.0f) : 1.0f;
@@ -592,6 +628,41 @@ extern "C" int cu_rad_quant_act_fp8(const RadArgs* a, RadStream stream) {
     quant_act_fp8_kernel<<<grid, kThr, 0, (cudaStream_t)stream>>>(
         (const uint16_t*)X->data, (uint8_t*)Q->data, (float*)S->data,
         (int)nkb, (int)xp, (int)qp, (int)sp, work);
+    return cudaGetLastError() == cudaSuccess ? RAD_OK : RAD_E_DEVICE;
+}
+
+extern "C" int cu_rad_gated_quant_fp8(const RadArgs* a, RadStream stream) {
+    if (!a) return RAD_E_INVAL;
+    const RadTensor* GU = cu_opt(a, 0);
+    const RadTensor* Q  = cu_opt(a, 1);
+    const RadTensor* S  = cu_opt(a, 2);
+    const RadTensor* OB = cu_opt(a, 3);
+    if (!GU || !Q || !S || !q_dtype_bf16(a)) return RAD_E_INVAL;
+    if (Q->dtype != RAD_F8E4M3 || S->dtype != RAD_F32) return RAD_E_DTYPE;
+    const int act = q_act(a, 0);
+    if (act < 0) return RAD_E_UNSUPPORTED;
+    const int64_t grp = cu_geti_or(a, "group", 128);
+    const int64_t n = cu_geti_or(a, "n", 0);
+    if (grp != 128 || n <= 0 || (n % 128) != 0 || cu_numel(GU) % (2 * n)) return RAD_E_SHAPE;
+    const int64_t rows = cu_numel(GU) / (2 * n);
+    const int64_t nkb = n / 128;
+    int64_t gp = 0, yp = 0, qp = 0, sp = 0;
+    int rc = q_bf16_plane(GU, 2 * n, rows, &gp);
+    if (rc != RAD_OK) return rc;
+    if (OB && (rc = q_bf16_plane(OB, n, rows, &yp)) != RAD_OK) return rc;
+    if (!cu_row_pitch(Q, n, rows, &qp) || !cu_row_pitch(S, nkb, rows, &sp)) return RAD_E_STRIDE;
+    if (((uintptr_t)Q->data & 3u) != 0 || (qp & 3) != 0) return RAD_E_STRIDE;
+
+    const int64_t work = rows * nkb;
+    const unsigned grid = (unsigned)((work + 3) / 4);
+    cudaStream_t cs = (cudaStream_t)stream;
+#define CU_GQFP8(A, WO)                                                                             \
+    gated_quant_fp8_kernel<A, WO><<<grid, kThr, 0, cs>>>(                                           \
+        (const uint16_t*)GU->data, OB ? (uint16_t*)OB->data : nullptr, (uint8_t*)Q->data,           \
+        (float*)S->data, (int)n, (int)nkb, (int)gp, (int)yp, (int)qp, (int)sp, work)
+    if (act == 0) { if (OB) CU_GQFP8(0, true); else CU_GQFP8(0, false); }
+    else          { if (OB) CU_GQFP8(1, true); else CU_GQFP8(1, false); }
+#undef CU_GQFP8
     return cudaGetLastError() == cudaSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 
