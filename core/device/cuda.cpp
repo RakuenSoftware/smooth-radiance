@@ -985,7 +985,12 @@ struct CudaTapeRec {
     std::vector<CudaTapeSeg> segs;
 };
 
-thread_local CudaTapeRec* t_cuda_rec = nullptr;
+thread_local CudaTapeRec*  t_cuda_rec = nullptr;
+thread_local cudaStream_t  t_cuda_tape_stream = nullptr;
+
+void c_tape_set_stream(RadStream s) {
+    t_cuda_tape_stream = reinterpret_cast<cudaStream_t>(s);
+}
 
 bool cuda_graphs_enabled() {
     static const bool on = [] {
@@ -1009,6 +1014,10 @@ bool cuda_tape_close_seg(CudaTapeRec* rec, bool launch_live) {
     }
     size_t n_nodes = 0;
     (void)cudaGraphGetNodes(g, nullptr, &n_nodes);
+    if (n_nodes == 0) {
+        (void)cudaGraphDestroy(g);
+        return true;
+    }
     cudaGraphExec_t exec = nullptr;
     const cudaError_t ie = cudaGraphInstantiate(&exec, g, nullptr, nullptr, 0);
     (void)cudaGraphDestroy(g);
@@ -1036,7 +1045,7 @@ int c_tape_begin(void) {
     if (!cuda_graphs_enabled()) return RAD_E_UNSUPPORTED;
     if (t_cuda_rec) return RAD_E_STATE;
     const int dev = current_cuda_device();
-    cudaStream_t st = primary_stream_for(dev);
+    cudaStream_t st = t_cuda_tape_stream ? t_cuda_tape_stream : primary_stream_for(dev);
     if (!st) return RAD_E_UNSUPPORTED;
     const cudaError_t be = cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal);
     if (be != cudaSuccess) return cuda_fail(be, "cudaStreamBeginCapture");
@@ -1454,6 +1463,7 @@ const DeviceBackend g_cuda = {
     c_memcpy_list_event,
     nullptr,                     /* xp_after */
     nullptr,                     /* event_dma_complete */
+    c_tape_set_stream,           /* tape_set_stream */
 };
 
 }  /* namespace */

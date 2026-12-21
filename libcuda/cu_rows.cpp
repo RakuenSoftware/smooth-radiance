@@ -443,6 +443,11 @@ static const RadKernelInfo kKernels[] = {
                    "CUDA fused GemmaRMSNorm + E4M3 group-128 activation quantizer",
                    "group=128, n%128==0, dtype=bf16", "bf16 x, w -> fp8 q, f32 scale",
                    CU_PRIO, cQuantFp8, cu_rad_rmsnorm_quant_fp8),
+    ROW_DEV_NOTUNE("cu_gated_quant_fp8", "gated_quant_fp8", "quant",
+                   "CUDA fused silu/sigmoid*up + E4M3 group-128 activation quantizer",
+                   "group=128, n%128==0, dtype=bf16, act silu/sigmoid",
+                   "bf16 gate_up -> fp8 q, f32 scale, optional bf16 out",
+                   CU_PRIO, cGatedHadI8g128, cu_rad_gated_quant_fp8),
 
     /* MoE */
     ROW_DEV_NOTUNE("cu_moe_gemm_bf16", "moe_gemm", "moe",

@@ -403,6 +403,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     RAD_ARCH_TRY(check_format(meta));
     /* "bf16" is the activation dtype: everything but the two GEMM operands runs at it. */
     RAD_ARCH_TRY(geom_from(m.g, meta, ctx, "bf16", RAD_BF16));
+    /* GGUF checkpoints read BF16 activations directly via gemm_nt_ggml (never FP8 codes), so skip
+     * declaring unused FP8 activation planes and quantisers on every layer. */
+    if (m.gguf) m.g.w_bf16 = true;
     RAD_ARCH_TRY(check_window(meta, m.g));
 
     Geom&  g  = m.g;
@@ -601,6 +604,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             as.v    = nm.ckpt("%s.%lld.self_attn.v_proj.weight", pre, (long long)l);
             as.o    = nm.ckpt("%s.%lld.self_attn.o_proj.weight", pre, (long long)l);
         }
+        /* GGUF Llama/Mistral checkpoints store Q/K weights in interleaved (GPT-J) pair order,
+         * whereas HuggingFace safetensors store half-split (NeoX) order. */
+        if (m.gguf) lay.attn.mode = "gptj";
         RAD_ARCH_TRY(lay.attn.declare(b, nm, g, (int)l, m.kv_full, m.n_rot, aw, as,
                                       f.mix_fold, false, f.mix_ar_in, f.mix_ar_out));
 

@@ -33,7 +33,11 @@ const RadPluginInfo kInfo = {
     RAD_PLUGIN_KERNEL, "glm", "0.1.0",
     "GLM-5.3-Flash's own kernels beside libr4d: the clamped SwiGLU and its rotated int8 quantiser "
     "in one pass, and mla_attn over an int8 latent cache",
+#ifdef RAD_GLM_WITH_DEVICE
     "gfx1201",
+#else
+    "host",
+#endif
 };
 
 RadKernelInfo ref_row(int op, RadLaunchFn launch, const char* name) {
