@@ -12,10 +12,13 @@
  *     supporting optional ParoQuant parts (pb1/pb2).
  */
 #include "cu_args.h"
+#include "cu_blackwell_tc.h"
 #include "cu_common.h"
+#include "cu_pdl.h"
 #include "cu_plugin.h"
 
 #include <cuda_runtime.h>
+#include <atomic>
 #include <stdint.h>
 
 namespace {
@@ -76,6 +79,16 @@ __global__ __launch_bounds__(128) void gemm_i8_decode_kernel(
     const bool live = n < N;
     const int8_t* b_row = live ? (B + (size_t)n * b_ld) : B;
 
+    /* Basalt PDL2: prefetch first 16B of weights BEFORE pdl_wait(). */
+    uint32_t pre_bw[4] = { 0u, 0u, 0u, 0u };
+    if constexpr (ALIGN16) {
+        if (live && K > 0) {
+            const uint4 v = ld_cs_u4(b_row + kl * 16);
+            pre_bw[0] = v.x; pre_bw[1] = v.y; pre_bw[2] = v.z; pre_bw[3] = v.w;
+        }
+    }
+    pdl_wait();
+
     float acc[MT];
 #pragma unroll
     for (int m = 0; m < MT; ++m) acc[m] = 0.0f;
@@ -90,7 +103,14 @@ __global__ __launch_bounds__(128) void gemm_i8_decode_kernel(
                 for (int s = 0; s < kSteps; ++s) {
                     const int k = s * (kKL * 16) + kl * 16;
                     uint32_t bw[4], aw[4];
-                    ld16_i8<ALIGN16>(b_row + (size_t)g * GRP + k, bw);
+                    if (ALIGN16 && g == 0 && s == 0) {
+                        bw[0] = pre_bw[0]; bw[1] = pre_bw[1]; bw[2] = pre_bw[2]; bw[3] = pre_bw[3];
+                    } else if constexpr (ALIGN16) {
+                        const uint4 bv = ld_cs_u4(b_row + (size_t)g * GRP + k);
+                        bw[0] = bv.x; bw[1] = bv.y; bw[2] = bv.z; bw[3] = bv.w;
+                    } else {
+                        ld16_i8<false>(b_row + (size_t)g * GRP + k, bw);
+                    }
                     ld16_i8<ALIGN16>(A + (size_t)g * GRP + k, aw);
                     v = dp4a((int)aw[0], (int)bw[0], v);
                     v = dp4a((int)aw[1], (int)bw[1], v);
@@ -123,7 +143,14 @@ __global__ __launch_bounds__(128) void gemm_i8_decode_kernel(
                 for (int s = 0; s < kSteps; ++s) {
                     const int k = s * (kKL * 16) + kl * 16;
                     uint32_t bw[4];
-                    ld16_i8<ALIGN16>(b_row + (size_t)g * GRP + k, bw);
+                    if (ALIGN16 && g == 0 && s == 0) {
+                        bw[0] = pre_bw[0]; bw[1] = pre_bw[1]; bw[2] = pre_bw[2]; bw[3] = pre_bw[3];
+                    } else if constexpr (ALIGN16) {
+                        const uint4 bv = ld_cs_u4(b_row + (size_t)g * GRP + k);
+                        bw[0] = bv.x; bw[1] = bv.y; bw[2] = bv.z; bw[3] = bv.w;
+                    } else {
+                        ld16_i8<false>(b_row + (size_t)g * GRP + k, bw);
+                    }
                     const int w0 = k >> 2;
 #pragma unroll
                     for (int m = 0; m < MT; ++m) {
@@ -152,12 +179,224 @@ __global__ __launch_bounds__(128) void gemm_i8_decode_kernel(
         }
     }
 
+    pdl_launch_dependents();
     if (live && kl == 0) {
 #pragma unroll
         for (int m = 0; m < MT; ++m) {
             if (m < M) Y[(size_t)m * y_ld + n] = f32_to_bf16(acc[m]);
         }
     }
+}
+
+/* ================================================================== i8a8h INT8 TC Prefill (sm_80+)
+ * 128x128 output tile, 8 warps (256 threads), BK = 128, 2-stage cp.async + XOR-128B ldmatrix,
+ * L2 SWIZZLE=8, exact per-group int32 sub-sum + iq8r_fold in ascending group order! */
+__device__ __forceinline__ uint32_t q_smem_addr(const void* p) {
+    return static_cast<uint32_t>(__cvta_generic_to_shared(p));
+}
+__device__ __forceinline__ void q_cp_async16(void* dst, const void* src, bool pred) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const int sz = pred ? 16 : 0;
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
+                 :: "r"(q_smem_addr(dst)), "l"(src), "r"(sz));
+#else
+    (void)dst; (void)src; (void)pred;
+#endif
+}
+__device__ __forceinline__ void q_cp_commit() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+#endif
+}
+template <int N>
+__device__ __forceinline__ void q_cp_wait() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.wait_group %0;\n" :: "n"(N) : "memory");
+#endif
+}
+__device__ __forceinline__ void q_ldsm4(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, uint32_t addr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr));
+#else
+    r0 = r1 = r2 = r3 = 0u; (void)addr;
+#endif
+}
+__device__ __forceinline__ void q_ldsm2(uint32_t& r0, uint32_t& r1, uint32_t addr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n"
+                 : "=r"(r0), "=r"(r1) : "r"(addr));
+#else
+    r0 = r1 = 0u; (void)addr;
+#endif
+}
+__device__ __forceinline__ void q_mma_s8(
+    int32_t& d0, int32_t& d1, int32_t& d2, int32_t& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
+                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#else
+    (void)d0; (void)d1; (void)d2; (void)d3; (void)a0; (void)a1; (void)a2; (void)a3; (void)b0; (void)b1;
+#endif
+}
+__device__ __forceinline__ int q_sw128(int r, int bc) { return r * 128 + (bc ^ ((r & 7) << 4)); }
+
+struct I8Tc128Smem {
+    uint8_t sA[2][128 * 128];   /* 32,768 B */
+    uint8_t sB[2][128 * 128];   /* 32,768 B */
+    float   sAS[128];           /*    512 B */
+    float   sBS[128];           /*    512 B -> 66,560 B */
+};
+
+template <int GRP>
+__global__ __launch_bounds__(256, 1) void gemm_i8_mma128_kernel(
+    const int8_t* __restrict__ A, const float* __restrict__ AS, const int8_t* __restrict__ B,
+    const uint16_t* __restrict__ BS, uint16_t* __restrict__ Y, int M, int N, int K,
+    int a_ld, int b_ld, int y_ld, int as_ld, int bs_ld) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    extern __shared__ uint8_t sm_raw[];
+    I8Tc128Smem* sm = reinterpret_cast<I8Tc128Smem*>(sm_raw);
+
+    const int tid   = (int)threadIdx.x;
+    const int warp  = tid >> 5;
+    const int lane  = tid & 31;
+    const int gid   = lane >> 2;
+    const int tid_g = lane & 3;
+    const int wy    = warp >> 2;
+    const int wx    = warp & 3;
+
+    const int num_m = (M + 127) >> 7;
+    const int num_n = (N + 127) >> 7;
+    const int lin   = (int)blockIdx.x;
+    const int gsize = 8 * num_m;
+    const int grp   = lin / gsize;
+    const int rem   = lin - grp * gsize;
+    const int n_in_g = (grp * 8 + 8 <= num_n) ? 8 : (num_n - grp * 8);
+    const int by    = rem / n_in_g;
+    const int bx    = grp * 8 + (rem - by * n_in_g);
+
+    const int m0 = by * 128;
+    const int n0 = bx * 128;
+    const int m_lim = (M - m0 < 128) ? (M - m0) : 128;
+    const int nstages = K >> 7;
+    constexpr int kStPerGrp = GRP / 128;  /* 2 for 256, 1 for 128 */
+
+    float acc[4][4][4];
+    int32_t sub[4][4][4];
+#pragma unroll
+    for (int mt = 0; mt < 4; ++mt)
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt)
+#pragma unroll
+            for (int c = 0; c < 4; ++c) { acc[mt][nt][c] = 0.0f; sub[mt][nt][c] = 0; }
+
+    const int r_sub = tid >> 3;
+    const int c_16  = (tid & 7) << 4;
+
+    auto issue_stage = [&](int st, int ks_blk) {
+        const int k0 = ks_blk << 7;
+#pragma unroll
+        for (int r0 = 0; r0 < 128; r0 += 32) {
+            const int r = r0 + r_sub;
+            const int gm = m0 + r;
+            const int gn = n0 + r;
+            const int sw_off = q_sw128(r, c_16);
+            q_cp_async16(sm->sA[st] + sw_off, (gm < M) ? (A + (size_t)gm * a_ld + k0 + c_16) : A, gm < M);
+            q_cp_async16(sm->sB[st] + sw_off, (gn < N) ? (B + (size_t)gn * b_ld + k0 + c_16) : B, gn < N);
+        }
+        q_cp_commit();
+    };
+
+    issue_stage(0, 0);
+
+    for (int s = 0; s < nstages; ++s) {
+        const int st = s & 1;
+        if (s + 1 < nstages) {
+            issue_stage(st ^ 1, s + 1);
+            q_cp_wait<1>();
+        } else {
+            q_cp_wait<0>();
+        }
+        const bool fold_now = (kStPerGrp == 1) || ((s & 1) == 1);
+        if (fold_now && tid < 128) {
+            const int g = (kStPerGrp == 1) ? s : (s >> 1);
+            const int gm = m0 + tid;
+            const int gn = n0 + tid;
+            sm->sAS[tid] = (gm < M) ? AS[(size_t)gm * as_ld + g] : 0.0f;
+            sm->sBS[tid] = (gn < N) ? bf16_to_f32(BS[(size_t)gn * bs_ld + g]) : 0.0f;
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+            const int kb = ks * 32;
+            uint32_t a0[4], a1[4], a2[4], a3[4];
+#pragma unroll
+            for (int mt = 0; mt < 4; ++mt) {
+                const int ar = wy * 64 + mt * 16 + (lane & 15);
+                const int ac = kb + ((lane >> 4) << 4);
+                q_ldsm4(a0[mt], a1[mt], a2[mt], a3[mt], q_smem_addr(sm->sA[st] + q_sw128(ar, ac)));
+            }
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                const int br = wx * 32 + nt * 8 + (lane & 7);
+                const int bc = kb + (((lane >> 3) & 1) << 4);
+                uint32_t b0, b1;
+                q_ldsm2(b0, b1, q_smem_addr(sm->sB[st] + q_sw128(br, bc)));
+#pragma unroll
+                for (int mt = 0; mt < 4; ++mt) {
+                    q_mma_s8(sub[mt][nt][0], sub[mt][nt][1], sub[mt][nt][2], sub[mt][nt][3],
+                             a0[mt], a1[mt], a2[mt], a3[mt], b0, b1);
+                }
+            }
+        }
+
+        if (fold_now) {
+#pragma unroll
+            for (int mt = 0; mt < 4; ++mt) {
+                const float sa0 = sm->sAS[wy * 64 + mt * 16 + gid];
+                const float sa1 = sm->sAS[wy * 64 + mt * 16 + gid + 8];
+#pragma unroll
+                for (int nt = 0; nt < 4; ++nt) {
+                    const int nc0 = wx * 32 + nt * 8 + 2 * tid_g;
+                    const float sb0 = sm->sBS[nc0];
+                    const float sb1 = sm->sBS[nc0 + 1];
+                    acc[mt][nt][0] = iq8r_fold(acc[mt][nt][0], sub[mt][nt][0], sa0, sb0);
+                    acc[mt][nt][1] = iq8r_fold(acc[mt][nt][1], sub[mt][nt][1], sa0, sb1);
+                    acc[mt][nt][2] = iq8r_fold(acc[mt][nt][2], sub[mt][nt][2], sa1, sb0);
+                    acc[mt][nt][3] = iq8r_fold(acc[mt][nt][3], sub[mt][nt][3], sa1, sb1);
+                    sub[mt][nt][0] = sub[mt][nt][1] = sub[mt][nt][2] = sub[mt][nt][3] = 0;
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int mt = 0; mt < 4; ++mt) {
+        const int mr0 = wy * 64 + mt * 16 + gid;
+        const int mr1 = mr0 + 8;
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            const int nc0 = n0 + wx * 32 + nt * 8 + 2 * tid_g;
+            const int nc1 = nc0 + 1;
+            if (mr0 < m_lim) {
+                if (nc0 < N) Y[(size_t)(m0 + mr0) * y_ld + nc0] = f32_to_bf16(acc[mt][nt][0]);
+                if (nc1 < N) Y[(size_t)(m0 + mr0) * y_ld + nc1] = f32_to_bf16(acc[mt][nt][1]);
+            }
+            if (mr1 < m_lim) {
+                if (nc0 < N) Y[(size_t)(m0 + mr1) * y_ld + nc0] = f32_to_bf16(acc[mt][nt][2]);
+                if (nc1 < N) Y[(size_t)(m0 + mr1) * y_ld + nc1] = f32_to_bf16(acc[mt][nt][3]);
+            }
+        }
+    }
+#else
+    (void)A; (void)AS; (void)B; (void)BS; (void)Y; (void)M; (void)N; (void)K;
+    (void)a_ld; (void)b_ld; (void)y_ld; (void)as_ld; (void)bs_ld;
+#endif
 }
 
 /* ================================================================== i8a8h tiled prefill (M > 16)
@@ -316,19 +555,19 @@ int launch_gemm_i8a8h(const RadArgs* a, RadStream stream) {
     cudaStream_t cs = (cudaStream_t)stream;
 
     if (M <= 16) {
-        const unsigned grid = (unsigned)((N + 15) / 16);
+        const dim3 grid((unsigned)((N + 15) / 16));
 #define CU_I8_DEC(MT)                                                                               \
     do {                                                                                            \
         if (align16)                                                                                \
-            gemm_i8_decode_kernel<GRP, MT, true><<<grid, 128, 0, cs>>>(                             \
-                (const int8_t*)A->data, (const float*)AS->data, (const int8_t*)B->data,             \
-                (const uint16_t*)BS->data, (uint16_t*)Y->data, (int)M, (int)N, (int)K, (int)a_ld,   \
-                (int)b_ld, (int)y_ld, (int)as_ld, (int)bs_ld);                                      \
+            launch_pdl(gemm_i8_decode_kernel<GRP, MT, true>, grid, dim3(128), 0, cs,                \
+                       (const int8_t*)A->data, (const float*)AS->data, (const int8_t*)B->data,      \
+                       (const uint16_t*)BS->data, (uint16_t*)Y->data, (int)M, (int)N, (int)K,       \
+                       (int)a_ld, (int)b_ld, (int)y_ld, (int)as_ld, (int)bs_ld);                    \
         else                                                                                        \
-            gemm_i8_decode_kernel<GRP, MT, false><<<grid, 128, 0, cs>>>(                            \
-                (const int8_t*)A->data, (const float*)AS->data, (const int8_t*)B->data,             \
-                (const uint16_t*)BS->data, (uint16_t*)Y->data, (int)M, (int)N, (int)K, (int)a_ld,   \
-                (int)b_ld, (int)y_ld, (int)as_ld, (int)bs_ld);                                      \
+            launch_pdl(gemm_i8_decode_kernel<GRP, MT, false>, grid, dim3(128), 0, cs,               \
+                       (const int8_t*)A->data, (const float*)AS->data, (const int8_t*)B->data,      \
+                       (const uint16_t*)BS->data, (uint16_t*)Y->data, (int)M, (int)N, (int)K,       \
+                       (int)a_ld, (int)b_ld, (int)y_ld, (int)as_ld, (int)bs_ld);                    \
     } while (0)
         if (M == 1)      CU_I8_DEC(1);
         else if (M <= 4) CU_I8_DEC(4);
@@ -336,6 +575,30 @@ int launch_gemm_i8a8h(const RadArgs* a, RadStream stream) {
         else             CU_I8_DEC(16);
 #undef CU_I8_DEC
     } else {
+        if (align16 && device_cc() >= 80 && (K & 127) == 0) {
+            static std::atomic<int> i8_smem_ok{0};
+            int ok = i8_smem_ok.load(std::memory_order_relaxed);
+            if (ok == 0) {
+                cudaError_t e1 = cudaFuncSetAttribute(gemm_i8_mma128_kernel<GRP>,
+                                                      cudaFuncAttributePreferredSharedMemoryCarveout,
+                                                      cudaSharedmemCarveoutMaxShared);
+                cudaError_t e2 = cudaFuncSetAttribute(gemm_i8_mma128_kernel<GRP>,
+                                                      cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                                      (int)sizeof(I8Tc128Smem));
+                if (e1 != cudaSuccess || e2 != cudaSuccess) (void)cudaGetLastError();
+                ok = (e2 == cudaSuccess) ? 1 : -1;
+                i8_smem_ok.store(ok, std::memory_order_relaxed);
+            }
+            if (ok > 0) {
+                const unsigned num_m = (unsigned)((M + 127) / 128);
+                const unsigned num_n = (unsigned)((N + 127) / 128);
+                gemm_i8_mma128_kernel<GRP><<<dim3(num_m * num_n), 256, sizeof(I8Tc128Smem), cs>>>(
+                    (const int8_t*)A->data, (const float*)AS->data, (const int8_t*)B->data,
+                    (const uint16_t*)BS->data, (uint16_t*)Y->data, (int)M, (int)N, (int)K,
+                    (int)a_ld, (int)b_ld, (int)y_ld, (int)as_ld, (int)bs_ld);
+                return cudaGetLastError() == cudaSuccess ? RAD_OK : RAD_E_DEVICE;
+            }
+        }
         const dim3 grid((unsigned)((N + 63) / 64), (unsigned)((M + 63) / 64));
         if (align16)
             gemm_i8_tile64_kernel<GRP, true><<<grid, 128, 0, cs>>>(
@@ -581,6 +844,15 @@ extern "C" int cu_rad_gemm_fp8a8(const RadArgs* a, RadStream stream) {
     }
 
     cudaStream_t cs = (cudaStream_t)stream;
+#ifdef CU_HAVE_SM120A
+    if (device_cc() >= 120 &&
+        cu_bw_launch_gemm_fp8a8(cs, (const uint8_t*)A->data, (const float*)AS->data,
+                                (const uint8_t*)B->data, BS->data, bs_dt, bs_rblk,
+                                (uint16_t*)Y->data, (int)M, (int)N, (int)K, (int)G,
+                                (int)a_ld, (int)b_ld, (int)y_ld, (int)as_ld, (int)bs_ld)) {
+        return cudaGetLastError() == cudaSuccess ? RAD_OK : RAD_E_DEVICE;
+    }
+#endif
     if (M <= 16) {
         const unsigned grid = (unsigned)((N + 15) / 16);
         if (M == 1)
@@ -662,13 +934,22 @@ extern "C" int cu_rad_gemm_mxfp4a8(const RadArgs* a, RadStream stream) {
         const int64_t n0 = bound[p], n1 = bound[p + 1];
         if (n1 <= n0) continue;
         const int64_t pn = n1 - n0;
+        const void* a_ptr = (const uint8_t*)A->data + (size_t)p * K * a_eb;
+        const float* as_ptr = AS->data ? ((const float*)AS->data + (size_t)p * as_part) : nullptr;
+        const uint8_t* b_ptr = (const uint8_t*)B->data + (size_t)n0 * b_row_bytes;
+        const uint8_t* bs_ptr = (const uint8_t*)BS->data + (size_t)n0 * bs_ld;
+        uint16_t* y_ptr = (uint16_t*)Y->data + (size_t)n0;
+#ifdef CU_HAVE_SM120A
+        if (device_cc() >= 120 &&
+            cu_bw_launch_gemm_mxfp4a8(cs, a_ptr, A->dtype, as_ptr, a_grp, b_ptr, bs_ptr, y_ptr,
+                                      (int)M, (int)pn, (int)K, (int)a_ld, (int)b_row_bytes,
+                                      (int)y_ld, (int)as_ld, (int)bs_ld)) {
+            continue;
+        }
+#endif
         const dim3 grid((unsigned)((pn + 15) / 16), (unsigned)M);
         gemm_mxfp4_kernel<<<grid, 128, 0, cs>>>(
-            (const uint8_t*)A->data + (size_t)p * K * a_eb, A->dtype,
-            AS->data ? ((const float*)AS->data + (size_t)p * as_part) : nullptr, a_grp,
-            (const uint8_t*)B->data + (size_t)n0 * b_row_bytes,
-            (const uint8_t*)BS->data + (size_t)n0 * bs_ld,
-            (uint16_t*)Y->data + (size_t)n0,
+            a_ptr, A->dtype, as_ptr, a_grp, b_ptr, bs_ptr, y_ptr,
             (int)M, (int)pn, (int)K, (int)a_ld, (int)b_row_bytes, (int)y_ld, (int)as_ld, (int)bs_ld);
     }
     return cudaGetLastError() == cudaSuccess ? RAD_OK : RAD_E_DEVICE;

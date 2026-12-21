@@ -16,6 +16,7 @@
  */
 #include "cu_args.h"
 #include "cu_common.h"
+#include "cu_pdl.h"
 #include "cu_plugin.h"
 
 #include <cuda_runtime.h>
@@ -189,6 +190,8 @@ __global__ __launch_bounds__(128) void attn_paged_decode_splitkv_kernel(
     }
     if (tok >= rows) return;
 
+    pdl_wait();
+
     int s = 0, i = 0, qlen = 0;
     if (cus) {
         while (s + 1 < n_seq && cus[s + 1] <= tok) ++s;
@@ -224,6 +227,7 @@ __global__ __launch_bounds__(128) void attn_paged_decode_splitkv_kernel(
 
     if (total_keys <= 0 || s_lo >= s_hi) {
         if (num_splits == 1) {
+            pdl_launch_dependents();
             if (warp == 0) {
                 #pragma unroll
                 for (int g = 0; g < GQA_T; ++g) {
@@ -232,13 +236,16 @@ __global__ __launch_bounds__(128) void attn_paged_decode_splitkv_kernel(
                     for (int d = 0; d < EPL; ++d) op[d] = 0;
                 }
             }
-        } else if (warp == 0 && lane == 0) {
-            #pragma unroll
-            for (int g = 0; g < GQA_T; ++g) {
-                const int64_t unit_h = (int64_t)tok * q_heads + (h0 + g);
-                float* pp = partials + (unit_h * num_splits + split_id) * part_stride;
-                pp[kHD]     = -INFINITY;
-                pp[kHD + 1] = 0.0f;
+        } else {
+            pdl_launch_dependents();
+            if (warp == 0 && lane == 0) {
+                #pragma unroll
+                for (int g = 0; g < GQA_T; ++g) {
+                    const int64_t unit_h = (int64_t)tok * q_heads + (h0 + g);
+                    float* pp = partials + (unit_h * num_splits + split_id) * part_stride;
+                    pp[kHD]     = -INFINITY;
+                    pp[kHD + 1] = 0.0f;
+                }
             }
         }
         return;
@@ -401,6 +408,8 @@ __global__ __launch_bounds__(128) void attn_paged_decode_splitkv_kernel(
     }
     __syncthreads();
 
+    pdl_launch_dependents();
+
     if (warp == 0) {
         #pragma unroll
         for (int g = 0; g < GQA_T; ++g) {
@@ -459,6 +468,8 @@ __global__ __launch_bounds__(32) void attn_paged_combine_kernel(
     const int64_t part_stride = (int64_t)(kHD + 2);
     const float* base = partials + unit_h * num_splits * part_stride;
 
+    pdl_wait();
+
     float m_all = -INFINITY;
     for (int s = 0; s < num_splits; ++s) {
         const float ms = base[(int64_t)s * part_stride + kHD];
@@ -485,6 +496,7 @@ __global__ __launch_bounds__(32) void attn_paged_combine_kernel(
     }
 
     const float inv = (l_all > 0.0f) ? (1.0f / l_all) : 0.0f;
+    pdl_launch_dependents();
     uint16_t* op = out + (int64_t)tok * o_rs + (int64_t)h * o_hs + lane * EPL;
     #pragma unroll
     for (int d = 0; d < EPL; ++d) op[d] = f32_to_bf16(acc[d] * inv);
@@ -497,7 +509,7 @@ __global__ __launch_bounds__(32) void attn_paged_combine_kernel(
  *   - Transposed sVT[HD][36] makes V loading conflict-free 32-bit loads.
  *   - Register-resident online softmax (2 XOR shuffles per row, 0 smem). */
 template <int HD, int FORM>
-__global__ __launch_bounds__(128, 2) void attn_paged_flash_prefill_kernel(
+__global__ __launch_bounds__(128, (HD >= 256 ? 1 : 2)) void attn_paged_flash_prefill_kernel(
     const uint16_t* __restrict__ q, const void* __restrict__ kv,
     const int32_t* __restrict__ bt, const int32_t* __restrict__ su,
     const float* __restrict__ kdes, const float* __restrict__ vdes,
@@ -989,37 +1001,37 @@ void launch_splitkv_epl(cudaStream_t cs,
     bool launched = false;
     if constexpr (EPL <= 4) {
         if (gqa == 8) {
-            attn_paged_decode_splitkv_kernel<EPL, 8, FORM><<<g_kvh, 128, 0, cs>>>(
-                q, kv, bt, su, kdes, vdes, cus, out, partials, num_splits,
-                qrows, qh, kvh, gqa, hd, bs, causal, window, scale, n_seq, q_len, jcap,
-                q_rs, q_hs, o_rs, o_hs, bt_rs, bt_cs, sb, sh, so);
+            launch_pdl(attn_paged_decode_splitkv_kernel<EPL, 8, FORM>, g_kvh, dim3(128), 0, cs,
+                       q, kv, bt, su, kdes, vdes, cus, out, partials, num_splits,
+                       qrows, qh, kvh, gqa, hd, bs, causal, window, scale, n_seq, q_len, jcap,
+                       q_rs, q_hs, o_rs, o_hs, bt_rs, bt_cs, sb, sh, so);
             launched = true;
         }
     }
     if constexpr (EPL <= 8) {
         if (!launched && gqa == 4) {
-            attn_paged_decode_splitkv_kernel<EPL, 4, FORM><<<g_kvh, 128, 0, cs>>>(
-                q, kv, bt, su, kdes, vdes, cus, out, partials, num_splits,
-                qrows, qh, kvh, gqa, hd, bs, causal, window, scale, n_seq, q_len, jcap,
-                q_rs, q_hs, o_rs, o_hs, bt_rs, bt_cs, sb, sh, so);
+            launch_pdl(attn_paged_decode_splitkv_kernel<EPL, 4, FORM>, g_kvh, dim3(128), 0, cs,
+                       q, kv, bt, su, kdes, vdes, cus, out, partials, num_splits,
+                       qrows, qh, kvh, gqa, hd, bs, causal, window, scale, n_seq, q_len, jcap,
+                       q_rs, q_hs, o_rs, o_hs, bt_rs, bt_cs, sb, sh, so);
             launched = true;
         } else if (!launched && gqa == 2) {
-            attn_paged_decode_splitkv_kernel<EPL, 2, FORM><<<g_kvh, 128, 0, cs>>>(
-                q, kv, bt, su, kdes, vdes, cus, out, partials, num_splits,
-                qrows, qh, kvh, gqa, hd, bs, causal, window, scale, n_seq, q_len, jcap,
-                q_rs, q_hs, o_rs, o_hs, bt_rs, bt_cs, sb, sh, so);
+            launch_pdl(attn_paged_decode_splitkv_kernel<EPL, 2, FORM>, g_kvh, dim3(128), 0, cs,
+                       q, kv, bt, su, kdes, vdes, cus, out, partials, num_splits,
+                       qrows, qh, kvh, gqa, hd, bs, causal, window, scale, n_seq, q_len, jcap,
+                       q_rs, q_hs, o_rs, o_hs, bt_rs, bt_cs, sb, sh, so);
             launched = true;
         }
     }
     if (!launched) {
-        attn_paged_decode_splitkv_kernel<EPL, 1, FORM><<<g_qh, 128, 0, cs>>>(
-            q, kv, bt, su, kdes, vdes, cus, out, partials, num_splits,
-            qrows, qh, kvh, gqa, hd, bs, causal, window, scale, n_seq, q_len, jcap,
-            q_rs, q_hs, o_rs, o_hs, bt_rs, bt_cs, sb, sh, so);
+        launch_pdl(attn_paged_decode_splitkv_kernel<EPL, 1, FORM>, g_qh, dim3(128), 0, cs,
+                   q, kv, bt, su, kdes, vdes, cus, out, partials, num_splits,
+                   qrows, qh, kvh, gqa, hd, bs, causal, window, scale, n_seq, q_len, jcap,
+                   q_rs, q_hs, o_rs, o_hs, bt_rs, bt_cs, sb, sh, so);
     }
     if (num_splits > 1) {
-        attn_paged_combine_kernel<EPL><<<(unsigned)(qrows * qh), 32, 0, cs>>>(
-            partials, out, num_splits, qh, o_rs, o_hs);
+        launch_pdl(attn_paged_combine_kernel<EPL>, dim3((unsigned)(qrows * qh)), dim3(32), 0, cs,
+                   partials, out, num_splits, qh, o_rs, o_hs);
     }
 }
 
@@ -1045,8 +1057,10 @@ int launch_attn_paged(const RadArgs* a, RadStream stream) {
         if (KV->dtype != RAD_F8E4M3) return RAD_E_DTYPE;
     }
     if (BT->dtype != RAD_I32 || SU->dtype != RAD_I32) return RAD_E_DTYPE;
-    if (KDES && KDES->dtype != RAD_F32) return RAD_E_DTYPE;
-    if (VDES && VDES->dtype != RAD_F32) return RAD_E_DTYPE;
+    if constexpr (FORM == KV_FP8) {
+        if (KDES && KDES->dtype != RAD_F32) return RAD_E_DTYPE;
+        if (VDES && VDES->dtype != RAD_F32) return RAD_E_DTYPE;
+    }
     if (CUS && CUS->dtype != RAD_I32 && CUS->dtype != RAD_U32) return RAD_E_DTYPE;
 
     const int64_t hd = cu_geti_or(a, "head_dim", Q->rank >= 3 ? Q->shape[Q->rank - 1] : 0);
@@ -1124,10 +1138,10 @@ int launch_attn_paged(const RadArgs* a, RadStream stream) {
         return cudaGetLastError() == cudaSuccess ? RAD_OK : RAD_E_DEVICE;
     }
 
-    /* Path 2: BF16 Tensor Core FlashAttention-2 prefill (sm_80+, head_dim 64/128). */
+    /* Path 2: BF16 Tensor Core FlashAttention-2 prefill (sm_80+, head_dim 64/128/256). */
     const bool kv_align16 = (FORM != KV_BF16) ||
         ((((uintptr_t)KV->data & 15u) == 0u) && (((KV->stride[0] | KV->stride[1] | KV->stride[2]) & 7) == 0));
-    if (cu_attn_has_bf16_mma() && (hd == 64 || hd == 128) && kv_align16 &&
+    if (cu_attn_has_bf16_mma() && (hd == 64 || hd == 128 || hd == 256) && kv_align16 &&
         (((uintptr_t)Q->data & 3u) == 0u)) {
         const int64_t max_q = CUS ? qrows : q_len;
         const unsigned max_tiles = (unsigned)((max_q + 63) / 64);
@@ -1140,8 +1154,16 @@ int launch_attn_paged(const RadArgs* a, RadStream stream) {
                 (uint16_t*)O->data, (int)qrows, (int)qh, (int)kvh, (int)gqa, (int)bs,
                 causal, window, scale, (int)n_seq, (int)q_len, jcap,
                 q_rs, q_hs, o_rs, o_hs, bt_rs, bt_cs, KV->stride[0], KV->stride[1], KV->stride[2]);
-        } else {
+        } else if (hd == 128) {
             attn_paged_flash_prefill_kernel<128, FORM><<<grid, 128, 0, cs>>>(
+                (const uint16_t*)Q->data, KV->data, (const int32_t*)BT->data,
+                (const int32_t*)SU->data, KDES ? (const float*)KDES->data : nullptr,
+                VDES ? (const float*)VDES->data : nullptr, CUS ? (const int32_t*)CUS->data : nullptr,
+                (uint16_t*)O->data, (int)qrows, (int)qh, (int)kvh, (int)gqa, (int)bs,
+                causal, window, scale, (int)n_seq, (int)q_len, jcap,
+                q_rs, q_hs, o_rs, o_hs, bt_rs, bt_cs, KV->stride[0], KV->stride[1], KV->stride[2]);
+        } else {
+            attn_paged_flash_prefill_kernel<256, FORM><<<grid, 128, 0, cs>>>(
                 (const uint16_t*)Q->data, KV->data, (const int32_t*)BT->data,
                 (const int32_t*)SU->data, KDES ? (const float*)KDES->data : nullptr,
                 VDES ? (const float*)VDES->data : nullptr, CUS ? (const int32_t*)CUS->data : nullptr,
@@ -1472,16 +1494,25 @@ extern "C" int64_t cu_rad_attn_paged_scratch(const RadArgs* a) {
     return (raw + 255) & ~255ll;
 }
 
+static int launch_attn_paged_dyn(const RadArgs* a, RadStream stream) {
+    if (!a || !a->t || a->n_t < 2) return RAD_E_INVAL;
+    const uint32_t dt = a->t[1].dtype;
+    if (dt == RAD_BF16)   return launch_attn_paged<KV_BF16>(a, stream);
+    if (dt == RAD_I8)     return launch_attn_paged<KV_I8>(a, stream);
+    if (dt == RAD_F8E4M3) return launch_attn_paged<KV_FP8>(a, stream);
+    return RAD_E_DTYPE;
+}
+
 extern "C" int cu_rad_attn_paged_bf16(const RadArgs* a, RadStream stream) {
-    return launch_attn_paged<KV_BF16>(a, stream);
+    return launch_attn_paged_dyn(a, stream);
 }
 
 extern "C" int cu_rad_attn_paged_i8(const RadArgs* a, RadStream stream) {
-    return launch_attn_paged<KV_I8>(a, stream);
+    return launch_attn_paged_dyn(a, stream);
 }
 
 extern "C" int cu_rad_attn_paged_fp8(const RadArgs* a, RadStream stream) {
-    return launch_attn_paged<KV_FP8>(a, stream);
+    return launch_attn_paged_dyn(a, stream);
 }
 
 extern "C" int cu_rad_attn_dense_bf16(const RadArgs* a, RadStream stream) {

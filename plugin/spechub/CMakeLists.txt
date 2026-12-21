@@ -24,11 +24,7 @@ set(SPECHUB_COMMON
 if(RAD_HIP_FOUND)
   rad_plugin_gpu_targets(SPECHUB_GPU_TARGETS "^gfx1[12]")
 endif()
-if(NOT RAD_HIP_FOUND OR NOT SPECHUB_GPU_TARGETS)
-  message(STATUS "spechub: no device build for gfx11/gfx12 here -- only the host reference is built")
-  rad_add_plugin(spechub kernels SOURCES ${SPECHUB_COMMON})
-  target_compile_definitions(spechub PRIVATE RAD_SPECHUB_BUILD_TARGET="host")
-else()
+if(RAD_HIP_FOUND AND SPECHUB_GPU_TARGETS)
   # The owning project must enable HIP itself; enable_language() is project scope. The top-level tree
   # does it with -DRAD_WITH_HIP=ON, and a standalone build must do the same after project().
   get_property(spechub_langs GLOBAL PROPERTY ENABLED_LANGUAGES)
@@ -43,8 +39,32 @@ else()
   target_compile_definitions(spechub PRIVATE
     RAD_SPECHUB_WITH_DEVICE=1
     RAD_SPECHUB_BUILD_TARGET="${SPECHUB_BUILD_TARGET}")
+  target_compile_options(spechub PRIVATE -ffp-contract=off)
+elseif(RAD_CUDA_FOUND)
+  set(_sh_targets_str "")
+  foreach(_sm ${RAD_CUDA_ARCHITECTURES})
+    if(_sh_targets_str)
+      string(APPEND _sh_targets_str ",")
+    endif()
+    string(APPEND _sh_targets_str "sm_${_sm}")
+  endforeach()
+  if(NOT _sh_targets_str)
+    set(_sh_targets_str "sm_75,sm_80,sm_86,sm_89,sm_120")
+  endif()
+  rad_add_plugin(spechub kernels SOURCES ${SPECHUB_COMMON}
+                  CUDA_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/spechub.hip)
+  target_compile_definitions(spechub PRIVATE
+    RAD_SPECHUB_WITH_DEVICE=1
+    RAD_SPECHUB_CUDA=1
+    RAD_SPECHUB_BUILD_TARGET="${_sh_targets_str}")
+  # -ffp-contract=off on host CXX and --fmad=false (set by rad_cudafy) on CUDA device code.
+  target_compile_options(spechub PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:-ffp-contract=off>
+    $<$<COMPILE_LANGUAGE:CUDA>:--extended-lambda>
+    $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-ffp-contract=off>)
+else()
+  message(STATUS "spechub: no device build here -- only the host reference is built")
+  rad_add_plugin(spechub kernels SOURCES ${SPECHUB_COMMON})
+  target_compile_definitions(spechub PRIVATE RAD_SPECHUB_BUILD_TARGET="host")
+  target_compile_options(spechub PRIVATE -ffp-contract=off)
 endif()
-
-# -ffp-contract=off for correctness: an FMA fused into the ordered FP64 mass sums would move the
-# token off the host reference.
-target_compile_options(spechub PRIVATE -ffp-contract=off)

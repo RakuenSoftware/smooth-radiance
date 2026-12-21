@@ -37,7 +37,7 @@
 
 #ifdef __cplusplus
 
-#ifdef __HIPCC__
+#if defined(__HIPCC__) || defined(__CUDACC__)
 #define RAD_RRS_HD __host__ __device__
 #else
 #define RAD_RRS_HD
@@ -149,11 +149,17 @@ static inline RAD_RRS_HD bool rad_mtp_rrs_decide_over(const RadMtpCoupleState& s
                                                       double* pq_out = nullptr,
                                                       double* sum_out = nullptr) {
     double sum = 0, pq[8] = {}, wout = 0;
-    cs.each([&](int32_t, double w, int k) {
-        sum += w;
-        if (k < s.count) pq[k] += w; else wout += w;
-        return true;
-    });
+    {
+        const int sc = s.count;
+        double* sum_p = &sum;
+        double* pq_p = pq;
+        double* wout_p = &wout;
+        cs.each([sc, sum_p, pq_p, wout_p] RAD_RRS_HD (int32_t, double w, int k) {
+            *sum_p += w;
+            if (k < sc) pq_p[k] += w; else *wout_p += w;
+            return true;
+        });
+    }
     if (!(sum > 0) || !rad_spechub_finite(sum)) return false;
     if (pq_out) for (int k = 0; k < 8; ++k) pq_out[k] = pq[k];
     if (sum_out) *sum_out = sum;
@@ -189,10 +195,15 @@ static inline RAD_RRS_HD bool rad_mtp_rrs_decide_over(const RadMtpCoupleState& s
     if (direct) {
         c = u * sum;
         bool hit = false;
-        cs.each([&](int32_t id, double w, int) {
-            if (w > 0) { last = id; c -= w; if (c < 0) { hit = true; return false; } }
-            return true;
-        });
+        {
+            double* c_p = &c;
+            int32_t* last_p = &last;
+            bool* hit_p = &hit;
+            cs.each([c_p, last_p, hit_p] RAD_RRS_HD (int32_t id, double w, int) {
+                if (w > 0) { *last_p = id; *c_p -= w; if (*c_p < 0) { *hit_p = true; return false; } }
+                return true;
+            });
+        }
         *out = last;
         (void)hit;
         return true;
@@ -203,18 +214,26 @@ static inline RAD_RRS_HD bool rad_mtp_rrs_decide_over(const RadMtpCoupleState& s
     c = u * total;
     unsigned seen = 0;
     bool hit = false;
-    cs.each([&](int32_t id, double w, int k) {
-        double m;
-        if (k < s.count) {
-            if (seen & (1u << k)) return true;
-            seen |= 1u << k;
-            m = r[k];
-        } else {
-            m = so * (w / sum);
-        }
-        if (m > 0) { last = id; c -= m; if (c < 0) { hit = true; return false; } }
-        return true;
-    });
+    {
+        const int sc = s.count;
+        const double* r_p = r;
+        unsigned* seen_p = &seen;
+        double* c_p = &c;
+        int32_t* last_p = &last;
+        bool* hit_p = &hit;
+        cs.each([sc, r_p, so, sum, seen_p, c_p, last_p, hit_p] RAD_RRS_HD (int32_t id, double w, int k) {
+            double m;
+            if (k < sc) {
+                if (*seen_p & (1u << k)) return true;
+                *seen_p |= 1u << k;
+                m = r_p[k];
+            } else {
+                m = so * (w / sum);
+            }
+            if (m > 0) { *last_p = id; *c_p -= m; if (*c_p < 0) { *hit_p = true; return false; } }
+            return true;
+        });
+    }
     *out = last;
     (void)hit;
     return last >= 0;
@@ -388,13 +407,18 @@ static inline RAD_RRS_HD bool rad_mtp_rrs_decide_rheo_u(const RadMtpCoupleState&
     }
     /* mass of candidate j in R (the tail case) or in P (otherwise); Q tokens count once. */
     unsigned seen = 0;
-    auto mass = [&](int64_t j) -> double {
+    const int sc = s.count;
+    const int32_t* s_ids = s.ids;
+    const double* r_p = r;
+    const double* pq_p = pq;
+    unsigned* seen_p = &seen;
+    auto mass = [ids, val, sc, s_ids, seen_p, tail, r_p, pq_p, top, sum] RAD_RRS_HD (int64_t j) -> double {
         if (ids[j] < 0 || val[j] == -INFINITY) return 0;
-        for (int k = 0; k < s.count; ++k)
-            if (s.ids[k] == ids[j]) {
-                if (seen & (1u << k)) return 0;
-                seen |= 1u << k;
-                return tail ? r[k] : pq[k];
+        for (int k = 0; k < sc; ++k)
+            if (s_ids[k] == ids[j]) {
+                if (*seen_p & (1u << k)) return 0;
+                *seen_p |= 1u << k;
+                return tail ? r_p[k] : pq_p[k];
             }
         return ::exp((double)val[j] - top) / sum;
     };

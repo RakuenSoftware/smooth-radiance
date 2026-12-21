@@ -21,6 +21,7 @@
  */
 #include "cu_args.h"
 #include "cu_cublas.h"
+#include "cu_pdl.h"
 #include "cu_plugin.h"
 #include "rad_ggml_decode.h"
 
@@ -198,7 +199,11 @@ cu_gg_quant_a_q8_kernel(const uint16_t* __restrict__ a, int64_t a_ld, int64_t a_
     const int slabs_per_blk = (int)blockDim.x >> 2;
     const int64_t slab_idx = ((int64_t)blockIdx.x * slabs_per_blk) + ((int64_t)threadIdx.x >> 2);
     const int64_t total_slabs = a_rows * (int64_t)n_units;
-    if (slab_idx >= total_slabs) return;
+    cu::pdl_wait();
+    if (slab_idx >= total_slabs) {
+        cu::pdl_launch_dependents();
+        return;
+    }
 
     const int lane4 = (int)threadIdx.x & 3;
     int64_t row;
@@ -253,6 +258,7 @@ cu_gg_quant_a_q8_kernel(const uint16_t* __restrict__ a, int64_t a_ld, int64_t a_
     dst->q[2 * lane4 + 1] = rad_ggml_pack_i8x4(qv[4], qv[5], qv[6], qv[7]);
 
     const int32_t half_sum = sum + __shfl_xor_sync(mask4, sum, 1);
+    cu::pdl_launch_dependents();
     if (lane4 == 0) {
         dst->d   = d;
         dst->s0  = d * (float)half_sum;
@@ -331,6 +337,8 @@ cu_gg_gemv_q4k_q8_kernel(const CuGgmlQ8_1* __restrict__ a_q8, int64_t a_rows,
     const uint8_t* w_row = (nr < N) ? (cur_w + (size_t)nr * rb) : nullptr;
     const bool w_aln16   = w_row && ((((uintptr_t)w_row | rb) & 15u) == 0u);
     __shared__ float sm_sk[4][MT];
+
+    cu::pdl_wait();
 
     for (int m0 = row_start; m0 < row_end; m0 += MT) {
         const int mp = (row_end - m0 < MT) ? (row_end - m0) : MT;
@@ -464,6 +472,7 @@ cu_gg_gemv_q4k_q8_kernel(const CuGgmlQ8_1* __restrict__ a_q8, int64_t a_rows,
                 }
             }
             if constexpr (SK == 1) {
+                cu::pdl_launch_dependents();
                 #pragma unroll
                 for (int r = 0; r < MT; ++r) {
                     if (r < mp) {
@@ -478,6 +487,7 @@ cu_gg_gemv_q4k_q8_kernel(const CuGgmlQ8_1* __restrict__ a_q8, int64_t a_rows,
                     if (lane == 0) sm_sk[warp][r] = sum;
                 }
                 __syncthreads();
+                cu::pdl_launch_dependents();
                 if (sk_id == 0 && lane == 0 && nr < N) {
                     #pragma unroll
                     for (int r = 0; r < MT; ++r) {
@@ -628,6 +638,8 @@ cu_gg_gemv_q6k_q8_kernel(const CuGgmlQ8_1* __restrict__ a_q8, int64_t a_rows,
     const uint8_t* w_row = (nr < N) ? (cur_w + (size_t)nr * rb) : nullptr;
     __shared__ float sm_sk[4][MT];
 
+    cu::pdl_wait();
+
     for (int m0 = row_start; m0 < row_end; m0 += MT) {
         const int mp = (row_end - m0 < MT) ? (row_end - m0) : MT;
         float acc[MT];
@@ -763,6 +775,7 @@ cu_gg_gemv_q6k_q8_kernel(const CuGgmlQ8_1* __restrict__ a_q8, int64_t a_rows,
                 }
             }
             if constexpr (SK == 1) {
+                cu::pdl_launch_dependents();
                 #pragma unroll
                 for (int r = 0; r < MT; ++r) {
                     if (r < mp) {
@@ -777,6 +790,7 @@ cu_gg_gemv_q6k_q8_kernel(const CuGgmlQ8_1* __restrict__ a_q8, int64_t a_rows,
                     if (lane == 0) sm_sk[warp][r] = sum;
                 }
                 __syncthreads();
+                cu::pdl_launch_dependents();
                 if (sk_id == 0 && lane == 0 && nr < N) {
                     #pragma unroll
                     for (int r = 0; r < MT; ++r) {
@@ -1659,6 +1673,8 @@ cu_gg_gemv_q4k_bf16_m1_kernel(const uint16_t* __restrict__ a,
     const int blk_start = (SK == 1) ? sb_in_warp : (warp * 4 + sb_in_warp);
     const int blk_step  = (SK == 1) ? 4 : (4 * SK);
 
+    cu::pdl_wait();
+
     float sum = 0.0f;
     for (int blk = blk_start; blk < n_blks; blk += blk_step) {
         const uint8_t* b = w_row + (size_t)blk * 144u;
@@ -1721,11 +1737,13 @@ cu_gg_gemv_q4k_bf16_m1_kernel(const uint16_t* __restrict__ a,
     }
     sum = cu_warp_sum(sum);
     if constexpr (SK == 1) {
+        cu::pdl_launch_dependents();
         if (lane == 0) cu_gg_store<OUT_F32>(y, row, sum);
     } else {
         __shared__ float sm[4];
         if (lane == 0) sm[warp] = sum;
         __syncthreads();
+        cu::pdl_launch_dependents();
         if (warp == 0 && lane == 0) cu_gg_store<OUT_F32>(y, row, sm[0] + sm[1] + sm[2] + sm[3]);
     }
 }
@@ -1753,6 +1771,8 @@ cu_gg_gemv_q6k_bf16_m1_kernel(const uint16_t* __restrict__ a,
 
     const int blk_start = (SK == 1) ? sb_in_warp : (warp * 4 + sb_in_warp);
     const int blk_step  = (SK == 1) ? 4 : (4 * SK);
+
+    cu::pdl_wait();
 
     float sum = 0.0f;
     for (int blk = blk_start; blk < n_blks; blk += blk_step) {
@@ -1816,11 +1836,13 @@ cu_gg_gemv_q6k_bf16_m1_kernel(const uint16_t* __restrict__ a,
     }
     sum = cu_warp_sum(sum);
     if constexpr (SK == 1) {
+        cu::pdl_launch_dependents();
         if (lane == 0) cu_gg_store<OUT_F32>(y, row, sum);
     } else {
         __shared__ float sm[4];
         if (lane == 0) sm[warp] = sum;
         __syncthreads();
+        cu::pdl_launch_dependents();
         if (warp == 0 && lane == 0) cu_gg_store<OUT_F32>(y, row, sm[0] + sm[1] + sm[2] + sm[3]);
     }
 }
@@ -2964,8 +2986,8 @@ void cu_gg_launch_quant_a(cudaStream_t stream, const uint16_t* a, int64_t a_ld, 
     else if (total_slabs <= 2048) threads = 64;
     const int spb = threads >> 2;
     const unsigned qgrid = (unsigned)((total_slabs + spb - 1) / spb);
-    cu_gg_quant_a_q8_kernel<TRANSPOSE><<<qgrid, (unsigned)threads, 0, stream>>>(
-        a, a_ld, a_rows, n_units, qbuf);
+    cu::launch_pdl(cu_gg_quant_a_q8_kernel<TRANSPOSE>, dim3(qgrid), dim3((unsigned)threads), 0, stream,
+                   a, a_ld, a_rows, n_units, qbuf);
 }
 
 template <int T, bool OUT_F32>
@@ -3037,15 +3059,15 @@ void cu_gg_launch_gemv_mt(cudaStream_t stream,
         if constexpr (!MOE) {
             const bool use_sk4 = (K >= 4096) && ((MT == 1 && N <= 4096) || (MT > 1 && N <= 2048));
             if (use_sk4) {
-                cu_gg_gemv_q4k_q8_kernel<OUT_F32, MT, 4, false>
-                    <<<dim3((unsigned)N, 1u, 1u), 128, 0, stream>>>(
-                        a_q8, a_rows, w_base, wtab, rb, w_es, sorted_tok, expert_off,
-                        top_k, sorted_a, y, y_ld, M, N, K);
+                cu::launch_pdl(cu_gg_gemv_q4k_q8_kernel<OUT_F32, MT, 4, false>,
+                               dim3((unsigned)N, 1u, 1u), dim3(128), 0, stream,
+                               a_q8, a_rows, w_base, wtab, rb, w_es, sorted_tok, expert_off,
+                               top_k, sorted_a, y, y_ld, M, N, K);
             } else {
-                cu_gg_gemv_q4k_q8_kernel<OUT_F32, MT, 1, false>
-                    <<<dim3((unsigned)((N + 3) / 4), 1u, 1u), 128, 0, stream>>>(
-                        a_q8, a_rows, w_base, wtab, rb, w_es, sorted_tok, expert_off,
-                        top_k, sorted_a, y, y_ld, M, N, K);
+                cu::launch_pdl(cu_gg_gemv_q4k_q8_kernel<OUT_F32, MT, 1, false>,
+                               dim3((unsigned)((N + 3) / 4), 1u, 1u), dim3(128), 0, stream,
+                               a_q8, a_rows, w_base, wtab, rb, w_es, sorted_tok, expert_off,
+                               top_k, sorted_a, y, y_ld, M, N, K);
             }
         } else {
             cu_gg_gemv_q4k_q8_kernel<OUT_F32, MT, 1, true>
@@ -3058,27 +3080,27 @@ void cu_gg_launch_gemv_mt(cudaStream_t stream,
             const bool base4 = ((((uintptr_t)w_base) & 3u) == 0u);
             if (N <= 4096 && K >= 4096) {
                 if (base4) {
-                    cu_gg_gemv_q6k_q8_kernel<OUT_F32, MT, 4, false, true>
-                        <<<dim3((unsigned)N, 1u, 1u), 128, 0, stream>>>(
-                            a_q8, a_rows, w_base, wtab, rb, w_es, sorted_tok, expert_off,
-                            top_k, sorted_a, y, y_ld, M, N, K);
+                    cu::launch_pdl(cu_gg_gemv_q6k_q8_kernel<OUT_F32, MT, 4, false, true>,
+                                   dim3((unsigned)N, 1u, 1u), dim3(128), 0, stream,
+                                   a_q8, a_rows, w_base, wtab, rb, w_es, sorted_tok, expert_off,
+                                   top_k, sorted_a, y, y_ld, M, N, K);
                 } else {
-                    cu_gg_gemv_q6k_q8_kernel<OUT_F32, MT, 4, false, false>
-                        <<<dim3((unsigned)N, 1u, 1u), 128, 0, stream>>>(
-                            a_q8, a_rows, w_base, wtab, rb, w_es, sorted_tok, expert_off,
-                            top_k, sorted_a, y, y_ld, M, N, K);
+                    cu::launch_pdl(cu_gg_gemv_q6k_q8_kernel<OUT_F32, MT, 4, false, false>,
+                                   dim3((unsigned)N, 1u, 1u), dim3(128), 0, stream,
+                                   a_q8, a_rows, w_base, wtab, rb, w_es, sorted_tok, expert_off,
+                                   top_k, sorted_a, y, y_ld, M, N, K);
                 }
             } else {
                 if (base4) {
-                    cu_gg_gemv_q6k_q8_kernel<OUT_F32, MT, 1, false, true>
-                        <<<dim3((unsigned)((N + 3) / 4), 1u, 1u), 128, 0, stream>>>(
-                            a_q8, a_rows, w_base, wtab, rb, w_es, sorted_tok, expert_off,
-                            top_k, sorted_a, y, y_ld, M, N, K);
+                    cu::launch_pdl(cu_gg_gemv_q6k_q8_kernel<OUT_F32, MT, 1, false, true>,
+                                   dim3((unsigned)((N + 3) / 4), 1u, 1u), dim3(128), 0, stream,
+                                   a_q8, a_rows, w_base, wtab, rb, w_es, sorted_tok, expert_off,
+                                   top_k, sorted_a, y, y_ld, M, N, K);
                 } else {
-                    cu_gg_gemv_q6k_q8_kernel<OUT_F32, MT, 1, false, false>
-                        <<<dim3((unsigned)((N + 3) / 4), 1u, 1u), 128, 0, stream>>>(
-                            a_q8, a_rows, w_base, wtab, rb, w_es, sorted_tok, expert_off,
-                            top_k, sorted_a, y, y_ld, M, N, K);
+                    cu::launch_pdl(cu_gg_gemv_q6k_q8_kernel<OUT_F32, MT, 1, false, false>,
+                                   dim3((unsigned)((N + 3) / 4), 1u, 1u), dim3(128), 0, stream,
+                                   a_q8, a_rows, w_base, wtab, rb, w_es, sorted_tok, expert_off,
+                                   top_k, sorted_a, y, y_ld, M, N, K);
                 }
             }
         } else {
@@ -3126,29 +3148,33 @@ void cu_gg_launch_one(int cc, cudaStream_t stream,
         if (M == 1 && (((uintptr_t)a & 15u) == 0u) && (((uintptr_t)w_base & 15u) == 0u) &&
             ((rb & 15u) == 0u)) {
             if (K >= 4096) {
-                cu_gg_gemv_q4k_bf16_m1_kernel<OUT_F32, 4>
-                    <<<dim3((unsigned)N, 1u, 1u), 128, 0, stream>>>(a, w_base, rb, y, N, K);
+                cu::launch_pdl(cu_gg_gemv_q4k_bf16_m1_kernel<OUT_F32, 4>,
+                               dim3((unsigned)N, 1u, 1u), dim3(128), 0, stream,
+                               a, w_base, rb, y, N, K);
             } else {
-                cu_gg_gemv_q4k_bf16_m1_kernel<OUT_F32, 1>
-                    <<<dim3((unsigned)((N + 3) / 4), 1u, 1u), 128, 0, stream>>>(a, w_base, rb, y, N, K);
+                cu::launch_pdl(cu_gg_gemv_q4k_bf16_m1_kernel<OUT_F32, 1>,
+                               dim3((unsigned)((N + 3) / 4), 1u, 1u), dim3(128), 0, stream,
+                               a, w_base, rb, y, N, K);
             }
             return;
         }
     } else if constexpr (!MOE && T == RAD_GG_Q6_K) {
         if (M == 1 && (((uintptr_t)a & 15u) == 0u) && (((uintptr_t)w_base & 3u) == 0u)) {
             if (K >= 4096) {
-                cu_gg_gemv_q6k_bf16_m1_kernel<OUT_F32, 4>
-                    <<<dim3((unsigned)N, 1u, 1u), 128, 0, stream>>>(a, w_base, rb, y, N, K);
+                cu::launch_pdl(cu_gg_gemv_q6k_bf16_m1_kernel<OUT_F32, 4>,
+                               dim3((unsigned)N, 1u, 1u), dim3(128), 0, stream,
+                               a, w_base, rb, y, N, K);
             } else {
-                cu_gg_gemv_q6k_bf16_m1_kernel<OUT_F32, 1>
-                    <<<dim3((unsigned)((N + 3) / 4), 1u, 1u), 128, 0, stream>>>(a, w_base, rb, y, N, K);
+                cu::launch_pdl(cu_gg_gemv_q6k_bf16_m1_kernel<OUT_F32, 1>,
+                               dim3((unsigned)((N + 3) / 4), 1u, 1u), dim3(128), 0, stream,
+                               a, w_base, rb, y, N, K);
             }
             return;
         }
     }
 
-    /* Non-Q4_K large-M prefill (M >= 64, non-MoE, sm_80+): BF16 dequant strip + cuBLAS TC.
-     * Q4_K uses the dedicated 64x128 INT8 mma.sync.m16n8k32 kernel (zero BF16 strip). */
+    /* Non-Q4_K large-M prefill (M >= 64, non-MoE, sm_80+): BF16 dequant strip + cuBLAS TC
+     * (faster than m16n8k16.s8 on Q6_K due to full-rate BF16 TC vs half-rate K=16 INT8 MMA). */
     if constexpr (!MOE && T != RAD_GG_Q4_K) {
         if (M >= 64 && cu_gg_try_cublas_prefill<T, OUT_F32>(
                 stream, a, a_ld, w_base, rb, y, y_ld, scratch, scratch_bytes, M, N, K)) {

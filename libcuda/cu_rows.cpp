@@ -25,6 +25,15 @@ static constexpr int CU_PRIO = 100;
 
 /* ================================================================== constraints */
 
+static const RadConstraint cCuElemBf16[] = { C_IN("dtype", "bf16") };
+static const RadConstraint cCuRopeRow[] = {
+    C_GE("head_dim", 1),
+    C_IN("mode", "neox mrope gptj imrope axial imrope_gptj"),
+};
+static const RadConstraint cCuKvStoreBf16[] = {
+    C_GE("block_size", 1), C_IN("kv_dtype", "bf16"),
+};
+
 static const RadConstraint cGemmBf16[] = {
     C_IN("dtype", "bf16"), C_GE("M", 1), C_GE("N", 1), C_GE("K", 1),
 };
@@ -255,6 +264,38 @@ static int cu_fuse_gdn_conv_recurrent_had(const RadParam*, int, uint64_t, int, R
 /* ================================================================== rows */
 
 static const RadKernelInfo kKernels[] = {
+    /* Hot PDL Elementwise, Norm, RoPE & KV Store */
+    ROW_DEV_NOTUNE("cu_add_rmsnorm_bf16", "add_rmsnorm", "norm",
+                   "CUDA vectorized 128-bit PDL fused residual add + RMSNorm (bf16)",
+                   "dtype=bf16, f32/bf16 gain", "bf16 x/a/y, f32/bf16 w",
+                   CU_PRIO + 10, cCuElemBf16, cu_rad_add_rmsnorm, nullptr, nullptr, nullptr,
+                   cu_shape_add_rmsnorm),
+    ROW_DEV_NOTUNE("cu_rmsnorm_bf16", "rmsnorm", "norm",
+                   "CUDA vectorized 128-bit PDL RMSNorm (bf16/f32 x -> bf16 y)",
+                   "dtype=bf16, optional f32/bf16 gain", "bf16/f32 x, optional w -> bf16 y",
+                   CU_PRIO + 10, cCuElemBf16, cu_rad_rmsnorm, nullptr, nullptr, nullptr,
+                   cu_shape_rmsnorm),
+    ROW_DEV_NOTUNE("cu_silu_mul_bf16", "silu_mul", "elem",
+                   "CUDA vectorized 128-bit PDL fused silu(gate) * up (bf16)",
+                   "dtype=bf16, fused [M, 2n] -> [M, n]", "bf16 gate_up -> bf16 y",
+                   CU_PRIO + 10, cCuElemBf16, cu_rad_silu_mul, nullptr, nullptr, nullptr,
+                   cu_shape_silu_mul),
+    ROW_DEV_NOTUNE("cu_rope_bf16", "rope", "attn",
+                   "CUDA PDL single-angle-per-pair in-place RoPE (neox/gptj/mrope/imrope/axial)",
+                   "any head_dim, even rotary_dim", "bf16 qkv, i32 pos",
+                   CU_PRIO + 10, cCuRopeRow, cu_rad_rope, nullptr, nullptr, nullptr,
+                   cu_shape_rope),
+    ROW_DEV_NOTUNE("cu_rope_rows_bf16", "rope_rows", "attn",
+                   "CUDA PDL single-angle-per-pair in-place RoPE (row-tiled)",
+                   "any head_dim, even rotary_dim", "bf16 qkv, i32 pos",
+                   CU_PRIO + 10, cCuRopeRow, cu_rad_rope, nullptr, nullptr, nullptr,
+                   cu_shape_rope),
+    ROW_DEV_NOTUNE("cu_kv_store_bf16", "kv_store", "attn",
+                   "CUDA vectorized 128-bit PDL paged bf16 KV cache scatter",
+                   "kv_dtype=bf16, block_size >= 1", "bf16 k/v/cache, i32 slot_mapping",
+                   CU_PRIO + 10, cCuKvStoreBf16, cu_rad_kv_store_bf16, nullptr, nullptr, nullptr,
+                   cu_shape_kv_store),
+
     /* Dense GEMM */
     ROW_DEV_NOTUNE("cu_gemm_bf16", "gemm_nt", "gemm",
                    "CUDA bf16 GEMM: Basalt-adapted warp-per-row GEMV decode (M<=8) and cuBLAS "
