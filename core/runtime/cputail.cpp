@@ -1302,7 +1302,10 @@ void Ctx::ct_open(const uint64_t* lo, const uint64_t* hi, int n) {
         if (quota_cpus > 0) dflt_thr = ct_clamp_threads_for_quota(dflt_thr, quota_cpus);
     }
     x->nthr = std::clamp(env_int("RADIANCE_CPU_TAIL_THREADS", dflt_thr), 1, 32);
-    if (!std::getenv("RADIANCE_CPU_TAIL_THREADS") && x->nthr >= 4) {
+    /* Only enable ABBA P+E hybrid worker tuning on actual hybrid CPUs (e.g. Intel P+E); on
+     * symmetric CPUs, variable per-layer expert counts trick the tuner into parking workers. */
+    const bool is_hybrid_cpu = !ct_hybrid_cpus().empty();
+    if (is_hybrid_cpu && !std::getenv("RADIANCE_CPU_TAIL_THREADS") && x->nthr >= 4) {
         x->hybrid_tuner.init(x->nthr, std::max(2, x->nthr - x->nthr / 4), 8);
     } else {
         x->hybrid_tuner.init(x->nthr, x->nthr, 1);
