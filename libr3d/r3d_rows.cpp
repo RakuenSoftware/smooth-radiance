@@ -1744,9 +1744,11 @@ static const RadConstraint cR3dGgMoeWmma32[] = {
 static const RadConstraint cHaloGemmNtTiled[] = {
     C_GE("M", 65), C_LE("M", 65536), C_GE("N", 128), C_DIV("K", 64), C_IN("dtype", "bf16"),
 };
-/* libhalo's bf16 logits_gemm (r3dh_logits_gemm_bf16.hip): a workgroup a vocabulary column; the native row stays. */
+/* libhalo's bf16 logits_gemm (r3dh_logits_gemm_bf16.hip): 1 WG (256 contiguous threads) per vocab
+ * row, kLgRows = 8 per pass -> full coalesced HBM bandwidth for decode/MTP (M <= 8); M > 8 falls
+ * through to r3d_vocab_bf16.hip's high-M / 128x128 tiled kernel. */
 extern "C" int r3dh_rad_logits_gemm(const RadArgs*, RadStream);
-static const RadConstraint cHaloLogitsGemm[] = { C_GE("M", 1), C_LE("M", 4), C_GE("n_vocab", 1), C_DIV("n_embd", 8),
+static const RadConstraint cHaloLogitsGemm[] = { C_GE("M", 1), C_LE("M", 8), C_GE("n_vocab", 1), C_DIV("n_embd", 8),
                                                  C_IN("dtype", "bf16") };
 /* libhalo's moe_scatter and moe_gather (../libhalo/halo_moe.hip); the native rows stay. */
 extern "C" int halo_rad_moe_scatter(const RadArgs*, RadStream);
@@ -3487,9 +3489,9 @@ ROW_DEV("logits_gemm_bf16", "logits_gemm", "vocab",
 
 ROW_DEV_NOTUNE("logits_gemm_bf16_halo", "logits_gemm", "vocab",
     "the lm_head projection: C[M, n_vocab] f32 = x[M, n_embd] @ lm_head[n_vocab, n_embd]^T",
-    "M <= 4 fallback when n_embd is a multiple of 8 but not 32. One workgroup a vocabulary column",
+    "decode/MTP fast path (M <= 8, one pass at kLgRows=8); one 256-thread workgroup per vocabulary row for coalesced HBM reads",
     "bf16 x and lm_head, F32 LOGITS OUT, fp32 accumulate",
-    R3D_PRIO_VOCAB_M1 - 1, cHaloLogitsGemm, r3dh_rad_logits_gemm, nullptr, nullptr, nullptr, r3d_shape_logits_gemm_bf16),
+    R3D_PRIO_VOCAB_M1 + 10, cHaloLogitsGemm, r3dh_rad_logits_gemm, nullptr, nullptr, nullptr, r3d_shape_logits_gemm_bf16),
 
 ROW_DEV_NOTUNE("logits_gemm_i8", "logits_gemm", "vocab",
     "the lm_head projection over an int8 head: C[M, n_vocab] f32 = x[M, n_embd] @ dequant(W)^T, i8 codes and each row's own bf16 scale per 128 columns in the row's tail",
