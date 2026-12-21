@@ -994,11 +994,23 @@ extern "C" int cu_rad_gdn_conv_recurrent_update_had(const RadArgs* a, RadStream 
 }
 
 extern "C" int64_t cu_rad_gdn_conv_recurrent_scratch(const RadArgs* a) {
-    if (!a || !a->t || a->n_t < 16) return 0;
-    const RadTensor* X  = &a->t[0];
-    const RadTensor* CW = &a->t[1];
-    const int64_t conv_dim = CW->rank >= 2 ? CW->shape[0] : (cu_numel(CW) / 4);
-    const int64_t T = X->rank >= 2 ? X->shape[0] : (conv_dim > 0 ? cu_numel(X) / conv_dim : 0);
+    if (!a) return 0;
+    int64_t T = 0, conv_dim = 0;
+    if (a->t && a->n_t >= 2) {
+        const RadTensor* X  = &a->t[0];
+        const RadTensor* CW = &a->t[1];
+        conv_dim = CW->rank >= 2 ? CW->shape[0] : (cu_numel(CW) / 4);
+        T = X->rank >= 2 ? X->shape[0] : (conv_dim > 0 ? cu_numel(X) / conv_dim : 0);
+    } else {
+        const int64_t Hk = cu_geti_or(a, "n_head_k", 0);
+        const int64_t Hv = cu_geti_or(a, "n_head_v", 0);
+        const int64_t hk = cu_geti_or(a, "head_k", 0);
+        const int64_t hv = cu_geti_or(a, "head_v", 0);
+        const int64_t M  = cu_geti_or(a, "q_len", 0);
+        const int64_t S  = cu_geti_or(a, "n_seq", 1);
+        conv_dim = 2 * Hk * hk + Hv * hv;
+        T = S * M;
+    }
     if (T <= 0 || conv_dim <= 0) return 0;
     const int64_t bytes = T * conv_dim * (int64_t)sizeof(uint16_t);
     return (bytes + 255) & ~255LL;

@@ -112,8 +112,9 @@ DevHandle* get_dev_handle() {
     if (!t.loaded) return nullptr;
     cublasHandle_t h = nullptr;
     if (t.cublasCreate_v2(&h) != CUBLAS_STATUS_SUCCESS || !h) return nullptr;
-    /* Keep exact IEEE FP32 accumulation (no TF32 rounding surprises on F32 inputs). */
-    (void)t.cublasSetMathMode(h, CUBLAS_PEDANTIC_MATH);
+    /* Use CUBLAS_DEFAULT_MATH so cublasGemmEx(CUBLAS_COMPUTE_32F) selects full-speed BF16/FP16
+     * Tensor Core kernels on Ampere/Ada/Blackwell while keeping exact FP32 accumulation. */
+    (void)t.cublasSetMathMode(h, CUBLAS_DEFAULT_MATH);
     (void)t.cublasSetPointerMode_v2(h, CUBLAS_POINTER_MODE_HOST);
     int maj = 0, min = 0;
     if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||

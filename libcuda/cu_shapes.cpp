@@ -342,6 +342,20 @@ int cu_shape_moe_gemm_ggml(const RadParam* p, int n_p, int operand, RadOpdDesc* 
     };
     CU_PICK(list);
 }
+
+int cu_shape_embed_lookup_ggml(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t blk = cu_ggml_blk(p, n_p);
+    const int64_t M = gi(p, n_p, "M", 0), ne = gi(p, n_p, "n_embd", 0),
+                  nv = gi(p, n_p, "n_vocab", 0), vo = gi(p, n_p, "vocab_offset", 0);
+    if (blk <= 0 || M <= 0 || ne <= 0 || nv <= 0 || vo < 0 || ne % blk) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    const RadOpdDesc list[] = {
+        opd_idx(M, 0, vo + nv),
+        opd((uint32_t)RAD_F32, nv, ne),
+        opd(D, M, ne),
+    };
+    CU_PICK(list);
+}
 #endif
 
 }  // extern "C"

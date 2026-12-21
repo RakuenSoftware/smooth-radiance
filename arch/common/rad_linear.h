@@ -466,6 +466,7 @@ struct NormQuant {
     rad_buf    res = 0;
     rad_op     op = 0;
     rad_op     op_add = 0;
+    bool       add_norm_fused = false;
     /* The same op with the preceding all-reduce folded in, declared when the caller passes
      * `fuse_ar` (this norm is the collective's sole consumer). Both forms are declared and step()
      * chooses, since the wire depends on T; the predecessor asks the same question and skips its
@@ -509,23 +510,37 @@ inline int NormQuant::declare(RadBuilder* b, const Geom& g, rad_weight gain, rad
     this->n = n;                    /* the parameter shadows the member; the member is the pitch */
     plain = !a.cq() && !a.cs();
     op_add = op_arn = op_arn6 = 0;
+    add_norm_fused = false;
     if (plain) {
         if (!src || !a.x || !w || n <= 0 || (!res && fuse_ar != kArNone))
             return RAD_E_INVAL;
         const int64_t M = max_rows > 0 ? max_rows : g.max_tok;
-        if (res) {
-            op_add = rw(b, RAD_OP(b, "add",
-                            RAD_PARAMS(RAD_RANGE("M", 1, M), RAD_INT("n", n),
-                                       RAD_STR("dtype", g.dtype)), RAD_NOWEIGHTS),
-                        {res, src}, {res});
-            if (!op_add) return RAD_E_INVAL;
+        if (res && fuse_ar == kArNone && rad_op_declared(b, "add_rmsnorm")) {
+            const rad_op h = RAD_OP_OPT(b, "add_rmsnorm",
+                                        RAD_PARAMS(RAD_RANGE("M", 1, M), RAD_INT("n", n),
+                                                   RAD_F64("eps", g.eps), RAD_F64("wadd", g.wadd),
+                                                   RAD_STR("dtype", g.dtype)),
+                                        RAD_WEIGHTS(w));
+            if (h && rad_op_resolved(b, h)) {
+                op = rw(b, h, {res, src}, {res, a.x});
+                add_norm_fused = true;
+            }
         }
-        op = rw(b, RAD_OP(b, "rmsnorm",
-                    RAD_PARAMS(RAD_RANGE("M", 1, M),
-                               RAD_INT("n", n), RAD_F64("eps", g.eps),
-                               RAD_F64("wadd", g.wadd), RAD_STR("dtype", g.dtype)), RAD_WEIGHTS(w)),
-                {res ? res : src}, {a.x});
-        if (!op) return RAD_E_INVAL;
+        if (!add_norm_fused) {
+            if (res) {
+                op_add = rw(b, RAD_OP(b, "add",
+                                RAD_PARAMS(RAD_RANGE("M", 1, M), RAD_INT("n", n),
+                                           RAD_STR("dtype", g.dtype)), RAD_NOWEIGHTS),
+                            {res, src}, {res});
+                if (!op_add) return RAD_E_INVAL;
+            }
+            op = rw(b, RAD_OP(b, "rmsnorm",
+                        RAD_PARAMS(RAD_RANGE("M", 1, M),
+                                   RAD_INT("n", n), RAD_F64("eps", g.eps),
+                                   RAD_F64("wadd", g.wadd), RAD_STR("dtype", g.dtype)), RAD_WEIGHTS(w)),
+                    {res ? res : src}, {a.x});
+            if (!op) return RAD_E_INVAL;
+        }
         if (res && fuse_ar != kArNone && g.world == 2) {
             op_arn = rw(b, RAD_OP(b, "ar_rmsnorm",
                             RAD_PARAMS(RAD_RANGE("M", 1, M), RAD_INT("n", n),
@@ -611,6 +626,11 @@ inline int NormQuant::declare(RadBuilder* b, const Geom& g, rad_weight gain, rad
 inline void NormQuant::step_plain(RadCtx* c, int64_t T, int64_t r0, int64_t rows) const {
     if (rows <= 0) rows = T - r0;
     if (plain) {
+        if (add_norm_fused) {
+            RAD_ISSUE_N(c, op, rows, brow_slice(res, r0, rows, n),
+                        brow_slice(src, r0, rows, n), RAD_W(w), brow_slice(a.x, r0, rows, n));
+            return;
+        }
         if (op_add)
             RAD_ISSUE_N(c, op_add, rows, brow_slice(res, r0, rows, n),
                         brow_slice(src, r0, rows, n), brow_slice(res, r0, rows, n));
@@ -636,6 +656,11 @@ inline void NormQuant::step(RadCtx* c, int64_t T, int64_t r0, int64_t rows) cons
         if (op_arn && ar_wire_is_exact(gm, T)) {
             RAD_ISSUE_N(c, op_arn, rows, brow_slice(src, r0, rows, n),
                         brow_slice(res, r0, rows, n), RAD_W(w), brow_slice(a.x, r0, rows, n));
+            return;
+        }
+        if (add_norm_fused) {
+            RAD_ISSUE_N(c, op, rows, brow_slice(res, r0, rows, n),
+                        brow_slice(src, r0, rows, n), RAD_W(w), brow_slice(a.x, r0, rows, n));
             return;
         }
         if (op_add)

@@ -557,25 +557,28 @@ int r3d_gg_gemm_impl(const RadArgs* a, RadStream s, const char* nk, const char* 
 }  // namespace
 
 extern "C" int64_t r3d_rad_gemm_nt_ggml_wmma_scratch(const RadArgs* a) {
-    if (!a || a->n_t < 1) return 0;
-    const int64_t M = a->t[0].rank >= 2 ? a->t[0].shape[0] : rad_param_geti(a->p, a->n_p, "M", 0);
+    if (!a) return 0;
+    const bool has_t = (a->t && a->n_t >= 1 && a->t[0].rank >= 2);
+    const int64_t M = has_t ? a->t[0].shape[0] : rad_param_geti(a->p, a->n_p, "M", 0);
     if (M <= 16) return 0;
-    const int64_t K = rad_param_geti(a->p, a->n_p, "K", a->t[0].rank >= 2 ? a->t[0].shape[1] : 0);
+    const int64_t K = rad_param_geti(a->p, a->n_p, "K", has_t ? a->t[0].shape[1] : 0);
     return r3d_gg_q8_scratch_bytes(M, K);
 }
 
 extern "C" int64_t r3d_rad_logits_gemm_ggml_wmma_scratch(const RadArgs* a) {
-    if (!a || a->n_t < 1) return 0;
-    const int64_t M = a->t[0].rank >= 2 ? a->t[0].shape[0] : rad_param_geti(a->p, a->n_p, "M", 0);
+    if (!a) return 0;
+    const bool has_t = (a->t && a->n_t >= 1 && a->t[0].rank >= 2);
+    const int64_t M = has_t ? a->t[0].shape[0] : rad_param_geti(a->p, a->n_p, "M", 0);
     if (M <= 16) return 0;
-    const int64_t K = rad_param_geti(a->p, a->n_p, "n_embd", a->t[0].rank >= 2 ? a->t[0].shape[1] : 0);
+    const int64_t K = rad_param_geti(a->p, a->n_p, "n_embd", has_t ? a->t[0].shape[1] : 0);
     return r3d_gg_q8_scratch_bytes(M, K);
 }
 
 extern "C" int64_t r3d_rad_moe_gemm_ggml_wmma_scratch(const RadArgs* a) {
-    if (!a || a->n_t < 1) return 0;
-    const int64_t rows = a->t[0].rank >= 2 ? a->t[0].shape[0] : rad_param_geti(a->p, a->n_p, "M", 0);
-    const int64_t K = rad_param_geti(a->p, a->n_p, "K", a->t[0].rank >= 2 ? a->t[0].shape[1] : 0);
+    if (!a) return 0;
+    const bool has_t = (a->t && a->n_t >= 1 && a->t[0].rank >= 2);
+    const int64_t rows = has_t ? a->t[0].shape[0] : rad_param_geti(a->p, a->n_p, "M", 0);
+    const int64_t K = rad_param_geti(a->p, a->n_p, "K", has_t ? a->t[0].shape[1] : 0);
     return r3d_gg_q8_scratch_bytes(rows, K);
 }
 
