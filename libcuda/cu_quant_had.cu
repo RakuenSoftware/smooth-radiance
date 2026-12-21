@@ -14,6 +14,7 @@
  */
 #include "cu_args.h"
 #include "cu_common.h"
+#include "cu_pdl.h"
 #include "cu_plugin.h"
 
 #include <cuda_runtime.h>
@@ -80,6 +81,7 @@ __global__ __launch_bounds__(kThr) void had_quant_act_kernel(
     const int wave = (int)threadIdx.x >> 5;
     const int64_t idx = (int64_t)blockIdx.x * 4 + wave;
     if (idx >= work) return;
+    pdl_wait();
 
     const int64_t row = idx / nkb;
     const int g = (int)(idx % nkb);
@@ -93,6 +95,7 @@ __global__ __launch_bounds__(kThr) void had_quant_act_kernel(
         fwht128_lane4(v[b], lane);
     }
     quant_group_i8<SUB>(v, q, s + row * sp + g, c0, lane);
+    pdl_launch_dependents();
 }
 
 template <bool WF32, bool RES, bool WOUT, int SUB>
@@ -106,6 +109,7 @@ __global__ __launch_bounds__(kNormThr) void rmsnorm_had_quant_kernel(
     const int lane = (int)threadIdx.x & 31;
     const int wave = (int)threadIdx.x >> 5;
     const int row  = (int)blockIdx.x;
+    pdl_wait();
 
     const uint16_t* xr = x + (int64_t)row * xp;
     uint16_t* rr = RES ? (res + (int64_t)row * rp) : nullptr;
@@ -178,6 +182,7 @@ __global__ __launch_bounds__(kNormThr) void rmsnorm_had_quant_kernel(
         }
         quant_group_i8<SUB>(v, q, s + (int64_t)row * sp + g, c0, lane);
     }
+    pdl_launch_dependents();
 }
 
 /* ACT == 0: silu, ACT == 1: sigmoid */
@@ -457,13 +462,13 @@ extern "C" int cu_rad_had_quant_act_i8g(const RadArgs* a, RadStream stream) {
     const unsigned grid = (unsigned)((work + 3) / 4);
     cudaStream_t cs = (cudaStream_t)stream;
     if (pl.sub == 1)
-        had_quant_act_kernel<1><<<grid, kThr, 0, cs>>>(
-            (const uint16_t*)X->data, (int8_t*)Q->data, (float*)S->data,
-            (int)pl.nkb, (int)xp, (int)pl.qp, (int)pl.sp, work);
+        launch_pdl(had_quant_act_kernel<1>, dim3(grid), dim3(kThr), 0, cs,
+                   (const uint16_t*)X->data, (int8_t*)Q->data, (float*)S->data,
+                   (int)pl.nkb, (int)xp, (int)pl.qp, (int)pl.sp, work);
     else
-        had_quant_act_kernel<2><<<grid, kThr, 0, cs>>>(
-            (const uint16_t*)X->data, (int8_t*)Q->data, (float*)S->data,
-            (int)pl.nkb, (int)xp, (int)pl.qp, (int)pl.sp, work);
+        launch_pdl(had_quant_act_kernel<2>, dim3(grid), dim3(kThr), 0, cs,
+                   (const uint16_t*)X->data, (int8_t*)Q->data, (float*)S->data,
+                   (int)pl.nkb, (int)xp, (int)pl.qp, (int)pl.sp, work);
     return cudaGetLastError() == cudaSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 
@@ -496,10 +501,10 @@ extern "C" int cu_rad_rmsnorm_had_quant_i8g(const RadArgs* a, RadStream stream) 
     cudaStream_t cs = (cudaStream_t)stream;
 
 #define CU_NORM(WF, RS, WO, SUB)                                                                    \
-    rmsnorm_had_quant_kernel<WF, RS, WO, SUB><<<(unsigned)rows, kNormThr, 0, cs>>>(                 \
-        (const uint16_t*)X->data, R ? (uint16_t*)R->data : nullptr, W->data,                        \
-        OB ? (uint16_t*)OB->data : nullptr, (int8_t*)Q->data, (float*)S->data, (int)n,              \
-        (int)pl.nkb, eps, wadd, (int)xp, (int)rp, (int)yp, (int)pl.qp, (int)pl.sp)
+    launch_pdl(rmsnorm_had_quant_kernel<WF, RS, WO, SUB>, dim3((unsigned)rows), dim3(kNormThr),     \
+               0, cs, (const uint16_t*)X->data, R ? (uint16_t*)R->data : nullptr, W->data,          \
+               OB ? (uint16_t*)OB->data : nullptr, (int8_t*)Q->data, (float*)S->data, (int)n,       \
+               (int)pl.nkb, eps, wadd, (int)xp, (int)rp, (int)yp, (int)pl.qp, (int)pl.sp)
 #define CU_NORM_SUB(SUB)                                                                            \
     do {                                                                                            \
         if (wf32) {                                                                                 \

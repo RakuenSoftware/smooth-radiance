@@ -188,6 +188,130 @@ __global__ __launch_bounds__(128) void gemm_i8_decode_kernel(
     }
 }
 
+/* ================================================================== i8a8h high-occupancy WPR decode
+ * 1 output row per warp (4 rows/block, 128 threads/block) -> 4x more blocks than kRowsBlk=16,
+ * saturating all SMs on N=512..8192 (attn_k, attn_o, ffn_down).
+ * All 32 lanes issue one 512B-coalesced streaming ld_cs_u4 transaction per iteration:
+ *   GRP=128: 4 sub-warps x 8 lanes (4 groups/step)
+ *   GRP=256: 2 sub-warps x 16 lanes (2 groups/step)
+ * PDL2 prefetches the first 512B of weights before pdl_wait(). */
+template <int GRP, int MT>
+__global__ __launch_bounds__(128) void gemm_i8_decode_wpr_kernel(
+    const int8_t* __restrict__ A, const float* __restrict__ AS, const int8_t* __restrict__ B,
+    const uint16_t* __restrict__ BS, uint16_t* __restrict__ Y, int M, int N, int K,
+    int a_ld, int b_ld, int y_ld, int as_ld, int bs_ld) {
+    constexpr int kSubLanes = GRP / 16;         /* 8 for GRP=128, 16 for GRP=256 */
+    constexpr int kSubGrps  = 32 / kSubLanes;   /* 4 for GRP=128, 2 for GRP=256 */
+    constexpr int kStepB    = 512;              /* 32 lanes * 16 bytes */
+    constexpr int kStepW    = kStepB / 4;       /* 128 uint32 words */
+    constexpr int kStepU    = kStepB / 16;      /* 32 uint4 chunks */
+
+    __shared__ __align__(16) uint32_t sA[MT > 1 ? MT : 1][MT > 1 ? kStepW : 1];
+
+    const int tid  = (int)threadIdx.x;
+    const int lane = tid & 31;
+    const int wave = tid >> 5;
+    const int sg   = lane / kSubLanes;
+    const int kl   = lane & (kSubLanes - 1);
+
+    const int n = (int)blockIdx.x * 4 + wave;
+    const bool live = n < N;
+    const int8_t* b_row = live ? (B + (size_t)n * b_ld) : B;
+    const int ngrp = K / GRP;
+
+    /* PDL2: prefetch first 512B (kSubGrps groups) of B before pdl_wait(). */
+    uint4 pre_bv = make_uint4(0u, 0u, 0u, 0u);
+    if (live && sg < ngrp) {
+        pre_bv = ld_cs_u4(b_row + (size_t)lane * 16);
+    }
+    pdl_wait();
+
+    float acc[MT];
+#pragma unroll
+    for (int m = 0; m < MT; ++m) acc[m] = 0.0f;
+
+    for (int g0 = 0; g0 < ngrp; g0 += kSubGrps) {
+        const int g = g0 + sg;
+        const bool g_ok = live && (g < ngrp);
+        if constexpr (MT == 1) {
+            int32_t v = 0;
+            if (g_ok) {
+                const uint4 bv = (g0 == 0) ? pre_bv : ld_cs_u4(b_row + (size_t)g0 * GRP + (size_t)lane * 16);
+                const uint4 av = *reinterpret_cast<const uint4*>(A + (size_t)g0 * GRP + (size_t)lane * 16);
+                v = dp4a((int)av.x, (int)bv.x, v);
+                v = dp4a((int)av.y, (int)bv.y, v);
+                v = dp4a((int)av.z, (int)bv.z, v);
+                v = dp4a((int)av.w, (int)bv.w, v);
+            }
+            const int32_t sub = i32_xor_sum<kSubLanes>(v);
+            if (g_ok && kl == 0) {
+                const float sb = bf16_to_f32(BS[(size_t)n * bs_ld + g]);
+                acc[0] = iq8r_fold(acc[0], sub, AS[g], sb);
+            }
+        } else {
+            const int rem_u = ((ngrp - g0) * GRP) >> 4;
+            const int load_u = rem_u < kStepU ? rem_u : kStepU;
+            for (int idx = tid; idx < MT * load_u; idx += 128) {
+                const int r = idx / load_u;
+                const int c = idx % load_u;
+                const int rr = r < M ? r : (M - 1);
+                *reinterpret_cast<uint4*>(&sA[r][c * 4]) =
+                    *reinterpret_cast<const uint4*>(A + (size_t)rr * a_ld + (size_t)g0 * GRP + (size_t)c * 16);
+            }
+            __syncthreads();
+
+            int32_t sub[MT];
+#pragma unroll
+            for (int m = 0; m < MT; ++m) sub[m] = 0;
+
+            if (g_ok) {
+                const uint4 bv = (g0 == 0) ? pre_bv : ld_cs_u4(b_row + (size_t)g0 * GRP + (size_t)lane * 16);
+                const int w0 = lane * 4;
+#pragma unroll
+                for (int m = 0; m < MT; ++m) {
+                    const uint4 av = *reinterpret_cast<const uint4*>(&sA[m][w0]);
+                    sub[m] = dp4a((int)av.x, (int)bv.x, sub[m]);
+                    sub[m] = dp4a((int)av.y, (int)bv.y, sub[m]);
+                    sub[m] = dp4a((int)av.z, (int)bv.z, sub[m]);
+                    sub[m] = dp4a((int)av.w, (int)bv.w, sub[m]);
+                }
+            }
+#pragma unroll
+            for (int m = 0; m < MT; ++m) sub[m] = i32_xor_sum<kSubLanes>(sub[m]);
+
+            if (g_ok && kl == 0) {
+                const float sb = bf16_to_f32(BS[(size_t)n * bs_ld + g]);
+#pragma unroll
+                for (int m = 0; m < MT; ++m) {
+                    if (m < M) {
+                        acc[m] = iq8r_fold(acc[m], sub[m], AS[(size_t)m * as_ld + g], sb);
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    /* Reduce partial sums across the kSubGrps sub-warps (lanes 0, 8, 16, 24 or 0, 16). */
+#pragma unroll
+    for (int m = 0; m < MT; ++m) {
+        if constexpr (kSubGrps == 4) {
+            acc[m] += __shfl_down_sync(0xFFFFFFFFu, acc[m], 8);
+            acc[m] += __shfl_down_sync(0xFFFFFFFFu, acc[m], 16);
+        } else {
+            acc[m] += __shfl_down_sync(0xFFFFFFFFu, acc[m], 16);
+        }
+    }
+
+    pdl_launch_dependents();
+    if (live && lane == 0) {
+#pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            if (m < M) Y[(size_t)m * y_ld + n] = f32_to_bf16(acc[m]);
+        }
+    }
+}
+
 /* ================================================================== i8a8h INT8 TC Prefill (sm_80+)
  * 128x128 output tile, 8 warps (256 threads), BK = 128, 2-stage cp.async + XOR-128B ldmatrix,
  * L2 SWIZZLE=8, exact per-group int32 sub-sum + iq8r_fold in ascending group order! */
@@ -244,32 +368,37 @@ __device__ __forceinline__ void q_mma_s8(
 }
 __device__ __forceinline__ int q_sw128(int r, int bc) { return r * 128 + (bc ^ ((r & 7) << 4)); }
 
-struct I8Tc128Smem {
+/* ================================================================== i8a8h INT8 TC Prefill (sm_80+)
+ * 128x64 output tile, 4 warps (128 threads, 2x2 warp grid: 64x32 per warp), BK = 128,
+ * 2-stage cp.async + XOR-128B ldmatrix, L2 SWIZZLE=8, 49.9 KB SMEM -> 2 blocks/SM on sm_80/sm_120!
+ * Scales AS/BS are prefetched into registers before the 64 mma.sync loop, hiding 100% of
+ * strided global scale latency behind Tensor Core compute. Exact libref fold order! */
+struct I8Tc128x64Smem {
     uint8_t sA[2][128 * 128];   /* 32,768 B */
-    uint8_t sB[2][128 * 128];   /* 32,768 B */
+    uint8_t sB[2][64 * 128];    /* 16,384 B */
     float   sAS[128];           /*    512 B */
-    float   sBS[128];           /*    512 B -> 66,560 B */
+    float   sBS[64];            /*    256 B -> 49,920 B (2 blocks/SM in 100 KB SMEM!) */
 };
 
 template <int GRP>
-__global__ __launch_bounds__(256, 1) void gemm_i8_mma128_kernel(
+__global__ __launch_bounds__(128, 2) void gemm_i8_mma128_kernel(
     const int8_t* __restrict__ A, const float* __restrict__ AS, const int8_t* __restrict__ B,
     const uint16_t* __restrict__ BS, uint16_t* __restrict__ Y, int M, int N, int K,
     int a_ld, int b_ld, int y_ld, int as_ld, int bs_ld) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     extern __shared__ uint8_t sm_raw[];
-    I8Tc128Smem* sm = reinterpret_cast<I8Tc128Smem*>(sm_raw);
+    I8Tc128x64Smem* sm = reinterpret_cast<I8Tc128x64Smem*>(sm_raw);
 
     const int tid   = (int)threadIdx.x;
     const int warp  = tid >> 5;
     const int lane  = tid & 31;
     const int gid   = lane >> 2;
     const int tid_g = lane & 3;
-    const int wy    = warp >> 2;
-    const int wx    = warp & 3;
+    const int wy    = warp >> 1;  /* 0..1 -> 64 M rows per warp */
+    const int wx    = warp & 1;   /* 0..1 -> 32 N cols per warp */
 
     const int num_m = (M + 127) >> 7;
-    const int num_n = (N + 127) >> 7;
+    const int num_n = (N + 63) >> 6;
     const int lin   = (int)blockIdx.x;
     const int gsize = 8 * num_m;
     const int grp   = lin / gsize;
@@ -279,7 +408,7 @@ __global__ __launch_bounds__(256, 1) void gemm_i8_mma128_kernel(
     const int bx    = grp * 8 + (rem - by * n_in_g);
 
     const int m0 = by * 128;
-    const int n0 = bx * 128;
+    const int n0 = bx * 64;
     const int m_lim = (M - m0 < 128) ? (M - m0) : 128;
     const int nstages = K >> 7;
     constexpr int kStPerGrp = GRP / 128;  /* 2 for 256, 1 for 128 */
@@ -293,24 +422,39 @@ __global__ __launch_bounds__(256, 1) void gemm_i8_mma128_kernel(
 #pragma unroll
             for (int c = 0; c < 4; ++c) { acc[mt][nt][c] = 0.0f; sub[mt][nt][c] = 0; }
 
-    const int r_sub = tid >> 3;
-    const int c_16  = (tid & 7) << 4;
+    /* 128 threads = 16 rows x 8 uint4 (128B) per pass.
+     * sA (128 rows) = 8 passes; sB (64 rows) = 4 passes. */
+    const int r_sub = tid >> 3;         /* 0..15 */
+    const int c_16  = (tid & 7) << 4;   /* 0..112 step 16 */
 
     auto issue_stage = [&](int st, int ks_blk) {
         const int k0 = ks_blk << 7;
 #pragma unroll
-        for (int r0 = 0; r0 < 128; r0 += 32) {
+        for (int r0 = 0; r0 < 128; r0 += 16) {
             const int r = r0 + r_sub;
             const int gm = m0 + r;
+            q_cp_async16(sm->sA[st] + q_sw128(r, c_16),
+                         (gm < M) ? (A + (size_t)gm * a_ld + k0 + c_16) : A, gm < M);
+        }
+#pragma unroll
+        for (int r0 = 0; r0 < 64; r0 += 16) {
+            const int r = r0 + r_sub;
             const int gn = n0 + r;
-            const int sw_off = q_sw128(r, c_16);
-            q_cp_async16(sm->sA[st] + sw_off, (gm < M) ? (A + (size_t)gm * a_ld + k0 + c_16) : A, gm < M);
-            q_cp_async16(sm->sB[st] + sw_off, (gn < N) ? (B + (size_t)gn * b_ld + k0 + c_16) : B, gn < N);
+            q_cp_async16(sm->sB[st] + q_sw128(r, c_16),
+                         (gn < N) ? (B + (size_t)gn * b_ld + k0 + c_16) : B, gn < N);
         }
         q_cp_commit();
     };
 
+    const int gm_sc = m0 + tid;
+    const int gn_sc = n0 + tid;
+    const bool live_as = (gm_sc < M);
+    const bool live_bs = (tid < 64) && (gn_sc < N);
+
+    /* Prefetch stage 0 A/B + group 0 scales in parallel before entering main loop. */
     issue_stage(0, 0);
+    float pref_as = live_as ? AS[(size_t)gm_sc * as_ld] : 0.0f;
+    float pref_bs = live_bs ? bf16_to_f32(BS[(size_t)gn_sc * bs_ld]) : 0.0f;
 
     for (int s = 0; s < nstages; ++s) {
         const int st = s & 1;
@@ -320,15 +464,21 @@ __global__ __launch_bounds__(256, 1) void gemm_i8_mma128_kernel(
         } else {
             q_cp_wait<0>();
         }
+
         const bool fold_now = (kStPerGrp == 1) || ((s & 1) == 1);
-        if (fold_now && tid < 128) {
-            const int g = (kStPerGrp == 1) ? s : (s >> 1);
-            const int gm = m0 + tid;
-            const int gn = n0 + tid;
-            sm->sAS[tid] = (gm < M) ? AS[(size_t)gm * as_ld + g] : 0.0f;
-            sm->sBS[tid] = (gn < N) ? bf16_to_f32(BS[(size_t)gn * bs_ld + g]) : 0.0f;
+        if (fold_now) {
+            sm->sAS[tid] = pref_as;
+            if (tid < 64) sm->sBS[tid] = pref_bs;
         }
         __syncthreads();
+
+        /* Issue next group's scale loads NOW so their 300-cycle GDDR7 latency overlaps
+         * completely with the 64 INT8 Tensor Core mma.sync instructions below! */
+        const int next_g = (kStPerGrp == 1) ? (s + 1) : ((s >> 1) + 1);
+        if (fold_now && next_g < (K / GRP)) {
+            if (live_as) pref_as = AS[(size_t)gm_sc * as_ld + next_g];
+            if (live_bs) pref_bs = bf16_to_f32(BS[(size_t)gn_sc * bs_ld + next_g]);
+        }
 
 #pragma unroll
         for (int ks = 0; ks < 4; ++ks) {
@@ -555,6 +705,19 @@ int launch_gemm_i8a8h(const RadArgs* a, RadStream stream) {
     cudaStream_t cs = (cudaStream_t)stream;
 
     if (M <= 16) {
+        if (align16 && M <= 8) {
+            const dim3 grid((unsigned)((N + 3) / 4));
+#define CU_I8_WPR(MT)                                                                               \
+            launch_pdl(gemm_i8_decode_wpr_kernel<GRP, MT>, grid, dim3(128), 0, cs,                  \
+                       (const int8_t*)A->data, (const float*)AS->data, (const int8_t*)B->data,      \
+                       (const uint16_t*)BS->data, (uint16_t*)Y->data, (int)M, (int)N, (int)K,       \
+                       (int)a_ld, (int)b_ld, (int)y_ld, (int)as_ld, (int)bs_ld)
+            if (M == 1)      CU_I8_WPR(1);
+            else if (M <= 4) CU_I8_WPR(4);
+            else             CU_I8_WPR(8);
+#undef CU_I8_WPR
+            return cudaGetLastError() == cudaSuccess ? RAD_OK : RAD_E_DEVICE;
+        }
         const dim3 grid((unsigned)((N + 15) / 16));
 #define CU_I8_DEC(MT)                                                                               \
     do {                                                                                            \
@@ -584,15 +747,15 @@ int launch_gemm_i8a8h(const RadArgs* a, RadStream stream) {
                                                       cudaSharedmemCarveoutMaxShared);
                 cudaError_t e2 = cudaFuncSetAttribute(gemm_i8_mma128_kernel<GRP>,
                                                       cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                                      (int)sizeof(I8Tc128Smem));
+                                                      (int)sizeof(I8Tc128x64Smem));
                 if (e1 != cudaSuccess || e2 != cudaSuccess) (void)cudaGetLastError();
                 ok = (e2 == cudaSuccess) ? 1 : -1;
                 i8_smem_ok.store(ok, std::memory_order_relaxed);
             }
             if (ok > 0) {
                 const unsigned num_m = (unsigned)((M + 127) / 128);
-                const unsigned num_n = (unsigned)((N + 127) / 128);
-                gemm_i8_mma128_kernel<GRP><<<dim3(num_m * num_n), 256, sizeof(I8Tc128Smem), cs>>>(
+                const unsigned num_n = (unsigned)((N + 63) / 64);
+                gemm_i8_mma128_kernel<GRP><<<dim3(num_m * num_n), 128, sizeof(I8Tc128x64Smem), cs>>>(
                     (const int8_t*)A->data, (const float*)AS->data, (const int8_t*)B->data,
                     (const uint16_t*)BS->data, (uint16_t*)Y->data, (int)M, (int)N, (int)K,
                     (int)a_ld, (int)b_ld, (int)y_ld, (int)as_ld, (int)bs_ld);

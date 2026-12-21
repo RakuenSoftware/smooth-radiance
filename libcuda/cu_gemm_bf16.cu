@@ -11,6 +11,7 @@
 #include "cu_args.h"
 #include "cu_common.h"
 #include "cu_cublas.h"
+#include "cu_pdl.h"
 #include "cu_plugin.h"
 
 #include <cmath>
@@ -40,17 +41,21 @@ __global__ __launch_bounds__(256) void gemm_decode_kernel(
     if (n >= N) return;
 
     const uint16_t* brow = B + (size_t)n * ldb;
+    const int K8 = K & ~7;
+    const bool vec_ok = (((uintptr_t)brow & 15u) == 0) && (((uintptr_t)A & 15u) == 0) &&
+                        ((lda & 7) == 0);
+    /* PDL2: prefetch first 16B of weights before pdl_wait(). */
+    uint4 pre_w4 = make_uint4(0u, 0u, 0u, 0u);
+    if (vec_ok && lane < (K8 >> 3)) pre_w4 = cu::ld_cs_u4(brow + (size_t)lane * 8);
+    cu::pdl_wait();
+
     float acc[MT];
 #pragma unroll
     for (int r = 0; r < MT; ++r) acc[r] = 0.0f;
 
-    const int K8 = K & ~7;
-    const bool vec_ok = (((uintptr_t)brow & 15u) == 0) && (((uintptr_t)A & 15u) == 0) &&
-                        ((lda & 7) == 0);
     if (vec_ok) {
-        const uint4* bv = reinterpret_cast<const uint4*>(brow);
         for (int k8 = lane; k8 < (K8 >> 3); k8 += 32) {
-            const uint4 w4 = bv[k8];
+            const uint4 w4 = (k8 == lane) ? pre_w4 : cu::ld_cs_u4(brow + (size_t)k8 * 8);
             const uint32_t ww[4] = { w4.x, w4.y, w4.z, w4.w };
             float wf[8];
 #pragma unroll
@@ -98,9 +103,14 @@ __global__ __launch_bounds__(256) void gemm_decode_kernel(
 #pragma unroll
     for (int r = 0; r < MT; ++r) {
         if (m0 + r >= M) break;
-        const float sum = cu::wave_sum(acc[r]);
-        if (lane == 0) {
-            Y[(size_t)(m0 + r) * ldy + n] = IS_F16 ? cu::f32_to_f16(sum) : cu::f32_to_bf16(sum);
+        acc[r] = cu::wave_sum(acc[r]);
+    }
+    cu::pdl_launch_dependents();
+    if (lane == 0) {
+#pragma unroll
+        for (int r = 0; r < MT; ++r) {
+            if (m0 + r >= M) break;
+            Y[(size_t)(m0 + r) * ldy + n] = IS_F16 ? cu::f32_to_f16(acc[r]) : cu::f32_to_bf16(acc[r]);
         }
     }
 }
@@ -214,16 +224,18 @@ int gemm_plain_run(const RadArgs* a, RadStream stream) {
     const uint32_t want_dt = IS_F16 ? RAD_F16 : RAD_BF16;
     if (A->dtype != want_dt || B->dtype != want_dt || Y->dtype != want_dt) return RAD_E_DTYPE;
 
-    const long long M = cu_geti_or(a, "M", cu_dim(A, 0));
     const long long N = cu_geti_or(a, "N", cu_dim(B, 0));
     const long long K = cu_geti_or(a, "K", cu_dim(B, (int)B->rank - 1));
-    if (M <= 0 || N <= 0 || K <= 0) return RAD_OK;
+    if (N <= 0 || K <= 0) return RAD_OK;
 
     long long arows = 0, brows = 0, yrows = 0;
     const long long lda = cu_rows_pitch(A, K, &arows);
     const long long ldb = cu_rows_pitch(B, K, &brows);
     const long long ldy = cu_rows_pitch(Y, N, &yrows);
     if (lda < K || ldb < K || ldy < N) return RAD_E_STRIDE;
+    const long long param_M = cu_geti_or(a, "M", arows);
+    const long long M = (param_M > 0 && param_M <= arows && param_M <= yrows) ? param_M : arows;
+    if (M <= 0) return RAD_OK;
     if (arows < M || brows < N || yrows < M) return RAD_E_SHAPE;
 
     const cudaStream_t st = reinterpret_cast<cudaStream_t>(stream);
@@ -240,17 +252,17 @@ int gemm_plain_run(const RadArgs* a, RadStream stream) {
     if (M <= 8) {
         const unsigned grid = (unsigned)((N + 7) / 8);
         if (M == 1)
-            gemm_decode_kernel<IS_F16, 1><<<grid, 256, 0, st>>>(
-                (const uint16_t*)A->data, (const uint16_t*)B->data, (uint16_t*)Y->data,
-                (int)M, (int)N, (int)K, (int)lda, (int)ldb, (int)ldy, 0);
+            cu::launch_pdl(gemm_decode_kernel<IS_F16, 1>, dim3(grid), dim3(256), 0, st,
+                           (const uint16_t*)A->data, (const uint16_t*)B->data, (uint16_t*)Y->data,
+                           (int)M, (int)N, (int)K, (int)lda, (int)ldb, (int)ldy, 0);
         else if (M <= 4)
-            gemm_decode_kernel<IS_F16, 4><<<grid, 256, 0, st>>>(
-                (const uint16_t*)A->data, (const uint16_t*)B->data, (uint16_t*)Y->data,
-                (int)M, (int)N, (int)K, (int)lda, (int)ldb, (int)ldy, 0);
+            cu::launch_pdl(gemm_decode_kernel<IS_F16, 4>, dim3(grid), dim3(256), 0, st,
+                           (const uint16_t*)A->data, (const uint16_t*)B->data, (uint16_t*)Y->data,
+                           (int)M, (int)N, (int)K, (int)lda, (int)ldb, (int)ldy, 0);
         else
-            gemm_decode_kernel<IS_F16, 8><<<grid, 256, 0, st>>>(
-                (const uint16_t*)A->data, (const uint16_t*)B->data, (uint16_t*)Y->data,
-                (int)M, (int)N, (int)K, (int)lda, (int)ldb, (int)ldy, 0);
+            cu::launch_pdl(gemm_decode_kernel<IS_F16, 8>, dim3(grid), dim3(256), 0, st,
+                           (const uint16_t*)A->data, (const uint16_t*)B->data, (uint16_t*)Y->data,
+                           (int)M, (int)N, (int)K, (int)lda, (int)ldb, (int)ldy, 0);
     } else {
         const dim3 grid((unsigned)((N + kTn - 1) / kTn), (unsigned)((M + kTm - 1) / kTm));
         gemm_tiled_kernel<IS_F16, false><<<grid, 256, 0, st>>>(
@@ -294,16 +306,18 @@ extern "C" int cu_rad_gemm_nt_bias(const RadArgs* a, RadStream stream) {
         else return RAD_E_UNSUPPORTED;
     }
 
-    const long long M = cu_geti_or(a, "M", cu_dim(A, 0));
     const long long N = cu_geti_or(a, "N", cu_dim(B, 0));
     const long long K = cu_geti_or(a, "K", cu_dim(B, (int)B->rank - 1));
-    if (M <= 0 || N <= 0 || K <= 0) return RAD_OK;
+    if (N <= 0 || K <= 0) return RAD_OK;
 
     long long arows = 0, brows = 0, yrows = 0, rrows = 0;
     const long long lda = cu_rows_pitch(A, K, &arows);
     const long long ldb = cu_rows_pitch(B, K, &brows);
     const long long ldy = cu_rows_pitch(Y, N, &yrows);
     if (lda < K || ldb < K || ldy < N) return RAD_E_STRIDE;
+    const long long param_M = cu_geti_or(a, "M", arows);
+    const long long M = (param_M > 0 && param_M <= arows && param_M <= yrows) ? param_M : arows;
+    if (M <= 0) return RAD_OK;
     if (arows < M || brows < N || yrows < M) return RAD_E_SHAPE;
 
     long long res_ld = 0;

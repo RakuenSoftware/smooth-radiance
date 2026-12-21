@@ -192,23 +192,26 @@ extern "C" int cu_rad_logits_gemm_bf16(const RadArgs* a, RadStream stream) {
     const RadTensor* LG = &a->t[2];
     if (!cu_is_bf16(X) || !cu_is_bf16(H) || LG->dtype != RAD_F32) return RAD_E_DTYPE;
 
-    const long long M  = cu_geti_or(a, "M", cu_dim(X, 0));
     const long long NV = cu_geti_or(a, "n_vocab", cu_dim(H, 0));
     const long long K  = cu_geti_or(a, "n_embd", cu_dim(H, (int)H->rank - 1));
-    if (M <= 0 || NV <= 0 || K <= 0) return RAD_OK;
+    if (NV <= 0 || K <= 0) return RAD_OK;
 
     long long xrows = 0, hrows = 0, lrows = 0;
     const long long lda = cu_rows_pitch(X, K, &xrows);
     const long long ldb = cu_rows_pitch(H, K, &hrows);
     const long long ldy = cu_rows_pitch(LG, NV, &lrows);
     if (lda < K || ldb < K || ldy < NV) return RAD_E_STRIDE;
+    const long long param_M = cu_geti_or(a, "M", xrows);
+    const long long M = (param_M > 0 && param_M <= xrows && param_M <= lrows) ? param_M : xrows;
+    if (M <= 0) return RAD_OK;
     if (xrows < M || hrows < NV || lrows < M) return RAD_E_SHAPE;
 
     const cudaStream_t st = reinterpret_cast<cudaStream_t>(stream);
-    if (M > 8 && rad_cu_cublas_available()) {
+    if (M > 16 && rad_cu_cublas_available()) {
         if (rad_cu_cublas_gemm_bf16_f32(X->data, (int)lda, H->data, (int)ldb, (float*)LG->data,
                                         (int)ldy, (int)M, (int)NV, (int)K, st) == RAD_OK)
             return RAD_OK;
+        (void)cudaGetLastError();
     }
 
     const unsigned grid = (unsigned)((NV + 7) / 8);
@@ -237,10 +240,9 @@ extern "C" int cu_rad_logits_gemm_i8(const RadArgs* a, RadStream stream) {
     const RadTensor* LG = &a->t[2];
     if (!cu_is_bf16(X) || H->dtype != RAD_I8 || LG->dtype != RAD_F32) return RAD_E_DTYPE;
 
-    const long long M  = cu_geti_or(a, "M", cu_dim(X, 0));
     const long long NV = cu_geti_or(a, "n_vocab", cu_dim(H, 0));
     const long long K  = cu_geti_or(a, "n_embd", 0);
-    if (M <= 0 || NV <= 0 || K <= 0) return RAD_OK;
+    if (NV <= 0 || K <= 0) return RAD_OK;
     if ((K % cu_lm::kScaleGroup) != 0) return RAD_E_SHAPE;
 
     const long long h_rb = cu_lm::row_bytes(K);
@@ -252,6 +254,9 @@ extern "C" int cu_rad_logits_gemm_i8(const RadArgs* a, RadStream stream) {
     const long long lda = cu_rows_pitch(X, K, &xrows);
     const long long ldy = cu_rows_pitch(LG, NV, &lrows);
     if (lda < K || ldy < NV) return RAD_E_STRIDE;
+    const long long param_M = cu_geti_or(a, "M", xrows);
+    const long long M = (param_M > 0 && param_M <= xrows && param_M <= lrows) ? param_M : xrows;
+    if (M <= 0) return RAD_OK;
     if (xrows < M || lrows < M) return RAD_E_SHAPE;
 
     const cudaStream_t st = reinterpret_cast<cudaStream_t>(stream);

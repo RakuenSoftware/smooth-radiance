@@ -87,6 +87,22 @@ int cu_shape_silu_mul(const RadParam* p, int n_p, int operand, RadOpdDesc* out) 
     CU_PICK(list);
 }
 
+int cu_shape_binary(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0);
+    if (M <= 0 || n <= 0) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc list[] = { opd(D, M, n), opd(D, M, n), opd(D, M, n) };
+    CU_PICK(list);
+}
+
+int cu_shape_mul_weight(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0);
+    if (M <= 0 || n <= 0) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc list[] = { opd(D, M, n), opd((uint32_t)RAD_F32, n), opd(D, M, n) };
+    CU_PICK(list);
+}
+
 int cu_shape_rope(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t M = gi(p, n_p, "M", 0), hd = gi(p, n_p, "head_dim", 0);
     const int64_t nq = gi(p, n_p, "n_head", 0), nkv = gi(p, n_p, "n_head_kv", 0);

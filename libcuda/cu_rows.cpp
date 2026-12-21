@@ -33,6 +33,13 @@ static const RadConstraint cCuRopeRow[] = {
 static const RadConstraint cCuKvStoreBf16[] = {
     C_GE("block_size", 1), C_IN("kv_dtype", "bf16"),
 };
+static const RadConstraint cCuQkNormRope[] = {
+    C_GE("head_dim", 32), C_LE("head_dim", 512), C_DIV("head_dim", 32),
+    C_IN("mode", "neox gptj"),
+};
+static const RadConstraint cCuNormAddNorm[] = {
+    C_GE("n", 1), C_LE("n", 6144), C_IN("dtype", "bf16"),
+};
 
 static const RadConstraint cGemmBf16[] = {
     C_IN("dtype", "bf16"), C_GE("M", 1), C_GE("N", 1), C_GE("K", 1),
@@ -70,11 +77,11 @@ static const RadConstraint cAttnPagedBf16[] = {
     C_GE("gqa", 1), C_GE("block_size", 1), C_GE("q_len", 1), C_GE("window", 0),
 };
 static const RadConstraint cAttnPagedI8[] = {
-    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"), C_IN("head_dim", "64 128 256"),
+    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"), C_IN("head_dim", "64 128 256 512"),
     C_GE("gqa", 1), C_GE("block_size", 1), C_GE("q_len", 1), C_GE("window", 0),
 };
 static const RadConstraint cAttnPagedFp8[] = {
-    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "fp8_e4m3"), C_IN("head_dim", "64 128 256"),
+    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "fp8_e4m3"), C_IN("head_dim", "64 128 256 512"),
     C_GE("gqa", 1), C_GE("block_size", 1), C_GE("q_len", 1), C_GE("window", 0),
 };
 static const RadConstraint cAttnDenseQ[] = {
@@ -295,6 +302,29 @@ static const RadKernelInfo kKernels[] = {
                    "kv_dtype=bf16, block_size >= 1", "bf16 k/v/cache, i32 slot_mapping",
                    CU_PRIO + 10, cCuKvStoreBf16, cu_rad_kv_store_bf16, nullptr, nullptr, nullptr,
                    cu_shape_kv_store),
+    ROW_DEV_NOTUNE("cu_qk_norm_rope_bf16", "qk_norm_rope", "attn",
+                   "CUDA parallel 1-warp-per-head PDL Q/K RMSNorm + RoPE (optional V norm)",
+                   "head_dim 32..512 (mult 32), mode neox/gptj", "bf16 qkv, bf16/f32 gains, i32/f32 pos",
+                   CU_PRIO + 10, cCuQkNormRope, cu_rad_qk_norm_rope),
+    ROW_DEV_NOTUNE("cu_norm_add_norm_bf16", "norm_add_norm", "norm",
+                   "CUDA vectorized 128-bit PDL fused post-norm + residual add + pre-norm",
+                   "dtype=bf16, n <= 6144", "bf16 a/x/y, f32 gains",
+                   CU_PRIO + 10, cCuNormAddNorm, cu_rad_norm_add_norm),
+    ROW_DEV_NOTUNE("cu_act_mul_bf16", "act_mul", "elem",
+                   "CUDA vectorized 128-bit PDL gated activation (silu/gelu/gelu_tanh/sigmoid/relu)",
+                   "dtype=bf16, any M, n", "bf16 a, b -> bf16 y",
+                   CU_PRIO + 10, cCuElemBf16, cu_rad_act_mul, nullptr, nullptr, nullptr,
+                   cu_shape_binary),
+    ROW_DEV_NOTUNE("cu_add_bf16", "add", "elem",
+                   "CUDA vectorized 128-bit PDL elementwise bf16 add (with row broadcast & div)",
+                   "dtype=bf16, any M, n", "bf16 a, b -> bf16 y",
+                   CU_PRIO + 10, cCuElemBf16, cu_rad_add, nullptr, nullptr, nullptr,
+                   cu_shape_binary),
+    ROW_DEV_NOTUNE("cu_mul_weight_bf16", "mul_weight", "elem",
+                   "CUDA vectorized 128-bit PDL bf16 activation * scalar or row weight",
+                   "dtype=bf16, any M, n", "bf16 x, bf16/f32 w -> bf16 y",
+                   CU_PRIO + 10, cCuElemBf16, cu_rad_mul_weight, nullptr, nullptr, nullptr,
+                   cu_shape_mul_weight),
 
     /* Dense GEMM */
     ROW_DEV_NOTUNE("cu_gemm_bf16", "gemm_nt", "gemm",
@@ -356,12 +386,12 @@ static const RadKernelInfo kKernels[] = {
                    nullptr, nullptr, cu_shape_attn_paged),
     ROW_DEV_NOTUNE("cu_attn_paged_i8", "attn_paged", "attn",
                    "CUDA GQA Split-KV FlashDecoding + FlashAttention-2 prefill over int8 KV cache",
-                   "q_dtype=bf16, kv_dtype=i8, head_dim 64/128/256", "bf16 q, i8 kv -> bf16 out",
+                   "q_dtype=bf16, kv_dtype=i8, head_dim 64/128/256/512", "bf16 q, i8 kv -> bf16 out",
                    CU_PRIO, cAttnPagedI8, cu_rad_attn_paged_i8, cu_rad_attn_paged_scratch,
                    nullptr, nullptr, cu_shape_attn_paged_i8),
     ROW_DEV_NOTUNE("cu_attn_paged_fp8", "attn_paged", "attn",
                    "CUDA GQA Split-KV FlashDecoding + FlashAttention-2 prefill over E4M3 FP8 KV cache",
-                   "q_dtype=bf16, kv_dtype=fp8_e4m3, head_dim 64/128/256",
+                   "q_dtype=bf16, kv_dtype=fp8_e4m3, head_dim 64/128/256/512",
                    "bf16 q, fp8 kv -> bf16 out",
                    CU_PRIO, cAttnPagedFp8, cu_rad_attn_paged_fp8, cu_rad_attn_paged_scratch,
                    nullptr, nullptr, cu_shape_attn_paged),
@@ -372,12 +402,12 @@ static const RadKernelInfo kKernels[] = {
                    nullptr, nullptr, cu_shape_attn_paged),
     ROW_DEV_NOTUNE("cu_attn_paged_qrow_i8", "attn_paged_qrow", "attn",
                    "CUDA pitched-Q GQA Split-KV FlashDecoding + FlashAttention-2 prefill (i8 KV)",
-                   "q_dtype=bf16, kv_dtype=i8, head_dim 64/128/256", "bf16 q, i8 kv -> bf16 out",
+                   "q_dtype=bf16, kv_dtype=i8, head_dim 64/128/256/512", "bf16 q, i8 kv -> bf16 out",
                    CU_PRIO, cAttnPagedI8, cu_rad_attn_paged_i8, cu_rad_attn_paged_scratch,
                    nullptr, nullptr, cu_shape_attn_paged_i8),
     ROW_DEV_NOTUNE("cu_attn_paged_qrow_fp8", "attn_paged_qrow", "attn",
                    "CUDA pitched-Q GQA Split-KV FlashDecoding + FlashAttention-2 prefill (fp8 KV)",
-                   "q_dtype=bf16, kv_dtype=fp8_e4m3, head_dim 64/128/256",
+                   "q_dtype=bf16, kv_dtype=fp8_e4m3, head_dim 64/128/256/512",
                    "bf16 q, fp8 kv -> bf16 out",
                    CU_PRIO, cAttnPagedFp8, cu_rad_attn_paged_fp8, cu_rad_attn_paged_scratch,
                    nullptr, nullptr, cu_shape_attn_paged),
