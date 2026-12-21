@@ -34,7 +34,8 @@ int cu_layout_iq8r(const RadParam*, int, int, const RadEncoding*, const int*,
 int cu_relayout_iq8r(const RadParam*, int, int, const RadEncoding*, const int*,
                      const RadTensor*, int, void*, int64_t);
 
-/* --- Paged, Dense & SAM Attention (cu_attn_paged.cu, cu_attn_dense.cu) --- */
+/* --- Paged, Dense & SAM Attention (cu_attn_paged.cu) --- */
+int64_t cu_rad_attn_paged_scratch(const RadArgs*);
 int cu_rad_attn_paged_bf16(const RadArgs*, RadStream);
 int cu_rad_attn_paged_i8(const RadArgs*, RadStream);
 int cu_rad_attn_paged_fp8(const RadArgs*, RadStream);
@@ -91,6 +92,7 @@ int64_t cu_rad_ar_gather_inv_scratch(const RadArgs*);
 int cu_rad_gemm_nt_ggml_mma(const RadArgs*, RadStream);
 int cu_rad_logits_gemm_ggml_mma(const RadArgs*, RadStream);
 int cu_rad_moe_gemm_ggml_mma(const RadArgs*, RadStream);
+int cu_rad_embed_lookup_ggml(const RadArgs*, RadStream);
 int64_t cu_rad_gemm_nt_ggml_mma_scratch(const RadArgs*);
 int64_t cu_rad_logits_gemm_ggml_mma_scratch(const RadArgs*);
 int64_t cu_rad_moe_gemm_ggml_mma_scratch(const RadArgs*);
@@ -103,6 +105,7 @@ int cu_ggml_unrelayout(const RadParam*, int, int, const RadEncoding*, const int*
 int cu_shape_gemm_nt_ggml(const RadParam*, int, int, RadOpdDesc*);
 int cu_shape_logits_gemm_ggml(const RadParam*, int, int, RadOpdDesc*);
 int cu_shape_moe_gemm_ggml(const RadParam*, int, int, RadOpdDesc*);
+int cu_shape_embed_lookup_ggml(const RadParam*, int, int, RadOpdDesc*);
 #endif
 
 /* --- Operand shape hooks (cu_shapes.cpp) --- */

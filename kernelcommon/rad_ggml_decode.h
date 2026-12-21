@@ -12,6 +12,12 @@
 #include <stdint.h>
 #include <string.h>
 
+#if defined(__CUDACC__)
+#  include <cuda_fp16.h>
+#elif defined(__HIPCC__)
+#  include <hip/hip_fp16.h>
+#endif
+
 #if defined(__HIPCC__) || defined(__CUDACC__)
 #  define RAD_GG_HD __host__ __device__ __forceinline__
 #  define RAD_GG_D  __device__ __forceinline__
@@ -126,6 +132,11 @@ RAD_GG_HD constexpr bool rad_ggml_uniform_scale32(int ty) {
 
 /* Portable exact IEEE-754 half -> float (matches lq::ggml::f16_to_f32 bit for bit). */
 RAD_GG_HD float rad_ggml_f16_to_f32(uint16_t h) {
+#if defined(__CUDA_ARCH__)
+    return __half2float(__ushort_as_half(h));
+#elif defined(__HIP_DEVICE_COMPILE__)
+    return __half2float(__ushort_as_half(h));
+#else
     const uint32_t s = (uint32_t)(h & 0x8000u) << 16;
     uint32_t e = (h >> 10) & 0x1Fu, m = h & 0x3FFu, bits;
     if (e == 0x1Fu) {
@@ -142,13 +153,21 @@ RAD_GG_HD float rad_ggml_f16_to_f32(uint16_t h) {
     float f;
     memcpy(&f, &bits, 4);
     return f;
+#endif
 }
 
 RAD_GG_HD uint16_t rad_ggml_ld_u16(const uint8_t* p) {
+    if (((uintptr_t)p & 1u) == 0u) return *(const uint16_t*)p;
     return (uint16_t)((uint32_t)p[0] | ((uint32_t)p[1] << 8));
 }
 
 RAD_GG_HD uint32_t rad_ggml_ld_u32(const uint8_t* p) {
+    if (((uintptr_t)p & 3u) == 0u) return *(const uint32_t*)p;
+    if (((uintptr_t)p & 1u) == 0u) {
+        const uint16_t lo = *(const uint16_t*)p;
+        const uint16_t hi = *(const uint16_t*)(p + 2);
+        return (uint32_t)lo | ((uint32_t)hi << 16);
+    }
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) |
            ((uint32_t)p[3] << 24);
 }

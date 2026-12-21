@@ -211,29 +211,37 @@ static const RadConstraint cCuArMhcPost[] = {
 #define CU_GG_T256 "q2_K q3_K q4_K q5_K q6_K iq4_xs iq2_xxs iq2_xs iq2_s iq3_xxs iq3_s iq1_s iq1_m"
 #define CU_GG_T32  "q4_0 q4_1 q5_0 q5_1 q8_0 iq4_nl"
 static const RadConstraint cCuGgMma256[] = {
-    C_GE("M", 17), C_GE("N", 1), C_GE("K", 256), C_DIV("K", 256),
+    C_GE("M", 1), C_GE("N", 1), C_GE("K", 256), C_DIV("K", 256),
     C_IN("type", CU_GG_T256), C_IN("dtype", "bf16"),
 };
 static const RadConstraint cCuGgMma32[] = {
-    C_GE("M", 17), C_GE("N", 1), C_GE("K", 32), C_DIV("K", 32),
+    C_GE("M", 1), C_GE("N", 1), C_GE("K", 32), C_DIV("K", 32),
     C_IN("type", CU_GG_T32), C_IN("dtype", "bf16"),
 };
 static const RadConstraint cCuGgLogitsMma256[] = {
-    C_GE("M", 17), C_GE("n_vocab", 1), C_GE("n_embd", 256), C_DIV("n_embd", 256),
+    C_GE("M", 1), C_GE("n_vocab", 1), C_GE("n_embd", 256), C_DIV("n_embd", 256),
     C_IN("type", CU_GG_T256), C_IN("dtype", "bf16"),
 };
 static const RadConstraint cCuGgLogitsMma32[] = {
-    C_GE("M", 17), C_GE("n_vocab", 1), C_GE("n_embd", 32), C_DIV("n_embd", 32),
+    C_GE("M", 1), C_GE("n_vocab", 1), C_GE("n_embd", 32), C_DIV("n_embd", 32),
     C_IN("type", CU_GG_T32), C_IN("dtype", "bf16"),
 };
 static const RadConstraint cCuGgMoeMma256[] = {
-    C_GE("M", 17), C_GE("N", 1), C_GE("K", 256), C_DIV("K", 256),
+    C_GE("M", 1), C_GE("N", 1), C_GE("K", 256), C_DIV("K", 256),
     C_GE("n_expert", 1), C_LE("n_expert", 4096), C_GE("top_k", 1), C_IN("a_order", "token sorted"),
     C_IN("type", CU_GG_T256), C_IN("dtype", "bf16"),
 };
 static const RadConstraint cCuGgMoeMma32[] = {
-    C_GE("M", 17), C_GE("N", 1), C_GE("K", 32), C_DIV("K", 32),
+    C_GE("M", 1), C_GE("N", 1), C_GE("K", 32), C_DIV("K", 32),
     C_GE("n_expert", 1), C_LE("n_expert", 4096), C_GE("top_k", 1), C_IN("a_order", "token sorted"),
+    C_IN("type", CU_GG_T32), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cCuGgEmbed256[] = {
+    C_GE("M", 1), C_GE("n_vocab", 1), C_GE("n_embd", 256), C_DIV("n_embd", 256),
+    C_IN("type", CU_GG_T256), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cCuGgEmbed32[] = {
+    C_GE("M", 1), C_GE("n_vocab", 1), C_GE("n_embd", 32), C_DIV("n_embd", 32),
     C_IN("type", CU_GG_T32), C_IN("dtype", "bf16"),
 };
 #undef CU_GG_T256
@@ -301,21 +309,37 @@ static const RadKernelInfo kKernels[] = {
 
     /* Attention */
     ROW_DEV_NOTUNE("cu_attn_paged_bf16", "attn_paged", "attn",
-                   "CUDA warp-32 paged attention (bf16 KV, head_dim 64/128/256/512)",
+                   "CUDA GQA Split-KV FlashDecoding + BF16 Tensor Core FlashAttention-2 prefill (bf16 KV)",
                    "q_dtype=bf16, kv_dtype=bf16, head_dim 64/128/256/512", "bf16 q/kv -> bf16 out",
-                   CU_PRIO, cAttnPagedBf16, cu_rad_attn_paged_bf16, nullptr, nullptr, nullptr,
-                   cu_shape_attn_paged),
+                   CU_PRIO, cAttnPagedBf16, cu_rad_attn_paged_bf16, cu_rad_attn_paged_scratch,
+                   nullptr, nullptr, cu_shape_attn_paged),
     ROW_DEV_NOTUNE("cu_attn_paged_i8", "attn_paged", "attn",
-                   "CUDA warp-32 paged attention over int8 KV cache (head_dim 64/128/256)",
+                   "CUDA GQA Split-KV FlashDecoding + FlashAttention-2 prefill over int8 KV cache",
                    "q_dtype=bf16, kv_dtype=i8, head_dim 64/128/256", "bf16 q, i8 kv -> bf16 out",
-                   CU_PRIO, cAttnPagedI8, cu_rad_attn_paged_i8, nullptr, nullptr, nullptr,
-                   cu_shape_attn_paged_i8),
+                   CU_PRIO, cAttnPagedI8, cu_rad_attn_paged_i8, cu_rad_attn_paged_scratch,
+                   nullptr, nullptr, cu_shape_attn_paged_i8),
     ROW_DEV_NOTUNE("cu_attn_paged_fp8", "attn_paged", "attn",
-                   "CUDA warp-32 paged attention over E4M3 FP8 KV cache (head_dim 64/128/256)",
+                   "CUDA GQA Split-KV FlashDecoding + FlashAttention-2 prefill over E4M3 FP8 KV cache",
                    "q_dtype=bf16, kv_dtype=fp8_e4m3, head_dim 64/128/256",
                    "bf16 q, fp8 kv -> bf16 out",
-                   CU_PRIO, cAttnPagedFp8, cu_rad_attn_paged_fp8, nullptr, nullptr, nullptr,
-                   cu_shape_attn_paged),
+                   CU_PRIO, cAttnPagedFp8, cu_rad_attn_paged_fp8, cu_rad_attn_paged_scratch,
+                   nullptr, nullptr, cu_shape_attn_paged),
+    ROW_DEV_NOTUNE("cu_attn_paged_qrow_bf16", "attn_paged_qrow", "attn",
+                   "CUDA pitched-Q GQA Split-KV FlashDecoding + FlashAttention-2 prefill (bf16 KV)",
+                   "q_dtype=bf16, kv_dtype=bf16, head_dim 64/128/256/512", "bf16 q/kv -> bf16 out",
+                   CU_PRIO, cAttnPagedBf16, cu_rad_attn_paged_bf16, cu_rad_attn_paged_scratch,
+                   nullptr, nullptr, cu_shape_attn_paged),
+    ROW_DEV_NOTUNE("cu_attn_paged_qrow_i8", "attn_paged_qrow", "attn",
+                   "CUDA pitched-Q GQA Split-KV FlashDecoding + FlashAttention-2 prefill (i8 KV)",
+                   "q_dtype=bf16, kv_dtype=i8, head_dim 64/128/256", "bf16 q, i8 kv -> bf16 out",
+                   CU_PRIO, cAttnPagedI8, cu_rad_attn_paged_i8, cu_rad_attn_paged_scratch,
+                   nullptr, nullptr, cu_shape_attn_paged_i8),
+    ROW_DEV_NOTUNE("cu_attn_paged_qrow_fp8", "attn_paged_qrow", "attn",
+                   "CUDA pitched-Q GQA Split-KV FlashDecoding + FlashAttention-2 prefill (fp8 KV)",
+                   "q_dtype=bf16, kv_dtype=fp8_e4m3, head_dim 64/128/256",
+                   "bf16 q, fp8 kv -> bf16 out",
+                   CU_PRIO, cAttnPagedFp8, cu_rad_attn_paged_fp8, cu_rad_attn_paged_scratch,
+                   nullptr, nullptr, cu_shape_attn_paged),
     ROW_DEV_NOTUNE("cu_attn_dense_q", "attn_dense", "attn",
                    "CUDA query-tiled non-causal dense attention (head_dim 64/72, ViT)",
                    "dtype=bf16, head_dim 64/72, causal=0", "bf16 q/k/v -> bf16 out",
@@ -604,12 +628,24 @@ static const RadKernelInfo kKernels[] = {
                    cu_rad_moe_gemm_ggml_mma_scratch,
                    cu_ggml_layout, cu_ggml_relayout, cu_shape_moe_gemm_ggml, cu_ggml_unrelayout),
     ROW_DEV_NOTUNE("cu_moe_gemm_ggml_qk32_mma", "moe_gemm_ggml", "moe",
-                   "CUDA INT8 Tensor Core (mma.sync) 128x128 prefill MoE GEMM over 32-value GGUF formats",
-                   "M >= 17, any N, K a multiple of 32, up to 4096 experts",
+                   "CUDA GGML MoE GEMM (coalesced decode GEMV + INT8 mma.sync prefill) over 32-value GGUF formats",
+                   "M >= 1, any N, K a multiple of 32, up to 4096 experts",
                    "bf16 a and y; q4_0, q4_1, q5_0, q5_1, q8_0, iq4_nl experts, i32 routing",
                    CU_PRIO, cCuGgMoeMma32, cu_rad_moe_gemm_ggml_mma,
                    cu_rad_moe_gemm_ggml_mma_scratch,
                    cu_ggml_layout, cu_ggml_relayout, cu_shape_moe_gemm_ggml, cu_ggml_unrelayout),
+    ROW_DEV_NOTUNE("cu_embed_lookup_ggml_qk256", "embed_lookup_ggml", "embed",
+                   "CUDA coalesced 128-bit shared-memory staged embedding lookup over 256-value GGUF formats",
+                   "M >= 1, any n_vocab, n_embd a multiple of 256",
+                   "i32 tok_ids, 256-value GGUF table -> bf16 x",
+                   CU_PRIO, cCuGgEmbed256, cu_rad_embed_lookup_ggml, nullptr,
+                   cu_ggml_layout, cu_ggml_relayout, cu_shape_embed_lookup_ggml, cu_ggml_unrelayout),
+    ROW_DEV_NOTUNE("cu_embed_lookup_ggml_qk32", "embed_lookup_ggml", "embed",
+                   "CUDA coalesced 128-bit shared-memory staged embedding lookup over 32-value GGUF formats",
+                   "M >= 1, any n_vocab, n_embd a multiple of 32",
+                   "i32 tok_ids, 32-value GGUF table -> bf16 x",
+                   CU_PRIO, cCuGgEmbed32, cu_rad_embed_lookup_ggml, nullptr,
+                   cu_ggml_layout, cu_ggml_relayout, cu_shape_embed_lookup_ggml, cu_ggml_unrelayout),
 #endif
 };
 
