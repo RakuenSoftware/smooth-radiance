@@ -130,11 +130,20 @@ int cu_shape_kv_store(const RadParam* p, int n_p, int operand, RadOpdDesc* out) 
     const int64_t kvh = gi(p, n_p, "n_head_kv", 0), bs = gi(p, n_p, "block_size", 0);
     if (M <= 0 || hd <= 0 || kvh <= 0 || bs <= 0) return RAD_E_UNSUPPORTED;
     const int64_t nb = (M + bs - 1) / bs + 2;
+    const char* kv_s = gs(p, n_p, "kv_dtype");
+    uint32_t kv_dt = (uint32_t)RAD_BF16;
+    int64_t kv_w = 2 * hd;
+    if (kv_s && std::strcmp(kv_s, "i8") == 0) {
+        kv_dt = (uint32_t)RAD_I8;
+        kv_w = 2 * hd + 4;
+    } else if (kv_s && (std::strcmp(kv_s, "fp8_e4m3") == 0 || std::strcmp(kv_s, "fp8") == 0)) {
+        kv_dt = (uint32_t)RAD_F8E4M3;
+    }
     const RadOpdDesc list[] = {
         opd((uint32_t)RAD_BF16, M, kvh, hd),
         opd((uint32_t)RAD_BF16, M, kvh, hd),
         opd_idx(M, 0, nb * bs, -1, (uint32_t)RAD_OPD_F_IDX_UNIQUE),
-        opd((uint32_t)RAD_BF16, nb, kvh, bs, 2 * hd),
+        opd(kv_dt, nb, kvh, bs, kv_w),
     };
     CU_PICK(list);
 }

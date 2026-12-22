@@ -114,6 +114,8 @@ int cu_rad_rmsnorm(const RadArgs*, RadStream);
 int cu_rad_silu_mul(const RadArgs*, RadStream);
 int cu_rad_rope(const RadArgs*, RadStream);
 int cu_rad_kv_store_bf16(const RadArgs*, RadStream);
+int cu_rad_kv_store_i8(const RadArgs*, RadStream);
+int cu_rad_kv_store_fp8(const RadArgs*, RadStream);
 int cu_rad_qk_norm_rope(const RadArgs*, RadStream);
 int cu_rad_norm_add_norm(const RadArgs*, RadStream);
 int cu_rad_act_mul(const RadArgs*, RadStream);

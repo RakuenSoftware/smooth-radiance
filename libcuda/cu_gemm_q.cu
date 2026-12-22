@@ -369,10 +369,10 @@ __device__ __forceinline__ void q_mma_s8(
 __device__ __forceinline__ int q_sw128(int r, int bc) { return r * 128 + (bc ^ ((r & 7) << 4)); }
 
 /* ================================================================== i8a8h INT8 TC Prefill (sm_80+)
- * 128x64 output tile, 4 warps (128 threads, 2x2 warp grid: 64x32 per warp), BK = 128,
- * 2-stage cp.async + XOR-128B ldmatrix, L2 SWIZZLE=8, 49.9 KB SMEM -> 2 blocks/SM on sm_80/sm_120!
- * Scales AS/BS are prefetched into registers before the 64 mma.sync loop, hiding 100% of
- * strided global scale latency behind Tensor Core compute. Exact libref fold order! */
+ * 128x64 output tile, 8 warps (256 threads, 4x2 warp grid: 32x32 = 2x4 MMA per warp), BK = 128,
+ * 2-stage cp.async + XOR-128B ldmatrix, L2 SWIZZLE=8, 49.9 KB SMEM -> 2 blocks/SM (16 warps/SM)
+ * with only 32 acc + 32 sub = 64 accum regs/thread (ZERO register spills!).
+ * Scales AS/BS are prefetched into registers before the 32 mma.sync loop. */
 struct I8Tc128x64Smem {
     uint8_t sA[2][128 * 128];   /* 32,768 B */
     uint8_t sB[2][64 * 128];    /* 16,384 B */
@@ -381,7 +381,7 @@ struct I8Tc128x64Smem {
 };
 
 template <int GRP>
-__global__ __launch_bounds__(128, 2) void gemm_i8_mma128_kernel(
+__global__ __launch_bounds__(256, 2) void gemm_i8_mma128_kernel(
     const int8_t* __restrict__ A, const float* __restrict__ AS, const int8_t* __restrict__ B,
     const uint16_t* __restrict__ BS, uint16_t* __restrict__ Y, int M, int N, int K,
     int a_ld, int b_ld, int y_ld, int as_ld, int bs_ld) {
@@ -394,8 +394,8 @@ __global__ __launch_bounds__(128, 2) void gemm_i8_mma128_kernel(
     const int lane  = tid & 31;
     const int gid   = lane >> 2;
     const int tid_g = lane & 3;
-    const int wy    = warp >> 1;  /* 0..1 -> 64 M rows per warp */
-    const int wx    = warp & 1;   /* 0..1 -> 32 N cols per warp */
+    const int wy    = warp >> 1;  /* 0..3 -> 32 M rows per warp (2x m16) */
+    const int wx    = warp & 1;   /* 0..1 -> 32 N cols per warp (4x n8) */
 
     const int num_m = (M + 127) >> 7;
     const int num_n = (N + 63) >> 6;
@@ -413,31 +413,31 @@ __global__ __launch_bounds__(128, 2) void gemm_i8_mma128_kernel(
     const int nstages = K >> 7;
     constexpr int kStPerGrp = GRP / 128;  /* 2 for 256, 1 for 128 */
 
-    float acc[4][4][4];
-    int32_t sub[4][4][4];
+    float acc[2][4][4];
+    int32_t sub[2][4][4];
 #pragma unroll
-    for (int mt = 0; mt < 4; ++mt)
+    for (int mt = 0; mt < 2; ++mt)
 #pragma unroll
         for (int nt = 0; nt < 4; ++nt)
 #pragma unroll
             for (int c = 0; c < 4; ++c) { acc[mt][nt][c] = 0.0f; sub[mt][nt][c] = 0; }
 
-    /* 128 threads = 16 rows x 8 uint4 (128B) per pass.
-     * sA (128 rows) = 8 passes; sB (64 rows) = 4 passes. */
-    const int r_sub = tid >> 3;         /* 0..15 */
+    /* 256 threads = 32 rows x 8 uint4 (128B) per pass.
+     * sA (128 rows) = 4 passes; sB (64 rows) = 2 passes. */
+    const int r_sub = tid >> 3;         /* 0..31 */
     const int c_16  = (tid & 7) << 4;   /* 0..112 step 16 */
 
     auto issue_stage = [&](int st, int ks_blk) {
         const int k0 = ks_blk << 7;
 #pragma unroll
-        for (int r0 = 0; r0 < 128; r0 += 16) {
+        for (int r0 = 0; r0 < 128; r0 += 32) {
             const int r = r0 + r_sub;
             const int gm = m0 + r;
             q_cp_async16(sm->sA[st] + q_sw128(r, c_16),
                          (gm < M) ? (A + (size_t)gm * a_ld + k0 + c_16) : A, gm < M);
         }
 #pragma unroll
-        for (int r0 = 0; r0 < 64; r0 += 16) {
+        for (int r0 = 0; r0 < 64; r0 += 32) {
             const int r = r0 + r_sub;
             const int gn = n0 + r;
             q_cp_async16(sm->sB[st] + q_sw128(r, c_16),
@@ -447,11 +447,10 @@ __global__ __launch_bounds__(128, 2) void gemm_i8_mma128_kernel(
     };
 
     const int gm_sc = m0 + tid;
-    const int gn_sc = n0 + tid;
-    const bool live_as = (gm_sc < M);
-    const bool live_bs = (tid < 64) && (gn_sc < N);
+    const int gn_sc = n0 + (tid - 128);
+    const bool live_as = (tid < 128) && (gm_sc < M);
+    const bool live_bs = (tid >= 128 && tid < 192) && (gn_sc < N);
 
-    /* Prefetch stage 0 A/B + group 0 scales in parallel before entering main loop. */
     issue_stage(0, 0);
     float pref_as = live_as ? AS[(size_t)gm_sc * as_ld] : 0.0f;
     float pref_bs = live_bs ? bf16_to_f32(BS[(size_t)gn_sc * bs_ld]) : 0.0f;
@@ -467,13 +466,11 @@ __global__ __launch_bounds__(128, 2) void gemm_i8_mma128_kernel(
 
         const bool fold_now = (kStPerGrp == 1) || ((s & 1) == 1);
         if (fold_now) {
-            sm->sAS[tid] = pref_as;
-            if (tid < 64) sm->sBS[tid] = pref_bs;
+            if (tid < 128) sm->sAS[tid] = pref_as;
+            else if (tid < 192) sm->sBS[tid - 128] = pref_bs;
         }
         __syncthreads();
 
-        /* Issue next group's scale loads NOW so their 300-cycle GDDR7 latency overlaps
-         * completely with the 64 INT8 Tensor Core mma.sync instructions below! */
         const int next_g = (kStPerGrp == 1) ? (s + 1) : ((s >> 1) + 1);
         if (fold_now && next_g < (K / GRP)) {
             if (live_as) pref_as = AS[(size_t)gm_sc * as_ld + next_g];
@@ -483,10 +480,10 @@ __global__ __launch_bounds__(128, 2) void gemm_i8_mma128_kernel(
 #pragma unroll
         for (int ks = 0; ks < 4; ++ks) {
             const int kb = ks * 32;
-            uint32_t a0[4], a1[4], a2[4], a3[4];
+            uint32_t a0[2], a1[2], a2[2], a3[2];
 #pragma unroll
-            for (int mt = 0; mt < 4; ++mt) {
-                const int ar = wy * 64 + mt * 16 + (lane & 15);
+            for (int mt = 0; mt < 2; ++mt) {
+                const int ar = wy * 32 + mt * 16 + (lane & 15);
                 const int ac = kb + ((lane >> 4) << 4);
                 q_ldsm4(a0[mt], a1[mt], a2[mt], a3[mt], q_smem_addr(sm->sA[st] + q_sw128(ar, ac)));
             }
@@ -497,7 +494,7 @@ __global__ __launch_bounds__(128, 2) void gemm_i8_mma128_kernel(
                 uint32_t b0, b1;
                 q_ldsm2(b0, b1, q_smem_addr(sm->sB[st] + q_sw128(br, bc)));
 #pragma unroll
-                for (int mt = 0; mt < 4; ++mt) {
+                for (int mt = 0; mt < 2; ++mt) {
                     q_mma_s8(sub[mt][nt][0], sub[mt][nt][1], sub[mt][nt][2], sub[mt][nt][3],
                              a0[mt], a1[mt], a2[mt], a3[mt], b0, b1);
                 }
@@ -506,9 +503,9 @@ __global__ __launch_bounds__(128, 2) void gemm_i8_mma128_kernel(
 
         if (fold_now) {
 #pragma unroll
-            for (int mt = 0; mt < 4; ++mt) {
-                const float sa0 = sm->sAS[wy * 64 + mt * 16 + gid];
-                const float sa1 = sm->sAS[wy * 64 + mt * 16 + gid + 8];
+            for (int mt = 0; mt < 2; ++mt) {
+                const float sa0 = sm->sAS[wy * 32 + mt * 16 + gid];
+                const float sa1 = sm->sAS[wy * 32 + mt * 16 + gid + 8];
 #pragma unroll
                 for (int nt = 0; nt < 4; ++nt) {
                     const int nc0 = wx * 32 + nt * 8 + 2 * tid_g;
@@ -526,8 +523,8 @@ __global__ __launch_bounds__(128, 2) void gemm_i8_mma128_kernel(
     }
 
 #pragma unroll
-    for (int mt = 0; mt < 4; ++mt) {
-        const int mr0 = wy * 64 + mt * 16 + gid;
+    for (int mt = 0; mt < 2; ++mt) {
+        const int mr0 = wy * 32 + mt * 16 + gid;
         const int mr1 = mr0 + 8;
 #pragma unroll
         for (int nt = 0; nt < 4; ++nt) {
@@ -755,7 +752,7 @@ int launch_gemm_i8a8h(const RadArgs* a, RadStream stream) {
             if (ok > 0) {
                 const unsigned num_m = (unsigned)((M + 127) / 128);
                 const unsigned num_n = (unsigned)((N + 63) / 64);
-                gemm_i8_mma128_kernel<GRP><<<dim3(num_m * num_n), 128, sizeof(I8Tc128x64Smem), cs>>>(
+                gemm_i8_mma128_kernel<GRP><<<dim3(num_m * num_n), 256, sizeof(I8Tc128x64Smem), cs>>>(
                     (const int8_t*)A->data, (const float*)AS->data, (const int8_t*)B->data,
                     (const uint16_t*)BS->data, (uint16_t*)Y->data, (int)M, (int)N, (int)K,
                     (int)a_ld, (int)b_ld, (int)y_ld, (int)as_ld, (int)bs_ld);

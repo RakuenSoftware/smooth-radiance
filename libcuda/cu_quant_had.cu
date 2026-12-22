@@ -257,6 +257,18 @@ __global__ __launch_bounds__(kThr) void gate_had_quant_kernel(
 }
 
 /* ================================================================== FP8 E4M3 group-128 quantizers */
+__device__ __forceinline__ uint32_t pack_e4m3x4(float v0, float v1, float v2, float v3) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    uint16_t lo, hi;
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;" : "=h"(lo) : "f"(v0), "f"(v1));
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;" : "=h"(hi) : "f"(v2), "f"(v3));
+    return (uint32_t)lo | ((uint32_t)hi << 16);
+#else
+    return (f32_to_e4m3(v0) & 0xffu) | ((f32_to_e4m3(v1) & 0xffu) << 8) |
+           ((f32_to_e4m3(v2) & 0xffu) << 16) | ((f32_to_e4m3(v3) & 0xffu) << 24);
+#endif
+}
+
 __global__ __launch_bounds__(kThr) void quant_act_fp8_kernel(
     const uint16_t* __restrict__ x, uint8_t* __restrict__ q, float* __restrict__ s,
     int nkb, int xp, int qp, int sp, int64_t work) {
@@ -264,6 +276,7 @@ __global__ __launch_bounds__(kThr) void quant_act_fp8_kernel(
     const int wave = (int)threadIdx.x >> 5;
     const int64_t idx = (int64_t)blockIdx.x * 4 + wave;
     if (idx >= work) return;
+    pdl_wait();
 
     const int64_t row = idx / nkb;
     const int g = (int)(idx % nkb);
@@ -275,10 +288,9 @@ __global__ __launch_bounds__(kThr) void quant_act_fp8_kernel(
     const float sc = m > 0.0f ? m * (1.0f / 448.0f) : 1.0f;
     const float inv = 1.0f / sc;
     if (lane == 0) s[row * sp + g] = sc;
-    uint32_t pk = 0u;
-#pragma unroll
-    for (int j = 0; j < 4; ++j) pk |= (f32_to_e4m3(v[j] * inv) & 0xffu) << (8 * j);
-    *reinterpret_cast<uint32_t*>(q + row * qp + col) = pk;
+    *reinterpret_cast<uint32_t*>(q + row * qp + col) =
+        pack_e4m3x4(v[0] * inv, v[1] * inv, v[2] * inv, v[3] * inv);
+    pdl_launch_dependents();
 }
 
 template <int ACT, bool WOUT>
@@ -289,6 +301,7 @@ __global__ __launch_bounds__(kThr) void gated_quant_fp8_kernel(
     const int wave = (int)threadIdx.x >> 5;
     const int64_t idx = (int64_t)blockIdx.x * 4 + wave;
     if (idx >= work) return;
+    pdl_wait();
 
     const int64_t row = idx / nkb;
     const int g = (int)(idx % nkb);
@@ -299,8 +312,14 @@ __global__ __launch_bounds__(kThr) void gated_quant_fp8_kernel(
     uint16_t h[4];
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-        const float sig = 1.0f / (1.0f + expf(-ga[j]));
-        const float act = (ACT == 0) ? (ga[j] * sig) : sig;
+        float act;
+        if constexpr (ACT == 2) {
+            const float x = ga[j];
+            act = 0.5f * x * (1.0f + tanhf(0.7978845608028654f * (x + 0.044715f * x * x * x)));
+        } else {
+            const float sig = 1.0f / (1.0f + expf(-ga[j]));
+            act = (ACT == 0) ? (ga[j] * sig) : sig;
+        }
         h[j] = f32_to_bf16(act * up[j]);
         v[j] = bf16_to_f32(h[j]);
     }
@@ -310,10 +329,9 @@ __global__ __launch_bounds__(kThr) void gated_quant_fp8_kernel(
     const float sc = m > 0.0f ? m * (1.0f / 448.0f) : 1.0f;
     const float inv = 1.0f / sc;
     if (lane == 0) s[row * sp + g] = sc;
-    uint32_t pk = 0u;
-#pragma unroll
-    for (int j = 0; j < 4; ++j) pk |= (f32_to_e4m3(v[j] * inv) & 0xffu) << (8 * j);
-    *reinterpret_cast<uint32_t*>(q + row * qp + col) = pk;
+    *reinterpret_cast<uint32_t*>(q + row * qp + col) =
+        pack_e4m3x4(v[0] * inv, v[1] * inv, v[2] * inv, v[3] * inv);
+    pdl_launch_dependents();
 }
 
 template <bool WF32, bool RES, bool WOUT>
@@ -326,6 +344,7 @@ __global__ __launch_bounds__(kNormThr) void rmsnorm_quant_fp8_kernel(
     const int lane = (int)threadIdx.x & 31;
     const int wave = (int)threadIdx.x >> 5;
     const int row  = (int)blockIdx.x;
+    pdl_wait();
 
     const uint16_t* xr = x + (int64_t)row * xp;
     uint16_t* rr = RES ? (res + (int64_t)row * rp) : nullptr;
@@ -387,11 +406,10 @@ __global__ __launch_bounds__(kNormThr) void rmsnorm_quant_fp8_kernel(
         const float sc = m > 0.0f ? m * (1.0f / 448.0f) : 1.0f;
         const float inv = 1.0f / sc;
         if (lane == 0) s[(int64_t)row * sp + g] = sc;
-        uint32_t pk = 0u;
-#pragma unroll
-        for (int j = 0; j < 4; ++j) pk |= (f32_to_e4m3(v[j] * inv) & 0xffu) << (8 * j);
-        *reinterpret_cast<uint32_t*>(q + (int64_t)row * qp + col) = pk;
+        *reinterpret_cast<uint32_t*>(q + (int64_t)row * qp + col) =
+            pack_e4m3x4(v[0] * inv, v[1] * inv, v[2] * inv, v[3] * inv);
     }
+    pdl_launch_dependents();
 }
 
 /* ================================================================== host validation helpers */
@@ -432,6 +450,7 @@ int q_act(const RadArgs* a, int dflt) {
     if (!s) return dflt;
     if (std::strcmp(s, "silu") == 0) return 0;
     if (std::strcmp(s, "sigmoid") == 0) return 1;
+    if (std::strcmp(s, "gelu_tanh") == 0) return 2;
     return -1;
 }
 
@@ -534,7 +553,7 @@ extern "C" int cu_rad_gated_had_quant_i8g(const RadArgs* a, RadStream stream) {
     const RadTensor* OB = cu_opt(a, 3);
     if (!GU || !q_dtype_bf16(a)) return RAD_E_INVAL;
     const int act = q_act(a, 0);
-    if (act < 0) return RAD_E_UNSUPPORTED;
+    if (act < 0 || act > 1) return RAD_E_UNSUPPORTED;
 
     const int64_t n = cu_geti_or(a, "n", 0);
     if (n <= 0 || cu_numel(GU) % (2 * n)) return RAD_E_SHAPE;
@@ -575,7 +594,7 @@ extern "C" int cu_rad_gate_had_quant_i8g(const RadArgs* a, RadStream stream) {
     const RadTensor* OB = cu_opt(a, 4);
     if (!G || !X || !q_dtype_bf16(a)) return RAD_E_INVAL;
     const int act = q_act(a, 1);
-    if (act < 0) return RAD_E_UNSUPPORTED;
+    if (act < 0 || act > 1) return RAD_E_UNSUPPORTED;
     if (cu_geti_or(a, "x_groups", 1) != 1) return RAD_E_UNSUPPORTED;
 
     const int64_t n = cu_geti_or(a, "n", 0);
@@ -630,9 +649,9 @@ extern "C" int cu_rad_quant_act_fp8(const RadArgs* a, RadStream stream) {
 
     const int64_t work = rows * nkb;
     const unsigned grid = (unsigned)((work + 3) / 4);
-    quant_act_fp8_kernel<<<grid, kThr, 0, (cudaStream_t)stream>>>(
-        (const uint16_t*)X->data, (uint8_t*)Q->data, (float*)S->data,
-        (int)nkb, (int)xp, (int)qp, (int)sp, work);
+    launch_pdl(quant_act_fp8_kernel, dim3(grid), dim3(kThr), 0, (cudaStream_t)stream,
+               (const uint16_t*)X->data, (uint8_t*)Q->data, (float*)S->data,
+               (int)nkb, (int)xp, (int)qp, (int)sp, work);
     return cudaGetLastError() == cudaSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 
@@ -662,11 +681,12 @@ extern "C" int cu_rad_gated_quant_fp8(const RadArgs* a, RadStream stream) {
     const unsigned grid = (unsigned)((work + 3) / 4);
     cudaStream_t cs = (cudaStream_t)stream;
 #define CU_GQFP8(A, WO)                                                                             \
-    gated_quant_fp8_kernel<A, WO><<<grid, kThr, 0, cs>>>(                                           \
-        (const uint16_t*)GU->data, OB ? (uint16_t*)OB->data : nullptr, (uint8_t*)Q->data,           \
-        (float*)S->data, (int)n, (int)nkb, (int)gp, (int)yp, (int)qp, (int)sp, work)
-    if (act == 0) { if (OB) CU_GQFP8(0, true); else CU_GQFP8(0, false); }
-    else          { if (OB) CU_GQFP8(1, true); else CU_GQFP8(1, false); }
+    launch_pdl(gated_quant_fp8_kernel<A, WO>, dim3(grid), dim3(kThr), 0, cs,                        \
+               (const uint16_t*)GU->data, OB ? (uint16_t*)OB->data : nullptr, (uint8_t*)Q->data,    \
+               (float*)S->data, (int)n, (int)nkb, (int)gp, (int)yp, (int)qp, (int)sp, work)
+    if (act == 0)      { if (OB) CU_GQFP8(0, true); else CU_GQFP8(0, false); }
+    else if (act == 1) { if (OB) CU_GQFP8(1, true); else CU_GQFP8(1, false); }
+    else               { if (OB) CU_GQFP8(2, true); else CU_GQFP8(2, false); }
 #undef CU_GQFP8
     return cudaGetLastError() == cudaSuccess ? RAD_OK : RAD_E_DEVICE;
 }
@@ -702,10 +722,10 @@ extern "C" int cu_rad_rmsnorm_quant_fp8(const RadArgs* a, RadStream stream) {
     cudaStream_t cs = (cudaStream_t)stream;
 
 #define CU_NFP8(WF, RS, WO)                                                                         \
-    rmsnorm_quant_fp8_kernel<WF, RS, WO><<<(unsigned)rows, kNormThr, 0, cs>>>(                      \
-        (const uint16_t*)X->data, R ? (uint16_t*)R->data : nullptr, W->data,                        \
-        OB ? (uint16_t*)OB->data : nullptr, (uint8_t*)Q->data, (float*)S->data, (int)n, (int)nkb,   \
-        eps, wadd, (int)xp, (int)rp, (int)yp, (int)qp, (int)sp)
+    launch_pdl(rmsnorm_quant_fp8_kernel<WF, RS, WO>, dim3((unsigned)rows), dim3(kNormThr), 0, cs,   \
+               (const uint16_t*)X->data, R ? (uint16_t*)R->data : nullptr, W->data,                 \
+               OB ? (uint16_t*)OB->data : nullptr, (uint8_t*)Q->data, (float*)S->data, (int)n,      \
+               (int)nkb, eps, wadd, (int)xp, (int)rp, (int)yp, (int)qp, (int)sp)
     if (wf32) {
         if (R && OB) CU_NFP8(true, true, true);
         else if (R)  CU_NFP8(true, true, false);

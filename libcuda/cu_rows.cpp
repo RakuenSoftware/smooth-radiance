@@ -33,6 +33,12 @@ static const RadConstraint cCuRopeRow[] = {
 static const RadConstraint cCuKvStoreBf16[] = {
     C_GE("block_size", 1), C_IN("kv_dtype", "bf16"),
 };
+static const RadConstraint cCuKvStoreI8[] = {
+    C_GE("block_size", 1), C_LE("head_dim", 512), C_IN("kv_dtype", "i8"),
+};
+static const RadConstraint cCuKvStoreFp8[] = {
+    C_GE("block_size", 1), C_IN("kv_dtype", "fp8_e4m3"),
+};
 static const RadConstraint cCuQkNormRope[] = {
     C_GE("head_dim", 32), C_LE("head_dim", 512), C_DIV("head_dim", 32),
     C_IN("mode", "neox gptj"),
@@ -135,6 +141,9 @@ static const RadConstraint cGatedHadI8g256[] = {
 };
 static const RadConstraint cGatedHadI8g128[] = {
     C_EQ("group", 128), C_DIV("n", 128), C_IN("dtype", "bf16"), C_IN("act", "silu sigmoid"),
+};
+static const RadConstraint cGatedQuantFp8[] = {
+    C_EQ("group", 128), C_DIV("n", 128), C_IN("dtype", "bf16"), C_IN("act", "silu sigmoid gelu_tanh"),
 };
 static const RadConstraint cQuantFp8[] = {
     C_EQ("group", 128), C_DIV("n", 128), C_IN("dtype", "bf16"),
@@ -301,6 +310,16 @@ static const RadKernelInfo kKernels[] = {
                    "CUDA vectorized 128-bit PDL paged bf16 KV cache scatter",
                    "kv_dtype=bf16, block_size >= 1", "bf16 k/v/cache, i32 slot_mapping",
                    CU_PRIO + 10, cCuKvStoreBf16, cu_rad_kv_store_bf16, nullptr, nullptr, nullptr,
+                   cu_shape_kv_store),
+    ROW_DEV_NOTUNE("cu_kv_store_i8", "kv_store", "attn",
+                   "CUDA PDL paged int8 KV cache scatter with f16 scales",
+                   "kv_dtype=i8, head_dim <= 512, block_size >= 1", "bf16 k/v, i8 cache, i32 slot_mapping",
+                   CU_PRIO + 10, cCuKvStoreI8, cu_rad_kv_store_i8, nullptr, nullptr, nullptr,
+                   cu_shape_kv_store),
+    ROW_DEV_NOTUNE("cu_kv_store_fp8", "kv_store", "attn",
+                   "CUDA vectorized PDL paged fp8_e4m3 KV cache scatter (HW cvt on sm_89+)",
+                   "kv_dtype=fp8_e4m3, block_size >= 1", "bf16 k/v, fp8 cache, i32 slot_mapping",
+                   CU_PRIO + 10, cCuKvStoreFp8, cu_rad_kv_store_fp8, nullptr, nullptr, nullptr,
                    cu_shape_kv_store),
     ROW_DEV_NOTUNE("cu_qk_norm_rope_bf16", "qk_norm_rope", "attn",
                    "CUDA parallel 1-warp-per-head PDL Q/K RMSNorm + RoPE (optional V norm)",
@@ -539,10 +558,10 @@ static const RadKernelInfo kKernels[] = {
                    "group=128, n%128==0, dtype=bf16", "bf16 x, w -> fp8 q, f32 scale",
                    CU_PRIO, cQuantFp8, cu_rad_rmsnorm_quant_fp8),
     ROW_DEV_NOTUNE("cu_gated_quant_fp8", "gated_quant_fp8", "quant",
-                   "CUDA fused silu/sigmoid*up + E4M3 group-128 activation quantizer",
-                   "group=128, n%128==0, dtype=bf16, act silu/sigmoid",
+                   "CUDA fused silu/sigmoid/gelu_tanh*up + E4M3 group-128 activation quantizer",
+                   "group=128, n%128==0, dtype=bf16, act silu/sigmoid/gelu_tanh",
                    "bf16 gate_up -> fp8 q, f32 scale, optional bf16 out",
-                   CU_PRIO, cGatedHadI8g128, cu_rad_gated_quant_fp8),
+                   CU_PRIO, cGatedQuantFp8, cu_rad_gated_quant_fp8),
 
     /* MoE */
     ROW_DEV_NOTUNE("cu_moe_gemm_bf16", "moe_gemm", "moe",

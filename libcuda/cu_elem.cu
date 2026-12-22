@@ -1526,3 +1526,225 @@ extern "C" int cu_rad_mul_weight(const RadArgs* a, RadStream stream) {
 #undef CU_MW
     return cudaGetLastError() == cudaSuccess ? RAD_OK : RAD_E_DEVICE;
 }
+
+/* ================================================================== 11. kv_store_i8 / fp8 (PDL)
+ * Fast PDL quantized paged KV scatter:
+ *   - i8:  1 block (up to 512 threads, or 1 warp per head for <=256) per (token, kv_head);
+ *          matches libref bit-for-bit (f16 scale clamped at 515.0, int8 codes rounded vs f16 scale).
+ *   - fp8: 128-bit vectorized loads + HW cvt.rn.satfinite.e4m3x2.f32 on sm_89+. */
+namespace {
+
+__global__ __launch_bounds__(512) void cu_kv_store_i8_kernel(
+    const uint16_t* __restrict__ k, const uint16_t* __restrict__ v,
+    const int32_t* __restrict__ slot, uint8_t* __restrict__ kv,
+    uint32_t head_dim, uint32_t kv_heads, uint32_t block_size, uint32_t n_blocks,
+    uint32_t k_ld, uint32_t v_ld) {
+    __shared__ float s_km[16], s_vm[16];
+    const uint32_t t = blockIdx.x;
+    const uint32_t h = blockIdx.y;
+    const uint32_t d = threadIdx.x;
+    pdl_wait();
+
+    const int32_t s = slot[t];
+    if (s < 0 || (uint32_t)s / block_size >= n_blocks) {
+        pdl_launch_dependents();
+        return;
+    }
+
+    const bool in = d < head_dim;
+    const float kf = in ? bf16_to_f32(k[(size_t)t * k_ld + (size_t)h * head_dim + d]) : 0.0f;
+    const float vf = in ? bf16_to_f32(v[(size_t)t * v_ld + (size_t)h * head_dim + d]) : 0.0f;
+    float km = wave_max(fabsf(kf));
+    float vm = wave_max(fabsf(vf));
+    const uint32_t nw = blockDim.x >> 5;
+    if ((d & 31u) == 0u) { s_km[d >> 5] = km; s_vm[d >> 5] = vm; }
+    __syncthreads();
+    if (d < 32u) {
+        float k_all = d < nw ? s_km[d] : 0.0f;
+        float v_all = d < nw ? s_vm[d] : 0.0f;
+        k_all = wave_max(k_all);
+        v_all = wave_max(v_all);
+        if (d == 0u) { s_km[0] = k_all; s_vm[0] = v_all; }
+    }
+    __syncthreads();
+    km = s_km[0];
+    vm = s_vm[0];
+
+    const uint16_t k16 = f32_to_f16(fminf(km / 127.0f, 515.0f));
+    const uint16_t v16 = f32_to_f16(fminf(vm / 127.0f, 515.0f));
+    const float ksc = f16_to_f32(k16);
+    const float vsc = f16_to_f32(v16);
+    if (in) {
+        const uint32_t blk = (uint32_t)s / block_size;
+        const uint32_t off = (uint32_t)s - blk * block_size;
+        const size_t row = 2u * (size_t)head_dim + 4u;
+        uint8_t* dst = kv + (((size_t)blk * kv_heads + h) * block_size + off) * row;
+        const float kr = ksc > 0.0f ? rintf(kf / ksc) : 0.0f;
+        const float vr = vsc > 0.0f ? rintf(vf / vsc) : 0.0f;
+        dst[d]            = (uint8_t)(int8_t)(int)fminf(fmaxf(kr, -127.0f), 127.0f);
+        dst[head_dim + d] = (uint8_t)(int8_t)(int)fminf(fmaxf(vr, -127.0f), 127.0f);
+        if (d == 0u) {
+            *reinterpret_cast<uint16_t*>(dst + 2 * head_dim)     = k16;
+            *reinterpret_cast<uint16_t*>(dst + 2 * head_dim + 2) = v16;
+        }
+    }
+    pdl_launch_dependents();
+}
+
+__device__ __forceinline__ uint32_t kv_pack_e4m3x4(float v0, float v1, float v2, float v3) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    uint16_t lo, hi;
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;" : "=h"(lo) : "f"(v0), "f"(v1));
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;" : "=h"(hi) : "f"(v2), "f"(v3));
+    return (uint32_t)lo | ((uint32_t)hi << 16);
+#else
+    return (f32_to_e4m3(v0) & 0xffu) | ((f32_to_e4m3(v1) & 0xffu) << 8) |
+           ((f32_to_e4m3(v2) & 0xffu) << 16) | ((f32_to_e4m3(v3) & 0xffu) << 24);
+#endif
+}
+
+template <bool VEC4>
+__global__ __launch_bounds__(256) void cu_kv_store_fp8_kernel(
+    const uint16_t* __restrict__ k, const uint16_t* __restrict__ v,
+    const int32_t* __restrict__ slot, uint8_t* __restrict__ kv,
+    uint32_t head_dim, uint32_t kv_heads, uint32_t block_size, uint32_t n_blocks,
+    uint32_t k_ld, uint32_t v_ld, float inv_ks, float inv_vs) {
+    pdl_wait();
+    const uint32_t t = blockIdx.x;
+    const int32_t s = slot[t];
+    if (s < 0) { pdl_launch_dependents(); return; }
+    const uint32_t blk = (uint32_t)s / block_size;
+    const uint32_t off = (uint32_t)s - blk * block_size;
+    if (blk >= n_blocks) { pdl_launch_dependents(); return; }
+
+    if constexpr (VEC4) {
+        const uint32_t hd4 = head_dim >> 2;
+        const uint32_t tot4 = kv_heads * hd4;
+        const uint2* kr = reinterpret_cast<const uint2*>(k + (size_t)t * k_ld);
+        const uint2* vr = reinterpret_cast<const uint2*>(v + (size_t)t * v_ld);
+        for (uint32_t idx = threadIdx.x; idx < tot4; idx += 256u) {
+            const uint32_t h = idx / hd4;
+            const uint32_t d4 = idx - h * hd4;
+            const uint2 kv2 = kr[idx], vv2 = vr[idx];
+            const size_t base = (((size_t)blk * kv_heads + h) * block_size + off) * (2u * head_dim);
+            *reinterpret_cast<uint32_t*>(kv + base + d4 * 4u) = kv_pack_e4m3x4(
+                bf16_to_f32((uint16_t)(kv2.x & 0xFFFFu)) * inv_ks,
+                bf16_to_f32((uint16_t)(kv2.x >> 16)) * inv_ks,
+                bf16_to_f32((uint16_t)(kv2.y & 0xFFFFu)) * inv_ks,
+                bf16_to_f32((uint16_t)(kv2.y >> 16)) * inv_ks);
+            *reinterpret_cast<uint32_t*>(kv + base + head_dim + d4 * 4u) = kv_pack_e4m3x4(
+                bf16_to_f32((uint16_t)(vv2.x & 0xFFFFu)) * inv_vs,
+                bf16_to_f32((uint16_t)(vv2.x >> 16)) * inv_vs,
+                bf16_to_f32((uint16_t)(vv2.y & 0xFFFFu)) * inv_vs,
+                bf16_to_f32((uint16_t)(vv2.y >> 16)) * inv_vs);
+        }
+    } else {
+        const uint32_t lane = kv_heads * head_dim;
+        const uint16_t* kr = k + (size_t)t * k_ld;
+        const uint16_t* vr = v + (size_t)t * v_ld;
+        for (uint32_t idx = threadIdx.x; idx < lane; idx += 256u) {
+            const uint32_t h = idx / head_dim;
+            const uint32_t d = idx - h * head_dim;
+            const size_t base = (((size_t)blk * kv_heads + h) * block_size + off) * (2u * head_dim);
+            kv[base + d]            = f32_to_e4m3(bf16_to_f32(kr[idx]) * inv_ks);
+            kv[base + head_dim + d] = f32_to_e4m3(bf16_to_f32(vr[idx]) * inv_vs);
+        }
+    }
+    pdl_launch_dependents();
+}
+
+}  // namespace
+
+extern "C" int cu_rad_kv_store_i8(const RadArgs* a, RadStream stream) {
+    if (!a || a->n_t < 4) return RAD_E_INVAL;
+    if (cu_geti_or(a, "rope_dim", 0) > 0) return RAD_E_UNSUPPORTED;
+    const RadTensor* k  = cu_opt(a, 0);
+    const RadTensor* v  = cu_opt(a, 1);
+    const RadTensor* sm = cu_opt(a, 2);
+    const RadTensor* kv = cu_opt(a, 3);
+    if (!k || !v || !sm || !kv) return RAD_E_INVAL;
+    if (!cu_is_bf16(k) || !cu_is_bf16(v) || kv->dtype != RAD_I8 ||
+        (sm->dtype != RAD_I32 && sm->dtype != RAD_U32))
+        return RAD_E_DTYPE;
+    if (!cu_contig(sm) || !cu_contig(kv)) return RAD_E_STRIDE;
+
+    const int64_t head_dim   = cu_geti_or(a, "head_dim", cu_dim(k, (int)k->rank - 1));
+    const int64_t block_size = cu_geti_or(a, "block_size", 0);
+    const int64_t kv_heads   = cu_geti_or(a, "n_head_kv", kv->rank == 4 ? kv->shape[1] : 0);
+    if (head_dim <= 0 || head_dim > 512 || block_size <= 0 || kv_heads <= 0) return RAD_E_SHAPE;
+    if (kv->rank != 4 || kv->shape[1] != kv_heads || kv->shape[2] != block_size ||
+        kv->shape[3] != 2 * head_dim + 4)
+        return RAD_E_SHAPE;
+
+    const int64_t n_blocks = kv->shape[0];
+    const int64_t lane = kv_heads * head_dim;
+    int64_t Mk = 0, Mv = 0;
+    const int64_t k_ld = cu_rows_pitch(k, lane, &Mk);
+    const int64_t v_ld = cu_rows_pitch(v, lane, &Mv);
+    if (k_ld < 0 || v_ld < 0) return RAD_E_STRIDE;
+    const int64_t T = cu_numel(sm);
+    if (T <= 0 || Mk < T || Mv < T) return RAD_E_SHAPE;
+
+    unsigned thr = 32u;
+    while (thr < (unsigned)head_dim) thr <<= 1;
+    if (thr > 512u) thr = 512u;
+    launch_pdl(cu_kv_store_i8_kernel, dim3((unsigned)T, (unsigned)kv_heads), dim3(thr), 0,
+               (cudaStream_t)stream, (const uint16_t*)k->data, (const uint16_t*)v->data,
+               (const int32_t*)sm->data, (uint8_t*)kv->data, (uint32_t)head_dim,
+               (uint32_t)kv_heads, (uint32_t)block_size, (uint32_t)n_blocks,
+               (uint32_t)k_ld, (uint32_t)v_ld);
+    return cudaGetLastError() == cudaSuccess ? RAD_OK : RAD_E_DEVICE;
+}
+
+extern "C" int cu_rad_kv_store_fp8(const RadArgs* a, RadStream stream) {
+    if (!a || a->n_t < 4) return RAD_E_INVAL;
+    const RadTensor* k  = cu_opt(a, 0);
+    const RadTensor* v  = cu_opt(a, 1);
+    const RadTensor* sm = cu_opt(a, 2);
+    const RadTensor* kv = cu_opt(a, 3);
+    if (!k || !v || !sm || !kv) return RAD_E_INVAL;
+    if (!cu_is_bf16(k) || !cu_is_bf16(v) || kv->dtype != RAD_F8E4M3 ||
+        (sm->dtype != RAD_I32 && sm->dtype != RAD_U32))
+        return RAD_E_DTYPE;
+    if (!cu_contig(sm) || !cu_contig(kv)) return RAD_E_STRIDE;
+
+    const int64_t head_dim   = cu_geti_or(a, "head_dim", cu_dim(k, (int)k->rank - 1));
+    const int64_t block_size = cu_geti_or(a, "block_size", 0);
+    const int64_t kv_heads   = cu_geti_or(a, "n_head_kv", kv->rank == 4 ? kv->shape[1] : 0);
+    if (head_dim <= 0 || block_size <= 0 || kv_heads <= 0) return RAD_E_SHAPE;
+    if (kv->rank != 4 || kv->shape[1] != kv_heads || kv->shape[2] != block_size ||
+        kv->shape[3] != 2 * head_dim)
+        return RAD_E_SHAPE;
+
+    const int64_t n_blocks = kv->shape[0];
+    const int64_t lane = kv_heads * head_dim;
+    int64_t Mk = 0, Mv = 0;
+    const int64_t k_ld = cu_rows_pitch(k, lane, &Mk);
+    const int64_t v_ld = cu_rows_pitch(v, lane, &Mv);
+    if (k_ld < 0 || v_ld < 0) return RAD_E_STRIDE;
+    const int64_t T = cu_numel(sm);
+    if (T <= 0 || Mk < T || Mv < T) return RAD_E_SHAPE;
+
+    const float k_scale = (float)rad_args_getf_or(a, "k_scale", 1.0);
+    const float v_scale = (float)rad_args_getf_or(a, "v_scale", 1.0);
+    const float inv_ks = (k_scale > 0.0f) ? (1.0f / k_scale) : 1.0f;
+    const float inv_vs = (v_scale > 0.0f) ? (1.0f / v_scale) : 1.0f;
+
+    const bool vec4 = ((head_dim & 3) == 0) && ((k_ld & 3) == 0) && ((v_ld & 3) == 0) &&
+                      ((((uintptr_t)k->data | (uintptr_t)v->data) & 7u) == 0u) &&
+                      (((uintptr_t)kv->data & 3u) == 0u);
+    const cudaStream_t cs = (cudaStream_t)stream;
+    if (vec4)
+        launch_pdl(cu_kv_store_fp8_kernel<true>, dim3((unsigned)T), dim3(256), 0, cs,
+                   (const uint16_t*)k->data, (const uint16_t*)v->data, (const int32_t*)sm->data,
+                   (uint8_t*)kv->data, (uint32_t)head_dim, (uint32_t)kv_heads,
+                   (uint32_t)block_size, (uint32_t)n_blocks, (uint32_t)k_ld, (uint32_t)v_ld,
+                   inv_ks, inv_vs);
+    else
+        launch_pdl(cu_kv_store_fp8_kernel<false>, dim3((unsigned)T), dim3(256), 0, cs,
+                   (const uint16_t*)k->data, (const uint16_t*)v->data, (const int32_t*)sm->data,
+                   (uint8_t*)kv->data, (uint32_t)head_dim, (uint32_t)kv_heads,
+                   (uint32_t)block_size, (uint32_t)n_blocks, (uint32_t)k_ld, (uint32_t)v_ld,
+                   inv_ks, inv_vs);
+    return cudaGetLastError() == cudaSuccess ? RAD_OK : RAD_E_DEVICE;
+}
