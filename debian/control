@@ -23,7 +23,7 @@ Rules-Requires-Root: no
 
 Package: smooth-radiance
 Architecture: amd64
-Build-Profiles: <!cuda>
+Build-Profiles: <!cuda !xpu>
 Depends:
  ${shlibs:Depends},
  ${misc:Depends},
@@ -31,7 +31,7 @@ Depends:
  jq,
  ca-certificates
 Provides: radiance
-Conflicts: radiance, smooth-radiance-cuda
+Conflicts: radiance, smooth-radiance-cuda, smooth-radiance-xpu
 Description: Bare-metal AMD GPU inference server (SmoothLLM distribution of Radiance)
  Smooth Radiance is a bare-metal C++20/HIP inference server for AMD GPUs
  packaged for SmoothLLM. It serves language, vision-language, embedding,
@@ -52,12 +52,34 @@ Depends:
  jq,
  ca-certificates
 Provides: radiance, smooth-radiance
-Conflicts: radiance, smooth-radiance
+Conflicts: radiance, smooth-radiance, smooth-radiance-xpu
 Description: Bare-metal NVIDIA CUDA GPU inference server (SmoothLLM distribution of Radiance)
  Smooth Radiance (CUDA) is a bare-metal C++20/CUDA inference server for NVIDIA
- GPUs (Pascal, Turing, Ampere, Ada Lovelace, and Blackwell) packaged for SmoothLLM. It shares
- the vendor-neutral Radiance engine and generic GPU kernel library while
- providing native CUDA kernels (libcuda) and CUDA Driver VMM elastic memory.
+ GPUs (Pascal, Turing, Ampere, Ada Lovelace, Hopper, and Blackwell) packaged for
+ SmoothLLM. It shares the vendor-neutral Radiance engine and generic GPU kernel
+ library while providing native CUDA kernels (libcuda) and CUDA Driver VMM
+ elastic memory.
+ .
+ Installs the engine, CLI tools, architecture/kernel/quantiser plugins,
+ conversion recipes, and plugin ABI headers under /opt/radiance with
+ convenience symlinks in /usr/bin.
+
+Package: smooth-radiance-xpu
+Architecture: amd64
+Build-Profiles: <xpu>
+Depends:
+ ${shlibs:Depends},
+ ${misc:Depends},
+ curl,
+ jq,
+ ca-certificates
+Provides: radiance, smooth-radiance
+Conflicts: radiance, smooth-radiance, smooth-radiance-cuda
+Description: Bare-metal Intel XPU (SYCL/Level Zero) GPU inference server (SmoothLLM distribution of Radiance)
+ Smooth Radiance (XPU) is a bare-metal C++20/SYCL inference server for Intel
+ GPUs (Gen12+ iGPUs, Arc Alchemist, Arc Battlemage, Core Ultra, and Data Center
+ GPU Max) packaged for SmoothLLM. It shares the vendor-neutral Radiance engine
+ while providing native Intel SYCL + oneMKL kernels (libxpu) over Level Zero.
  .
  Installs the engine, CLI tools, architecture/kernel/quantiser plugins,
  conversion recipes, and plugin ABI headers under /opt/radiance with

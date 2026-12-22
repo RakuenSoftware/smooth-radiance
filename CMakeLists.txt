@@ -300,6 +300,14 @@ if(RAD_XPU_FOUND)
   message(STATUS "radiance: Intel XPU (SYCL) backend ON, targets ${RAD_XPU_TARGETS} (${RAD_GPU_TARGETS})")
 endif()
 
+# IntelLLVM (icx/icpx) defaults to -fp-model=fast, which enables FMA contraction and float
+# reassociation (breaking NaN/Inf checks in libref, samplers, and rad-kbench norms). Match
+# GCC/Clang's strict IEEE-754 default across host C/C++ translation units.
+if(CMAKE_CXX_COMPILER_ID STREQUAL "IntelLLVM")
+  add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:-fp-model=precise>
+                      $<$<COMPILE_LANGUAGE:C,CXX>:-Wno-overriding-option>)
+endif()
+
 if(RAD_HIP_FOUND)
   message(STATUS "radiance: HIP backend ON, targets ${RAD_GPU_TARGETS}")
 elseif(RAD_CUDA_FOUND OR RAD_XPU_FOUND)

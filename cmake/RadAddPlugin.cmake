@@ -277,11 +277,11 @@ function(rad_xpuify tgt)
     string(JOIN "," _aot_csv ${_aot_devs})
     set(_sycl_targets "spir64,spir64_gen")
     target_compile_options(${tgt} PRIVATE -fsycl -ffp-contract=off -fPIC -fsycl-targets=${_sycl_targets})
-    target_link_options(${tgt} PRIVATE -fsycl -fsycl-targets=${_sycl_targets}
+    target_link_options(${tgt} PRIVATE -fsycl -fsycl-targets=${_sycl_targets} -fsycl-device-code-split=per_kernel
       -Xsycl-target-backend=spir64_gen "-device ${_aot_csv}")
   else()
     target_compile_options(${tgt} PRIVATE -fsycl -ffp-contract=off -fPIC -fsycl-targets=spir64)
-    target_link_options(${tgt} PRIVATE -fsycl -fsycl-targets=spir64)
+    target_link_options(${tgt} PRIVATE -fsycl -fsycl-targets=spir64 -fsycl-device-code-split=per_kernel)
   endif()
 endfunction()
 

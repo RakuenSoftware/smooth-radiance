@@ -179,20 +179,20 @@ inline const RadParam* find_param(const RadArgs* a, const char* key) {
 
 inline int64_t geti_or(const RadArgs* a, const char* key, int64_t def) {
     const RadParam* p = find_param(a, key);
-    return (p && p->type == RAD_P_INT) ? p->ival : def;
+    return (p && p->kind == RAD_P_INT) ? p->ival : def;
 }
 
 inline double getf_or(const RadArgs* a, const char* key, double def) {
     const RadParam* p = find_param(a, key);
     if (!p) return def;
-    if (p->type == RAD_P_F64) return p->fval;
-    if (p->type == RAD_P_INT) return (double)p->ival;
+    if (p->kind == RAD_P_F64) return p->dval;
+    if (p->kind == RAD_P_INT) return (double)p->ival;
     return def;
 }
 
 inline const char* gets(const RadArgs* a, const char* key) {
     const RadParam* p = find_param(a, key);
-    return (p && p->type == RAD_P_STR) ? p->sval : nullptr;
+    return (p && p->kind == RAD_P_STR) ? p->sval : nullptr;
 }
 
 inline int64_t numel(const RadTensor* t) {

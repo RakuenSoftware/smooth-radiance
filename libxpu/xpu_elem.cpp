@@ -796,6 +796,9 @@ extern "C" int xpu_rad_kv_store_bf16(const RadArgs* a, RadStream stream) {
         Mk < T || Mv < T)
         return RAD_E_STRIDE;
 
+    const int64_t kv_sb = kv->rank == 4 ? kv->stride[0] : (kv_heads * block_size * 2 * head_dim);
+    const int64_t kv_sh = kv->rank == 4 ? kv->stride[1] : (block_size * 2 * head_dim);
+    const int64_t kv_so = kv->rank == 4 ? kv->stride[2] : (2 * head_dim);
     const auto *kp = reinterpret_cast<const uint16_t*>(k->data),
                *vp = reinterpret_cast<const uint16_t*>(v->data);
     const auto* smp = reinterpret_cast<const int32_t*>(sm->data);
@@ -810,7 +813,7 @@ extern "C" int xpu_rad_kv_store_bf16(const RadArgs* a, RadStream stream) {
             const int64_t off = s - blk * block_size;
             const int64_t h = idx / head_dim;
             const int64_t d = idx - h * head_dim;
-            const int64_t base = ((blk * kv_heads + h) * block_size + off) * (2 * head_dim);
+            const int64_t base = blk * kv_sb + h * kv_sh + off * kv_so;
             kvp[base + d] = kp[(int64_t)t * k_ld + idx];
             kvp[base + head_dim + d] = vp[(int64_t)t * v_ld + idx];
         });
@@ -843,6 +846,9 @@ extern "C" int xpu_rad_kv_store_i8(const RadArgs* a, RadStream stream) {
         v_ld < 0 || T <= 0 || Mk < T || Mv < T)
         return RAD_E_STRIDE;
 
+    const int64_t kv_sb = kv->rank == 4 ? kv->stride[0] : (kv_heads * block_size * (2 * head_dim + 4));
+    const int64_t kv_sh = kv->rank == 4 ? kv->stride[1] : (block_size * (2 * head_dim + 4));
+    const int64_t kv_so = kv->rank == 4 ? kv->stride[2] : (2 * head_dim + 4);
     const auto *kp = reinterpret_cast<const uint16_t*>(k->data),
                *vp = reinterpret_cast<const uint16_t*>(v->data);
     const auto* smp = reinterpret_cast<const int32_t*>(sm->data);
@@ -884,8 +890,7 @@ extern "C" int xpu_rad_kv_store_i8(const RadArgs* a, RadStream stream) {
                 const uint16_t k16 = f2h(sycl::fmin(sKm[0] / 127.0f, 515.0f));
                 const uint16_t v16 = f2h(sycl::fmin(sVm[0] / 127.0f, 515.0f));
                 const float ksc = h2f(k16), vsc = h2f(v16);
-                const int64_t row = 2 * head_dim + 4;
-                uint8_t* dst = kvp + ((blk * kv_heads + hh) * block_size + off) * row;
+                uint8_t* dst = kvp + blk * kv_sb + hh * kv_sh + off * kv_so;
                 for (int d = tid; d < (int)head_dim; d += kWg) {
                     const float kf = bf2f(kp[(int64_t)t * k_ld + (int64_t)hh * head_dim + d]);
                     const float vf = bf2f(vp[(int64_t)t * v_ld + (int64_t)hh * head_dim + d]);
@@ -933,6 +938,9 @@ extern "C" int xpu_rad_kv_store_fp8(const RadArgs* a, RadStream stream) {
     const float inv_ks = ks > 0.0f ? (1.0f / ks) : 1.0f;
     const float inv_vs = vs > 0.0f ? (1.0f / vs) : 1.0f;
 
+    const int64_t kv_sb = kv->rank == 4 ? kv->stride[0] : (kv_heads * block_size * 2 * head_dim);
+    const int64_t kv_sh = kv->rank == 4 ? kv->stride[1] : (block_size * 2 * head_dim);
+    const int64_t kv_so = kv->rank == 4 ? kv->stride[2] : (2 * head_dim);
     const auto *kp = reinterpret_cast<const uint16_t*>(k->data),
                *vp = reinterpret_cast<const uint16_t*>(v->data);
     const auto* smp = reinterpret_cast<const int32_t*>(sm->data);
@@ -947,7 +955,7 @@ extern "C" int xpu_rad_kv_store_fp8(const RadArgs* a, RadStream stream) {
             const int64_t off = s - blk * block_size;
             const int64_t h = idx / head_dim;
             const int64_t d = idx - h * head_dim;
-            const int64_t base = ((blk * kv_heads + h) * block_size + off) * (2 * head_dim);
+            const int64_t base = blk * kv_sb + h * kv_sh + off * kv_so;
             kvp[base + d] = f_to_e4m3(bf2f(kp[(int64_t)t * k_ld + idx]) * inv_ks);
             kvp[base + head_dim + d] = f_to_e4m3(bf2f(vp[(int64_t)t * v_ld + idx]) * inv_vs);
         });

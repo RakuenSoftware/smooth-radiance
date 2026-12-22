@@ -188,10 +188,11 @@ int launch_gemm_tiled(sycl::queue& q, const uint16_t* A, int64_t lda, const uint
     }
 }
 
-/* Bias + optional GELU epilogue applied in-place after oneMKL GEMM. */
+/* Bias + optional activation + optional residual epilogue applied in-place after GEMM.
+ * Matches docs/OPS.md rounding: round(gemm + bias) -> round(act(v)) -> round(v + res). */
 int launch_bias_act_epilogue(sycl::queue& q, uint16_t* Y, int64_t ldc, const uint16_t* bias,
-                             int M, int N, int act_mode) {
-    if (!bias && act_mode == 0) return RAD_OK;
+                             const uint16_t* res, int64_t ldr, int M, int N, int act_mode) {
+    if (!bias && !res && act_mode == 0) return RAD_OK;
     const size_t total = (size_t)M * (size_t)N;
     try {
         q.parallel_for(sycl::range<1>(total), [=](sycl::id<1> idx) {
@@ -199,9 +200,17 @@ int launch_bias_act_epilogue(sycl::queue& q, uint16_t* Y, int64_t ldc, const uin
             const int m = (int)(i / N);
             const int n = (int)(i - (int64_t)m * N);
             float v = bf2f(Y[(int64_t)m * ldc + n]);
-            if (bias) v += bf2f(bias[n]);
-            if (act_mode == 1) v = act_gelu(v);
-            else if (act_mode == 2) v = act_gelu_tanh(v);
+            if (bias) v = bf2f(f2bf(v + bf2f(bias[n])));
+            if (act_mode == 1) v = bf2f(f2bf(act_gelu(v)));
+            else if (act_mode == 2) v = bf2f(f2bf(act_gelu_tanh(v)));
+            else if (act_mode == 3) v = bf2f(f2bf(act_sigmoid(v)));
+            else if (act_mode == 4) v = bf2f(f2bf(v >= 0.0f ? v : 0.2f * v));
+            else if (act_mode == 5) v = bf2f(f2bf(v >= 0.0f ? v : 0.01f * v));
+            else if (act_mode == 6) {
+                const float sp = v > 20.0f ? v : sycl::log1p(sycl::exp(v));
+                v = bf2f(f2bf(v * sycl::tanh(sp)));
+            }
+            if (res) v = bf2f(f2bf(v + bf2f(res[(int64_t)m * ldr + n])));
             Y[(int64_t)m * ldc + n] = f2bf(v);
         });
         return RAD_OK;
@@ -512,10 +521,12 @@ extern "C" int xpu_rad_gemm_nt(const RadArgs* a, RadStream stream) {
 
 extern "C" int xpu_rad_gemm_nt_bias(const RadArgs* a, RadStream stream) {
     auto* q = stream_queue(stream);
-    const RadTensor *A = opt(a, 0), *W = opt(a, 1), *B = opt(a, 2), *Y = opt(a, 3);
-    if (!q || !A || !W || !Y) return RAD_E_INVAL;
-    if (A->dtype != RAD_BF16 || W->dtype != RAD_BF16 || Y->dtype != RAD_BF16) return RAD_E_DTYPE;
-    if (B && B->dtype != RAD_BF16) return RAD_E_DTYPE;
+    if (!q || !a || a->n_t < 5) return RAD_E_INVAL;
+    const RadTensor *A = opt(a, 0), *W = opt(a, 1), *B = opt(a, 2), *RES = opt(a, 3), *Y = opt(a, 4);
+    if (!A || !W || !B || !Y) return RAD_E_INVAL;
+    if (A->dtype != RAD_BF16 || W->dtype != RAD_BF16 || B->dtype != RAD_BF16 || Y->dtype != RAD_BF16)
+        return RAD_E_DTYPE;
+    if (RES && RES->dtype != RAD_BF16) return RAD_E_DTYPE;
 
     const char* acts = gets(a, "act");
     int act_mode = 0;
@@ -523,18 +534,25 @@ extern "C" int xpu_rad_gemm_nt_bias(const RadArgs* a, RadStream stream) {
         if (std::strcmp(acts, "none") == 0) act_mode = 0;
         else if (std::strcmp(acts, "gelu") == 0) act_mode = 1;
         else if (std::strcmp(acts, "gelu_tanh") == 0) act_mode = 2;
+        else if (std::strcmp(acts, "sigmoid") == 0) act_mode = 3;
+        else if (std::strcmp(acts, "lrelu") == 0) act_mode = 4;
+        else if (std::strcmp(acts, "lrelu001") == 0) act_mode = 5;
+        else if (std::strcmp(acts, "mish") == 0) act_mode = 6;
         else return RAD_E_UNSUPPORTED;
     }
 
     const int64_t K = geti_or(a, "K", W->rank >= 2 ? W->shape[W->rank - 1] : 0);
     const int64_t N = geti_or(a, "N", W->rank >= 2 ? W->shape[W->rank - 2] : 0);
     if (K <= 0 || N <= 0 || numel(W) < N * K) return RAD_E_SHAPE;
-    int64_t M = 0, Ma = 0, Mw = 0;
+    int64_t M = 0, Ma = 0, Mw = 0, Mr = 0;
     const int64_t ldc = rows_pitch(Y, N, &M);
     const int64_t lda = rows_pitch(A, K, &Ma);
     const int64_t ldw = rows_pitch(W, K, &Mw);
-    if (ldc < 0 || lda < 0 || ldw < 0 || M <= 0 || Ma < M || Mw < N) return RAD_E_STRIDE;
-    const uint16_t* bp = B ? (const uint16_t*)B->data : nullptr;
+    const int64_t ldr = RES ? rows_pitch(RES, N, &Mr) : 0;
+    if (ldc < 0 || lda < 0 || ldw < 0 || ldr < 0 || M <= 0 || Ma < M || Mw < N || (RES && Mr < M))
+        return RAD_E_STRIDE;
+    const uint16_t* bp = reinterpret_cast<const uint16_t*>(B->data);
+    const uint16_t* rp = RES ? reinterpret_cast<const uint16_t*>(RES->data) : nullptr;
 
 #ifdef XPU_HAVE_ONEMKL
     if (M > 8) {
@@ -545,18 +563,22 @@ extern "C" int xpu_rad_gemm_nt_bias(const RadArgs* a, RadStream stream) {
                 reinterpret_cast<const oneapi::mkl::bfloat16*>(W->data), ldw,
                 reinterpret_cast<const oneapi::mkl::bfloat16*>(A->data), lda,
                 0.0f, reinterpret_cast<oneapi::mkl::bfloat16*>(Y->data), ldc);
-            return launch_bias_act_epilogue(*q, (uint16_t*)Y->data, ldc, bp, (int)M, (int)N, act_mode);
+            return launch_bias_act_epilogue(*q, (uint16_t*)Y->data, ldc, bp, rp, ldr, (int)M, (int)N, act_mode);
         } catch (...) {}
     }
 #endif
 
+    int rc = RAD_OK;
     if (M <= 8)
-        return launch_gemv_slm<false, false>(*q, (const uint16_t*)A->data, lda,
-                                             (const uint16_t*)W->data, ldw, Y->data, ldc,
-                                             (int)M, (int)N, (int)K, bp, act_mode);
-    return launch_gemm_tiled<false, false>(*q, (const uint16_t*)A->data, lda,
+        rc = launch_gemv_slm<false, false>(*q, (const uint16_t*)A->data, lda,
                                            (const uint16_t*)W->data, ldw, Y->data, ldc,
-                                           (int)M, (int)N, (int)K, bp, act_mode);
+                                           (int)M, (int)N, (int)K, nullptr, 0);
+    else
+        rc = launch_gemm_tiled<false, false>(*q, (const uint16_t*)A->data, lda,
+                                             (const uint16_t*)W->data, ldw, Y->data, ldc,
+                                             (int)M, (int)N, (int)K, nullptr, 0);
+    if (rc != RAD_OK) return rc;
+    return launch_bias_act_epilogue(*q, (uint16_t*)Y->data, ldc, bp, rp, ldr, (int)M, (int)N, act_mode);
 }
 
 extern "C" int xpu_rad_logits_gemm(const RadArgs* a, RadStream stream) {

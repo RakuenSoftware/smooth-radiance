@@ -30,9 +30,6 @@ int launch_attn_paged(sycl::queue& q, const uint16_t* Q, const void* KV,
     const size_t nwg = (size_t)qrows * (size_t)qh;
     try {
         q.submit([&](sycl::handler& h) {
-            sycl::local_accessor<float, 1> sQ(sycl::range<1>(512), h);
-            sycl::local_accessor<float, 1> sAcc(sycl::range<1>(512), h);
-            sycl::local_accessor<float, 1> sRed(sycl::range<1>(kWg), h);
             h.parallel_for(sycl::nd_range<1>(nwg * kWg, kWg), [=](sycl::nd_item<1> it) {
                 const int bidx = (int)it.get_group_linear_id();
                 const int tid = (int)it.get_local_linear_id();
@@ -59,17 +56,28 @@ int launch_attn_paged(sycl::queue& q, const uint16_t* Q, const void* KV,
                 int used = seq_used[seq];
                 if (used < 0) used = 0;
                 if ((int64_t)used > jcap) used = (int)jcap;
-                const int q_end = causal ? (used - qlen_s + pos + 1) : used;
-                const int j_hi = q_end < used ? (q_end > 0 ? q_end : 0) : used;
+                const int q_pos = used - qlen_s + pos;
+                int j_hi = causal ? (q_pos + 1) : used;
+                if (j_hi > used) j_hi = used;
+                if (j_hi < 0) j_hi = 0;
                 int j_lo = 0;
-                if (window > 0 && j_hi > window) j_lo = j_hi - window;
+                if (window > 0) {
+                    const int wlo = q_pos - window + 1;
+                    if (wlo > j_lo) j_lo = wlo;
+                    if (!causal) {
+                        const int whi = q_pos + window;
+                        if (whi < j_hi) j_hi = whi;
+                    }
+                }
 
                 const uint16_t* qrow = Q + (int64_t)r * q_rs + (int64_t)head * q_hs;
-                for (int d = tid; d < hd; d += kWg) {
-                    sQ[d] = bf2f(qrow[d]) * scale;
-                    sAcc[d] = 0.0f;
+                float acc[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+                float qreg[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+                for (int u = 0; u < 8; ++u) {
+                    const int d = tid + u * kWg;
+                    if (d < hd) qreg[u] = bf2f(qrow[d]) * scale;
                 }
-                sycl::group_barrier(it.get_group());
+                const auto grp = it.get_group();
 
                 float m_val = -1e30f;
                 float l_val = 0.0f;
@@ -87,25 +95,28 @@ int launch_attn_paged(sycl::queue& q, const uint16_t* Q, const void* KV,
                     float ksc = 1.0f, vsc = 1.0f;
                     if constexpr (FORM == XKV_BF16) {
                         const auto* kp = reinterpret_cast<const uint16_t*>(KV) + kv_off;
-                        for (int d = tid; d < hd; d += kWg) dot += sQ[d] * bf2f(kp[d]);
+                        for (int u = 0; u < 8; ++u) {
+                            const int d = tid + u * kWg;
+                            if (d < hd) dot += qreg[u] * bf2f(kp[d]);
+                        }
                     } else if constexpr (FORM == XKV_I8) {
                         const auto* kp = reinterpret_cast<const int8_t*>(KV) + kv_off;
                         const auto* sp = reinterpret_cast<const uint16_t*>(kp + 2 * hd);
                         ksc = h2f(sp[0]);
                         vsc = h2f(sp[1]);
-                        for (int d = tid; d < hd; d += kWg) dot += sQ[d] * ((float)kp[d] * ksc);
+                        for (int u = 0; u < 8; ++u) {
+                            const int d = tid + u * kWg;
+                            if (d < hd) dot += qreg[u] * ((float)kp[d] * ksc);
+                        }
                     } else {
                         const auto* kp = reinterpret_cast<const uint8_t*>(KV) + kv_off;
-                        for (int d = tid; d < hd; d += kWg) dot += sQ[d] * (e4m3_to_f(kp[d]) * kd);
+                        for (int u = 0; u < 8; ++u) {
+                            const int d = tid + u * kWg;
+                            if (d < hd) dot += qreg[u] * (e4m3_to_f(kp[d]) * kd);
+                        }
                     }
 
-                    sRed[tid] = dot;
-                    sycl::group_barrier(it.get_group());
-                    for (int s = kWg >> 1; s > 0; s >>= 1) {
-                        if (tid < s) sRed[tid] += sRed[tid + s];
-                        sycl::group_barrier(it.get_group());
-                    }
-                    const float score = sRed[0];
+                    const float score = sycl::reduce_over_group(grp, dot, sycl::plus<float>());
                     const float m_new = score > m_val ? score : m_val;
                     const float alpha = sycl::exp(m_val - m_new);
                     const float w = sycl::exp(score - m_new);
@@ -114,22 +125,31 @@ int launch_attn_paged(sycl::queue& q, const uint16_t* Q, const void* KV,
 
                     if constexpr (FORM == XKV_BF16) {
                         const auto* vp = reinterpret_cast<const uint16_t*>(KV) + kv_off + hd;
-                        for (int d = tid; d < hd; d += kWg) sAcc[d] = sAcc[d] * alpha + w * bf2f(vp[d]);
+                        for (int u = 0; u < 8; ++u) {
+                            const int d = tid + u * kWg;
+                            if (d < hd) acc[u] = acc[u] * alpha + w * bf2f(vp[d]);
+                        }
                     } else if constexpr (FORM == XKV_I8) {
                         const auto* vp = reinterpret_cast<const int8_t*>(KV) + kv_off + hd;
-                        for (int d = tid; d < hd; d += kWg)
-                            sAcc[d] = sAcc[d] * alpha + w * ((float)vp[d] * vsc);
+                        for (int u = 0; u < 8; ++u) {
+                            const int d = tid + u * kWg;
+                            if (d < hd) acc[u] = acc[u] * alpha + w * ((float)vp[d] * vsc);
+                        }
                     } else {
                         const auto* vp = reinterpret_cast<const uint8_t*>(KV) + kv_off + hd;
-                        for (int d = tid; d < hd; d += kWg)
-                            sAcc[d] = sAcc[d] * alpha + w * (e4m3_to_f(vp[d]) * vd);
+                        for (int u = 0; u < 8; ++u) {
+                            const int d = tid + u * kWg;
+                            if (d < hd) acc[u] = acc[u] * alpha + w * (e4m3_to_f(vp[d]) * vd);
+                        }
                     }
-                    sycl::group_barrier(it.get_group());
                 }
 
                 const float inv_l = l_val > 0.0f ? (1.0f / l_val) : 0.0f;
                 uint16_t* orow = O + (int64_t)r * o_rs + (int64_t)head * o_hs;
-                for (int d = tid; d < hd; d += kWg) orow[d] = f2bf(sAcc[d] * inv_l);
+                for (int u = 0; u < 8; ++u) {
+                    const int d = tid + u * kWg;
+                    if (d < hd) orow[d] = f2bf(acc[u] * inv_l);
+                }
             });
         });
         return RAD_OK;

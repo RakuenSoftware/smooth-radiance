@@ -36,6 +36,7 @@ namespace rad {
 namespace {
 
 struct XpuEvent {
+    std::mutex  mu;
     sycl::event ev;
     bool        recorded = false;
     unsigned    flags = 0;
@@ -223,7 +224,14 @@ int x_props(int device, RadDeviceProps* out) {
         out->vram_free = free_mem;
 
         out->lds_bytes = (int)dev.get_info<sycl::info::device::local_mem_size>();
+#if defined(__clang__)
+#  pragma clang diagnostic push
+#  pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#endif
         out->unified = dev.get_info<sycl::info::device::host_unified_memory>() ? 1 : 0;
+#if defined(__clang__)
+#  pragma clang diagnostic pop
+#endif
 
         int64_t bw = 0;
 #ifdef SYCL_EXT_INTEL_DEVICE_INFO
@@ -263,25 +271,45 @@ int x_enable_peer(int self, int peer) {
 }
 
 void* x_alloc(int64_t bytes, int kind) {
-    if (bytes <= 0) return nullptr;
+    if (bytes <= 0) {
+        device_set_error("xpu_alloc: invalid size %lld", (long long)bytes);
+        return nullptr;
+    }
+    if (kind != RAD_MEM_DEVICE && kind != RAD_MEM_HOST &&
+        kind != RAD_MEM_HOST_PINNED && kind != RAD_MEM_HOST_MAPPED) {
+        device_set_error("xpu_alloc: invalid memory kind %d", kind);
+        return nullptr;
+    }
     XpuState& st = xpu_state();
     const int dev = cur_dev();
     void* ptr = nullptr;
+    auto report_oom = [&](const char* detail) {
+        int64_t free_b = 0;
+        const int64_t used_b = st.dev_used[(size_t)dev].load(std::memory_order_relaxed);
+#ifdef SYCL_EXT_INTEL_DEVICE_INFO
+        try {
+            if (st.devs[(size_t)dev].has(sycl::aspect::ext_intel_free_memory))
+                free_b = (int64_t)st.devs[(size_t)dev].get_info<sycl::ext::intel::info::device::free_memory>();
+        } catch (...) {}
+#endif
+        device_set_error("xpu_alloc(%lld bytes) on card %d: the driver has %lld free; this process holds %lld (%s)",
+                         (long long)bytes, dev, (long long)free_b, (long long)used_b, detail);
+    };
     try {
         if (kind == RAD_MEM_DEVICE) {
             ptr = sycl::aligned_alloc_device(256, (size_t)bytes, st.devs[(size_t)dev], *st.ctx);
         } else if (kind == RAD_MEM_HOST_PINNED || kind == RAD_MEM_HOST_MAPPED) {
-            ptr = sycl::aligned_alloc_host(256, (size_t)bytes, *st.ctx);
+            ptr = sycl::aligned_alloc_host(4096, (size_t)bytes, *st.ctx);
         } else {
-            const size_t aligned = ((size_t)bytes + 63u) & ~63u;
-            ptr = std::aligned_alloc(64, aligned);
+            const size_t aligned = ((size_t)bytes + 4095u) & ~4095u;
+            ptr = std::aligned_alloc(4096, aligned);
         }
     } catch (const std::exception& e) {
-        device_set_error("xpu_alloc(kind=%d, bytes=%lld): %s", kind, (long long)bytes, e.what());
+        report_oom(e.what());
         return nullptr;
     }
     if (!ptr) {
-        device_set_error("xpu_alloc(kind=%d, bytes=%lld): out of memory", kind, (long long)bytes);
+        report_oom("out of memory");
         return nullptr;
     }
     {
@@ -361,7 +389,10 @@ void x_stream_destroy(RadStream s) {
 }
 
 int x_stream_sync(RadStream s) {
-    if (!s) return RAD_E_INVAL;
+    if (!s) {
+        device_set_error("xpu_stream_sync: null stream");
+        return RAD_E_INVAL;
+    }
     auto* q = reinterpret_cast<sycl::queue*>(s);
     try {
         q->wait_and_throw();
@@ -385,11 +416,19 @@ void x_event_destroy(RadEvent e) {
 }
 
 int x_event_record(RadEvent e, RadStream s) {
-    if (!e || !s) return RAD_E_INVAL;
+    if (!e || !s) {
+        device_set_error("xpu_event_record: null event or stream");
+        return RAD_E_INVAL;
+    }
     auto* ev = reinterpret_cast<XpuEvent*>(e);
     auto* q = reinterpret_cast<sycl::queue*>(s);
     try {
-        ev->ev = q->ext_oneapi_submit_barrier();
+        /* Submit a real 1-item marker task on this in-order queue rather than
+         * ext_oneapi_submit_barrier(), which can yield a UR internal event on an empty queue
+         * that aborts urEventWait and lacks profiling timestamps. */
+        sycl::event ne = q->single_task([]() {});
+        std::lock_guard<std::mutex> lk(ev->mu);
+        ev->ev = std::move(ne);
         ev->recorded = true;
         return RAD_OK;
     } catch (const std::exception& ex) {
@@ -399,12 +438,20 @@ int x_event_record(RadEvent e, RadStream s) {
 }
 
 int x_event_wait(RadStream s, RadEvent e) {
-    if (!s || !e) return RAD_E_INVAL;
+    if (!s || !e) {
+        device_set_error("xpu_event_wait: null stream or event");
+        return RAD_E_INVAL;
+    }
     auto* ev = reinterpret_cast<XpuEvent*>(e);
     auto* q = reinterpret_cast<sycl::queue*>(s);
-    if (!ev->recorded) return RAD_OK;
+    sycl::event snap;
+    {
+        std::lock_guard<std::mutex> lk(ev->mu);
+        if (!ev->recorded) return RAD_OK;
+        snap = ev->ev;
+    }
     try {
-        q->ext_oneapi_submit_barrier({ ev->ev });
+        q->ext_oneapi_submit_barrier({ snap });
         return RAD_OK;
     } catch (const std::exception& ex) {
         device_set_error("xpu_event_wait: %s", ex.what());
@@ -415,9 +462,14 @@ int x_event_wait(RadStream s, RadEvent e) {
 int x_event_query(RadEvent e) {
     if (!e) return RAD_E_INVAL;
     auto* ev = reinterpret_cast<XpuEvent*>(e);
-    if (!ev->recorded) return 1;
+    sycl::event snap;
+    {
+        std::lock_guard<std::mutex> lk(ev->mu);
+        if (!ev->recorded) return 1;
+        snap = ev->ev;
+    }
     try {
-        const auto st = ev->ev.get_info<sycl::info::event::command_execution_status>();
+        const auto st = snap.get_info<sycl::info::event::command_execution_status>();
         return st == sycl::info::event_command_status::complete ? 1 : 0;
     } catch (...) {
         return RAD_E_DEVICE;
@@ -427,9 +479,18 @@ int x_event_query(RadEvent e) {
 int x_event_sync(RadEvent e) {
     if (!e) return RAD_E_INVAL;
     auto* ev = reinterpret_cast<XpuEvent*>(e);
-    if (!ev->recorded) return RAD_OK;
+    if (!(ev->flags & RAD_EVENT_HOST_WAIT)) {
+        device_set_error("xpu_event_sync: event was not created with RAD_EVENT_HOST_WAIT");
+        return RAD_E_INVAL;
+    }
+    sycl::event snap;
+    {
+        std::lock_guard<std::mutex> lk(ev->mu);
+        if (!ev->recorded) return RAD_OK;
+        snap = ev->ev;
+    }
     try {
-        ev->ev.wait_and_throw();
+        snap.wait_and_throw();
         return RAD_OK;
     } catch (const std::exception& ex) {
         device_set_error("xpu_event_sync: %s", ex.what());
@@ -441,13 +502,26 @@ int x_event_elapsed_ms(RadEvent a, RadEvent b, float* out) {
     if (!a || !b || !out) return RAD_E_INVAL;
     auto* ea = reinterpret_cast<XpuEvent*>(a);
     auto* eb = reinterpret_cast<XpuEvent*>(b);
-    if (!ea->recorded || !eb->recorded) {
-        *out = 0.0f;
-        return RAD_OK;
+    sycl::event sa, sb;
+    {
+        std::lock_guard<std::mutex> lk(ea->mu);
+        if (!ea->recorded) {
+            device_set_error("xpu_event_elapsed_ms: start event has not been recorded");
+            return RAD_E_STATE;
+        }
+        sa = ea->ev;
+    }
+    {
+        std::lock_guard<std::mutex> lk(eb->mu);
+        if (!eb->recorded) {
+            device_set_error("xpu_event_elapsed_ms: end event has not been recorded");
+            return RAD_E_STATE;
+        }
+        sb = eb->ev;
     }
     try {
-        const uint64_t ta = ea->ev.get_profiling_info<sycl::info::event_profiling::command_end>();
-        const uint64_t tb = eb->ev.get_profiling_info<sycl::info::event_profiling::command_end>();
+        const uint64_t ta = sa.get_profiling_info<sycl::info::event_profiling::command_end>();
+        const uint64_t tb = sb.get_profiling_info<sycl::info::event_profiling::command_end>();
         *out = tb >= ta ? (float)((double)(tb - ta) * 1e-6) : 0.0f;
         return RAD_OK;
     } catch (...) {
@@ -461,8 +535,15 @@ void x_host_wrote(void) {
 }
 
 int x_memcpy_async(void* dst, const void* src, int64_t bytes, RadStream s) {
+    if (!s) {
+        device_set_error("xpu_memcpy_async: null stream");
+        return RAD_E_INVAL;
+    }
     if (bytes == 0) return RAD_OK;
-    if (!dst || !src || !s || bytes < 0) return RAD_E_INVAL;
+    if (!dst || !src || bytes < 0) {
+        device_set_error("xpu_memcpy_async: invalid arguments");
+        return RAD_E_INVAL;
+    }
     auto* q = reinterpret_cast<sycl::queue*>(s);
     try {
         q->memcpy(dst, src, (size_t)bytes);
@@ -503,8 +584,23 @@ int x_memcpy_2d_async(void* dst, int64_t dpitch, const void* src, int64_t spitch
 }
 
 int x_memset_async(void* dst, int value, int64_t bytes, RadStream s) {
+    if (!s) {
+        device_set_error("xpu_memset_async: null stream");
+        return RAD_E_INVAL;
+    }
+    if (bytes < 0) {
+        device_set_error("xpu_memset_async: negative bytes %lld", (long long)bytes);
+        return RAD_E_INVAL;
+    }
     if (bytes == 0) return RAD_OK;
-    if (!dst || !s || bytes < 0) return RAD_E_INVAL;
+    if (!dst) {
+        device_set_error("xpu_memset_async: null dst");
+        return RAD_E_INVAL;
+    }
+    if (sycl::get_pointer_type(dst, *xpu_state().ctx) == sycl::usm::alloc::unknown) {
+        device_set_error("xpu_memset_async: dst pointer is not device-accessible USM memory");
+        return RAD_E_UNSUPPORTED;
+    }
     auto* q = reinterpret_cast<sycl::queue*>(s);
     try {
         q->memset(dst, value, (size_t)bytes);
@@ -517,10 +613,24 @@ int x_memset_async(void* dst, int value, int64_t bytes, RadStream s) {
 
 int x_memcpy_ranges_async(void* dst, const void* src, int64_t prefix,
                           const RadCopyRange* ranges, int n, RadStream s) {
-    if (!s) return RAD_E_INVAL;
-    if (prefix <= 0 && n <= 0) return RAD_OK;
-    return rad_xpu_blit_ranges(dst, src, (uint64_t)(prefix > 0 ? prefix : 0),
-                               ranges, n > 0 ? n : 0, s) == 0
+    if (!s) {
+        device_set_error("xpu_memcpy_ranges_async: null stream");
+        return RAD_E_INVAL;
+    }
+    if (prefix < 0 || n < 0 || (n > 0 && !ranges) || (prefix % 16) != 0) {
+        device_set_error("xpu_memcpy_ranges_async: invalid prefix or ranges");
+        return RAD_E_INVAL;
+    }
+    if (prefix == 0 && n == 0) return RAD_OK;
+    if (!dst || !src) {
+        device_set_error("xpu_memcpy_ranges_async: null dst or src");
+        return RAD_E_INVAL;
+    }
+    if (((uintptr_t)dst & 15u) != 0 || ((uintptr_t)src & 15u) != 0) {
+        device_set_error("xpu_memcpy_ranges_async: dst/src must be 16-byte aligned");
+        return RAD_E_UNSUPPORTED;
+    }
+    return rad_xpu_blit_ranges(dst, src, (uint64_t)prefix, ranges, n, s) == 0
                ? RAD_OK : RAD_E_DEVICE;
 }
 
@@ -565,8 +675,20 @@ int x_memcpy_2d_cvt_async(void* dst, int64_t dpitch, int dst_dtype, const void* 
                           int64_t spitch, int src_dtype, int64_t n, int64_t height,
                           RadStream s) {
     if (!rad_cvt::pair_ok(dst_dtype, src_dtype)) return RAD_E_UNSUPPORTED;
+    if (!s) {
+        device_set_error("xpu_memcpy_2d_cvt_async: null stream");
+        return RAD_E_INVAL;
+    }
+    if (n < 0 || height < 0) return RAD_E_INVAL;
+    const int64_t dst_eb = (dst_dtype == RAD_F32) ? 4 : 2;
+    const int64_t src_eb = (src_dtype == RAD_F32) ? 4 : 2;
+    if (dpitch < n * dst_eb || (dpitch % dst_eb) != 0 ||
+        spitch < n * src_eb || (spitch % src_eb) != 0) {
+        device_set_error("xpu_memcpy_2d_cvt_async: misaligned or too-small pitch");
+        return RAD_E_INVAL;
+    }
     if (n == 0 || height == 0) return RAD_OK;
-    if (!dst || !src || !s || n < 0 || height < 0) return RAD_E_INVAL;
+    if (!dst || !src) return RAD_E_INVAL;
     return rad_xpu_blit_cvt2d(dst, (uint64_t)dpitch, dst_dtype, src, (uint64_t)spitch, src_dtype,
                               (uint64_t)n, (uint64_t)height, s) == 0
                ? RAD_OK : RAD_E_DEVICE;
@@ -595,7 +717,14 @@ int x_vram_used(int device, int64_t* out) {
 int x_integrated(int device) {
     if (device < 0 || device >= x_count()) return 0;
     try {
+#if defined(__clang__)
+#  pragma clang diagnostic push
+#  pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#endif
         return xpu_state().devs[(size_t)device].get_info<sycl::info::device::host_unified_memory>() ? 1 : 0;
+#if defined(__clang__)
+#  pragma clang diagnostic pop
+#endif
     } catch (...) {
         return 0;
     }

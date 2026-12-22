@@ -46,15 +46,15 @@ static const RadConstraint cXpuGemmQW4a8i8[] = {
 
 static const RadConstraint cXpuAttnPagedBf16[] = {
     C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"), C_GE("head_dim", 1), C_LE("head_dim", 512),
-    C_GE("gqa", 1), C_GE("block_size", 1), C_GE("q_len", 1), C_GE("window", 0),
+    C_GE("gqa", 1), C_EQ("block_size", 16), C_GE("q_len", 1), C_GE("window", 0),
 };
 static const RadConstraint cXpuAttnPagedI8[] = {
     C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"), C_GE("head_dim", 1), C_LE("head_dim", 512),
-    C_GE("gqa", 1), C_GE("block_size", 1), C_GE("q_len", 1), C_GE("window", 0),
+    C_GE("gqa", 1), C_EQ("block_size", 16), C_GE("q_len", 1), C_GE("window", 0),
 };
 static const RadConstraint cXpuAttnPagedFp8[] = {
     C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "fp8_e4m3"), C_GE("head_dim", 1), C_LE("head_dim", 512),
-    C_GE("gqa", 1), C_GE("block_size", 1), C_GE("q_len", 1), C_GE("window", 0),
+    C_GE("gqa", 1), C_EQ("block_size", 16), C_GE("q_len", 1), C_GE("window", 0),
 };
 static const RadConstraint cXpuAttnDenseBf16[] = {
     C_IN("dtype", "bf16"), C_GE("head_dim", 1), C_LE("head_dim", 512), C_GE("gqa", 1),
@@ -73,7 +73,7 @@ static const RadConstraint cXpuEmbed[] = {
     C_IN("dtype", "bf16 f16 f32"), C_GE("n_embd", 1), C_GE("n_vocab", 1),
 };
 static const RadConstraint cXpuRope[] = {
-    C_GE("head_dim", 1), C_IN("mode", "neox gptj"), C_IN("dtype", "bf16"),
+    C_GE("head_dim", 1), C_IN("mode", "neox gptj"),
 };
 static const RadConstraint cXpuQkNormRope[] = {
     C_GE("head_dim", 1), C_LE("head_dim", 512), C_IN("mode", "neox gptj"),
@@ -95,7 +95,8 @@ static const RadConstraint cXpuQuantI8g[] = {
     C_IN("dtype", "bf16"), C_GE("n", 32), C_GE("group", 32),
 };
 static const RadConstraint cXpuHadI8g[] = {
-    C_IN("dtype", "bf16"), C_DIV("n", 128), C_GE("n", 128), C_IN("group", "128 256"),
+    C_IN("dtype", "bf16"), C_DIV("n", 128), C_GE("n", 128),
+    C_DIV("group", 128), C_GE("group", 128), C_LE("group", 256),
 };
 
 static const RadConstraint cXpuMoeBf16[] = {
@@ -365,28 +366,28 @@ static const RadKernelInfo kKernels[] = {
     /* --- GGML Native-Block GGUF Kernels (all 19 formats) --- */
     ROW_DEV_NOTUNE("xpu_gemm_nt_ggml_qk256", "gemm_nt_ggml", "gemm",
                    "Intel XPU SYCL GGUF GEMM (K-quants / I-quants, qk=256)", "bf16, qk=256", "bf16 a, ggml w -> bf16 y",
-                   XPU_PRIO, cXpuGgGemm256, xpu_rad_gemm_nt_ggml, xpu_ggml_layout, xpu_ggml_relayout, xpu_ggml_unrelayout),
+                   XPU_PRIO, cXpuGgGemm256, xpu_rad_gemm_nt_ggml, nullptr, xpu_ggml_layout, xpu_ggml_relayout, nullptr, xpu_ggml_unrelayout),
     ROW_DEV_NOTUNE("xpu_gemm_nt_ggml_qk32", "gemm_nt_ggml", "gemm",
                    "Intel XPU SYCL GGUF GEMM (Q4_0..Q8_0 / IQ4_NL, qk=32)", "bf16, qk=32", "bf16 a, ggml w -> bf16 y",
-                   XPU_PRIO, cXpuGgGemm32, xpu_rad_gemm_nt_ggml, xpu_ggml_layout, xpu_ggml_relayout, xpu_ggml_unrelayout),
+                   XPU_PRIO, cXpuGgGemm32, xpu_rad_gemm_nt_ggml, nullptr, xpu_ggml_layout, xpu_ggml_relayout, nullptr, xpu_ggml_unrelayout),
     ROW_DEV_NOTUNE("xpu_logits_gemm_ggml_qk256", "logits_gemm_ggml", "gemm",
                    "Intel XPU SYCL GGUF logits GEMM (qk=256)", "bf16 -> f32, qk=256", "bf16 a, ggml w -> f32 logits",
-                   XPU_PRIO, cXpuGgLogits256, xpu_rad_logits_gemm_ggml, xpu_ggml_layout, xpu_ggml_relayout, xpu_ggml_unrelayout),
+                   XPU_PRIO, cXpuGgLogits256, xpu_rad_logits_gemm_ggml, nullptr, xpu_ggml_layout, xpu_ggml_relayout, nullptr, xpu_ggml_unrelayout),
     ROW_DEV_NOTUNE("xpu_logits_gemm_ggml_qk32", "logits_gemm_ggml", "gemm",
                    "Intel XPU SYCL GGUF logits GEMM (qk=32)", "bf16 -> f32, qk=32", "bf16 a, ggml w -> f32 logits",
-                   XPU_PRIO, cXpuGgLogits32, xpu_rad_logits_gemm_ggml, xpu_ggml_layout, xpu_ggml_relayout, xpu_ggml_unrelayout),
+                   XPU_PRIO, cXpuGgLogits32, xpu_rad_logits_gemm_ggml, nullptr, xpu_ggml_layout, xpu_ggml_relayout, nullptr, xpu_ggml_unrelayout),
     ROW_DEV_NOTUNE("xpu_moe_gemm_ggml_qk256", "moe_gemm_ggml", "moe",
                    "Intel XPU SYCL GGUF MoE GEMM (qk=256)", "bf16, qk=256", "bf16 a, ggml w -> bf16 y",
-                   XPU_PRIO, cXpuGgMoe256, xpu_rad_moe_gemm_ggml, xpu_ggml_layout, xpu_ggml_relayout, xpu_ggml_unrelayout),
+                   XPU_PRIO, cXpuGgMoe256, xpu_rad_moe_gemm_ggml, nullptr, xpu_ggml_layout, xpu_ggml_relayout, nullptr, xpu_ggml_unrelayout),
     ROW_DEV_NOTUNE("xpu_moe_gemm_ggml_qk32", "moe_gemm_ggml", "moe",
                    "Intel XPU SYCL GGUF MoE GEMM (qk=32)", "bf16, qk=32", "bf16 a, ggml w -> bf16 y",
-                   XPU_PRIO, cXpuGgMoe32, xpu_rad_moe_gemm_ggml, xpu_ggml_layout, xpu_ggml_relayout, xpu_ggml_unrelayout),
+                   XPU_PRIO, cXpuGgMoe32, xpu_rad_moe_gemm_ggml, nullptr, xpu_ggml_layout, xpu_ggml_relayout, nullptr, xpu_ggml_unrelayout),
     ROW_DEV_NOTUNE("xpu_embed_lookup_ggml_qk256", "embed_lookup_ggml", "embed",
                    "Intel XPU SYCL GGUF token embedding gather (qk=256)", "bf16, qk=256", "i32 tok, ggml w -> bf16 x",
-                   XPU_PRIO, cXpuGgEmbed256, xpu_rad_embed_lookup_ggml, xpu_ggml_layout, xpu_ggml_relayout, xpu_ggml_unrelayout),
+                   XPU_PRIO, cXpuGgEmbed256, xpu_rad_embed_lookup_ggml, nullptr, xpu_ggml_layout, xpu_ggml_relayout, nullptr, xpu_ggml_unrelayout),
     ROW_DEV_NOTUNE("xpu_embed_lookup_ggml_qk32", "embed_lookup_ggml", "embed",
                    "Intel XPU SYCL GGUF token embedding gather (qk=32)", "bf16, qk=32", "i32 tok, ggml w -> bf16 x",
-                   XPU_PRIO, cXpuGgEmbed32, xpu_rad_embed_lookup_ggml, xpu_ggml_layout, xpu_ggml_relayout, xpu_ggml_unrelayout),
+                   XPU_PRIO, cXpuGgEmbed32, xpu_rad_embed_lookup_ggml, nullptr, xpu_ggml_layout, xpu_ggml_relayout, nullptr, xpu_ggml_unrelayout),
 
     /* --- GPU Sampling --- */
     ROW_DEV_NOTUNE("xpu_sample_argmax", "sample_argmax", "sample",

@@ -49,7 +49,7 @@ inline void gdn_st_st(void* p, int64_t idx, float v) {
     else               reinterpret_cast<float*>(p)[idx] = v;
 }
 
-/* 128-point normalized Walsh-Hadamard transform in SLM (factor 1/sqrt(128)). */
+/* 128-point unnormalized Walsh-Hadamard transform in SLM (matches libref had_i8g_row). */
 inline void fwht128_slm(float* sBuf, int tid, sycl::group<1> grp) {
     for (int step = 1; step < 128; step <<= 1) {
         sycl::group_barrier(grp);
@@ -59,8 +59,6 @@ inline void fwht128_slm(float* sBuf, int tid, sycl::group<1> grp) {
         sycl::group_barrier(grp);
         sBuf[tid] = (tid < partner) ? (a + b) : (b - a);
     }
-    sycl::group_barrier(grp);
-    sBuf[tid] *= 0.08838834764831845f; /* 1 / sqrt(128) */
     sycl::group_barrier(grp);
 }
 
@@ -299,10 +297,13 @@ extern "C" int xpu_rad_quant_act_fp8(const RadArgs* a, RadStream stream) {
 
 extern "C" int xpu_rad_rmsnorm_quant_fp8(const RadArgs* a, RadStream stream) {
     auto* q = stream_queue(stream);
-    if (!q || !a || a->n_t < 4) return RAD_E_INVAL;
-    const RadTensor *X = opt(a, 0), *W = opt(a, 1), *Q = opt(a, 2), *S = opt(a, 3);
+    if (!q || !a || a->n_t < 5) return RAD_E_INVAL;
+    const RadTensor *X = opt(a, 0), *RES = opt(a, 1), *W = opt(a, 2),
+                    *Q = opt(a, 3), *S = opt(a, 4), *OB = opt(a, 5);
     if (!X || !W || !Q || !S) return RAD_E_INVAL;
     if (X->dtype != RAD_BF16 || Q->dtype != RAD_F8E4M3 || S->dtype != RAD_F32) return RAD_E_DTYPE;
+    if (RES && RES->dtype != RAD_BF16) return RAD_E_DTYPE;
+    if (OB && OB->dtype != RAD_BF16) return RAD_E_DTYPE;
     const int64_t n = geti_or(a, "n", W->shape[W->rank - 1]);
     const int64_t G = geti_or(a, "group", 128);
     const int ue8m0 = (int)geti_or(a, "ue8m0", 0);
@@ -310,17 +311,22 @@ extern "C" int xpu_rad_rmsnorm_quant_fp8(const RadArgs* a, RadStream stream) {
     const float wadd = (float)getf_or(a, "wadd", 0.0);
     if (n <= 0 || G <= 0) return RAD_E_SHAPE;
     const int64_t nkb = (n + G - 1) / G;
-    int64_t M = 0, Mq = 0, Ms = 0;
+    int64_t M = 0, Mr = 0, Mq = 0, Ms = 0, Mob = 0;
     const int64_t x_ld = rows_pitch(X, n, &M);
+    const int64_t r_ld = RES ? rows_pitch(RES, n, &Mr) : 0;
     const int64_t q_ld = rows_pitch(Q, n, &Mq);
     const int64_t s_ld = rows_pitch(S, nkb, &Ms);
-    if (x_ld < 0 || q_ld < 0 || s_ld < 0 || M <= 0 || Mq < M || Ms < M) return RAD_E_STRIDE;
+    const int64_t ob_ld = OB ? rows_pitch(OB, n, &Mob) : 0;
+    if (x_ld < 0 || r_ld < 0 || q_ld < 0 || s_ld < 0 || ob_ld < 0 || M <= 0 ||
+        (RES && Mr < M) || Mq < M || Ms < M || (OB && Mob < M)) return RAD_E_STRIDE;
 
     const bool wf32 = (W->dtype == RAD_F32);
     const auto* xp = reinterpret_cast<const uint16_t*>(X->data);
+    auto* resp = RES ? reinterpret_cast<uint16_t*>(RES->data) : nullptr;
     const void* wp = W->data;
     auto* qp = reinterpret_cast<uint8_t*>(Q->data);
     auto* sp = reinterpret_cast<float*>(S->data);
+    auto* obp = OB ? reinterpret_cast<uint16_t*>(OB->data) : nullptr;
     constexpr int kWg = 256;
     try {
         q->submit([&](sycl::handler& h) {
@@ -330,7 +336,12 @@ extern "C" int xpu_rad_rmsnorm_quant_fp8(const RadArgs* a, RadStream stream) {
                 const int tid = (int)it.get_local_linear_id();
                 float ss = 0.0f;
                 for (int i = tid; i < (int)n; i += kWg) {
-                    const float v = bf2f(xp[(int64_t)m * x_ld + i]);
+                    float v = bf2f(xp[(int64_t)m * x_ld + i]);
+                    if (resp) {
+                        const uint16_t sb = f2bf(v + bf2f(resp[(int64_t)m * r_ld + i]));
+                        resp[(int64_t)m * r_ld + i] = sb;
+                        v = bf2f(sb);
+                    }
                     ss += v * v;
                 }
                 sRed[tid] = ss;
@@ -340,15 +351,20 @@ extern "C" int xpu_rad_rmsnorm_quant_fp8(const RadArgs* a, RadStream stream) {
                     sycl::group_barrier(it.get_group());
                 }
                 const float rsc = sycl::rsqrt(sRed[0] / (float)n + eps);
+                sycl::group_barrier(it.get_group());
                 for (int kb = 0; kb < (int)nkb; ++kb) {
                     const int k0 = kb * (int)G;
                     const int len = (k0 + (int)G <= (int)n) ? (int)G : ((int)n - k0);
                     float mx = 0.0f;
                     for (int i = tid; i < len; i += kWg) {
                         const int c = k0 + i;
+                        const float srcv = resp ? bf2f(resp[(int64_t)m * r_ld + c])
+                                                : bf2f(xp[(int64_t)m * x_ld + c]);
                         const float g = (wf32 ? reinterpret_cast<const float*>(wp)[c]
                                               : bf2f(reinterpret_cast<const uint16_t*>(wp)[c])) + wadd;
-                        const float yv = bf2f(f2bf((bf2f(xp[(int64_t)m * x_ld + c]) * rsc) * g));
+                        const uint16_t yb = f2bf((srcv * rsc) * g);
+                        if (obp) obp[(int64_t)m * ob_ld + c] = yb;
+                        const float yv = bf2f(yb);
                         if (sycl::fabs(yv) > mx) mx = sycl::fabs(yv);
                     }
                     sRed[tid] = mx;
@@ -362,9 +378,11 @@ extern "C" int xpu_rad_rmsnorm_quant_fp8(const RadArgs* a, RadStream stream) {
                     if (tid == 0) sp[(int64_t)m * s_ld + kb] = sc;
                     for (int i = tid; i < len; i += kWg) {
                         const int c = k0 + i;
+                        const float srcv = resp ? bf2f(resp[(int64_t)m * r_ld + c])
+                                                : bf2f(xp[(int64_t)m * x_ld + c]);
                         const float g = (wf32 ? reinterpret_cast<const float*>(wp)[c]
                                               : bf2f(reinterpret_cast<const uint16_t*>(wp)[c])) + wadd;
-                        const float yv = bf2f(f2bf((bf2f(xp[(int64_t)m * x_ld + c]) * rsc) * g)) * inv;
+                        const float yv = bf2f(f2bf((srcv * rsc) * g)) * inv;
                         qp[(int64_t)m * q_ld + c] = f_to_e4m3(sycl::fmin(sycl::fmax(yv, -448.0f), 448.0f));
                     }
                     sycl::group_barrier(it.get_group());
@@ -379,10 +397,11 @@ extern "C" int xpu_rad_rmsnorm_quant_fp8(const RadArgs* a, RadStream stream) {
 
 extern "C" int xpu_rad_gated_quant_fp8(const RadArgs* a, RadStream stream) {
     auto* q = stream_queue(stream);
-    if (!q || !a || a->n_t < 4) return RAD_E_INVAL;
-    const RadTensor *GU = opt(a, 0), *Y = opt(a, 1), *Q = opt(a, 2), *S = opt(a, 3);
+    if (!q || !a || a->n_t < 3) return RAD_E_INVAL;
+    const RadTensor *GU = opt(a, 0), *Q = opt(a, 1), *S = opt(a, 2), *Y = opt(a, 3);
     if (!GU || !Q || !S) return RAD_E_INVAL;
     if (GU->dtype != RAD_BF16 || Q->dtype != RAD_F8E4M3 || S->dtype != RAD_F32) return RAD_E_DTYPE;
+    if (Y && Y->dtype != RAD_BF16) return RAD_E_DTYPE;
     const int64_t n = geti_or(a, "n", Q->shape[Q->rank - 1]);
     const int64_t G = geti_or(a, "group", 128);
     const int ue8m0 = (int)geti_or(a, "ue8m0", 0);
@@ -501,8 +520,8 @@ extern "C" int xpu_rad_quant_act_i8g(const RadArgs* a, RadStream stream) {
                     if (tid < s && sMax[tid + s] > sMax[tid]) sMax[tid] = sMax[tid + s];
                     sycl::group_barrier(it.get_group());
                 }
-                const float sc = sMax[0] > 0.0f ? (sMax[0] / 127.0f) : 0.0f;
-                const float inv = sc > 0.0f ? (1.0f / sc) : 0.0f;
+                const float sc = sMax[0] > 0.0f ? (sMax[0] / 127.0f) : 1.0f;
+                const float inv = sMax[0] > 0.0f ? (1.0f / sc) : 0.0f;
                 if (tid == 0) sp[(int64_t)m * s_ld + g] = sc;
                 for (int i = tid; i < (int)G; i += kWg) {
                     const float qv = sycl::rint(bf2f(xp[(int64_t)m * x_ld + k0 + i]) * inv);
@@ -561,8 +580,8 @@ extern "C" int xpu_rad_had_quant_act_i8g(const RadArgs* a, RadStream stream) {
                     if (tid < s && sMax[tid + s] > sMax[tid]) sMax[tid] = sMax[tid + s];
                     sycl::group_barrier(it.get_group());
                 }
-                const float sc = sMax[0] > 0.0f ? (sMax[0] / 127.0f) : 0.0f;
-                const float inv = sc > 0.0f ? (1.0f / sc) : 0.0f;
+                const float sc = sMax[0] > 0.0f ? (sMax[0] / 127.0f) : 1.0f;
+                const float inv = sMax[0] > 0.0f ? (1.0f / sc) : 0.0f;
                 if (tid == 0) sp[(int64_t)m * s_ld + g] = sc;
                 for (int sub = 0; sub < nsub; ++sub) {
                     const float qv = sycl::rint(sBuf[sub * 128 + tid] * inv);
@@ -579,10 +598,13 @@ extern "C" int xpu_rad_had_quant_act_i8g(const RadArgs* a, RadStream stream) {
 
 extern "C" int xpu_rad_rmsnorm_had_quant_i8g(const RadArgs* a, RadStream stream) {
     auto* q = stream_queue(stream);
-    if (!q || !a || a->n_t < 4) return RAD_E_INVAL;
-    const RadTensor *X = opt(a, 0), *W = opt(a, 1), *Q = opt(a, 2), *S = opt(a, 3);
+    if (!q || !a || a->n_t < 5) return RAD_E_INVAL;
+    const RadTensor *X = opt(a, 0), *RES = opt(a, 1), *W = opt(a, 2),
+                    *Q = opt(a, 3), *S = opt(a, 4), *OB = opt(a, 5);
     if (!X || !W || !Q || !S) return RAD_E_INVAL;
     if (X->dtype != RAD_BF16 || Q->dtype != RAD_I8 || S->dtype != RAD_F32) return RAD_E_DTYPE;
+    if (RES && RES->dtype != RAD_BF16) return RAD_E_DTYPE;
+    if (OB && OB->dtype != RAD_BF16) return RAD_E_DTYPE;
     const int64_t n = geti_or(a, "n", W->shape[W->rank - 1]);
     const int64_t G = geti_or(a, "group", 128);
     const float eps = (float)getf_or(a, "eps", 1e-6);
@@ -590,17 +612,22 @@ extern "C" int xpu_rad_rmsnorm_had_quant_i8g(const RadArgs* a, RadStream stream)
     if (n <= 0 || (n % 128) != 0 || (G != 128 && G != 256) || (n % G) != 0) return RAD_E_SHAPE;
     const int64_t ng = n / G;
     const int nsub = (int)(G / 128);
-    int64_t M = 0, Mq = 0, Ms = 0;
+    int64_t M = 0, Mr = 0, Mq = 0, Ms = 0, Mob = 0;
     const int64_t x_ld = rows_pitch(X, n, &M);
+    const int64_t r_ld = RES ? rows_pitch(RES, n, &Mr) : 0;
     const int64_t q_ld = rows_pitch(Q, n, &Mq);
     const int64_t s_ld = rows_pitch(S, ng, &Ms);
-    if (x_ld < 0 || q_ld < 0 || s_ld < 0 || M <= 0 || Mq < M || Ms < M) return RAD_E_STRIDE;
+    const int64_t ob_ld = OB ? rows_pitch(OB, n, &Mob) : 0;
+    if (x_ld < 0 || r_ld < 0 || q_ld < 0 || s_ld < 0 || ob_ld < 0 || M <= 0 ||
+        (RES && Mr < M) || Mq < M || Ms < M || (OB && Mob < M)) return RAD_E_STRIDE;
 
     const bool wf32 = (W->dtype == RAD_F32);
     const auto* xp = reinterpret_cast<const uint16_t*>(X->data);
+    auto* resp = RES ? reinterpret_cast<uint16_t*>(RES->data) : nullptr;
     const void* wp = W->data;
     auto* qp = reinterpret_cast<int8_t*>(Q->data);
     auto* sp = reinterpret_cast<float*>(S->data);
+    auto* obp = OB ? reinterpret_cast<uint16_t*>(OB->data) : nullptr;
     constexpr int kWg = 128;
     try {
         q->submit([&](sycl::handler& h) {
@@ -611,7 +638,12 @@ extern "C" int xpu_rad_rmsnorm_had_quant_i8g(const RadArgs* a, RadStream stream)
                 const int tid = (int)it.get_local_linear_id();
                 float ss = 0.0f;
                 for (int i = tid; i < (int)n; i += kWg) {
-                    const float v = bf2f(xp[(int64_t)m * x_ld + i]);
+                    float v = bf2f(xp[(int64_t)m * x_ld + i]);
+                    if (resp) {
+                        const uint16_t sb = f2bf(v + bf2f(resp[(int64_t)m * r_ld + i]));
+                        resp[(int64_t)m * r_ld + i] = sb;
+                        v = bf2f(sb);
+                    }
                     ss += v * v;
                 }
                 sRed[tid] = ss;
@@ -621,15 +653,20 @@ extern "C" int xpu_rad_rmsnorm_had_quant_i8g(const RadArgs* a, RadStream stream)
                     sycl::group_barrier(it.get_group());
                 }
                 const float rsc = sycl::rsqrt(sRed[0] / (float)n + eps);
+                sycl::group_barrier(it.get_group());
                 for (int g = 0; g < (int)ng; ++g) {
                     const int k0 = g * (int)G;
                     float mx = 0.0f;
                     for (int sub = 0; sub < nsub; ++sub) {
                         const int c = k0 + sub * 128 + tid;
+                        const float srcv = resp ? bf2f(resp[(int64_t)m * r_ld + c])
+                                                : bf2f(xp[(int64_t)m * x_ld + c]);
                         const float wv = (wf32 ? reinterpret_cast<const float*>(wp)[c]
                                                : bf2f(reinterpret_cast<const uint16_t*>(wp)[c])) + wadd;
+                        const uint16_t yb = f2bf((srcv * rsc) * wv);
+                        if (obp) obp[(int64_t)m * ob_ld + c] = yb;
                         float* sb = &sBuf[sub * 128];
-                        sb[tid] = bf2f(f2bf((bf2f(xp[(int64_t)m * x_ld + c]) * rsc) * wv));
+                        sb[tid] = bf2f(yb);
                         fwht128_slm(sb, tid, it.get_group());
                         const float av = sycl::fabs(sb[tid]);
                         if (av > mx) mx = av;
@@ -640,8 +677,8 @@ extern "C" int xpu_rad_rmsnorm_had_quant_i8g(const RadArgs* a, RadStream stream)
                         if (tid < s && sRed[tid + s] > sRed[tid]) sRed[tid] = sRed[tid + s];
                         sycl::group_barrier(it.get_group());
                     }
-                    const float sc = sRed[0] > 0.0f ? (sRed[0] / 127.0f) : 0.0f;
-                    const float inv = sc > 0.0f ? (1.0f / sc) : 0.0f;
+                    const float sc = sRed[0] > 0.0f ? (sRed[0] / 127.0f) : 1.0f;
+                    const float inv = sRed[0] > 0.0f ? (1.0f / sc) : 0.0f;
                     if (tid == 0) sp[(int64_t)m * s_ld + g] = sc;
                     for (int sub = 0; sub < nsub; ++sub) {
                         const float qv = sycl::rint(sBuf[sub * 128 + tid] * inv);
@@ -661,28 +698,40 @@ extern "C" int xpu_rad_rmsnorm_had_quant_i8g(const RadArgs* a, RadStream stream)
 extern "C" int xpu_rad_gated_had_quant_i8g(const RadArgs* a, RadStream stream) {
     auto* q = stream_queue(stream);
     if (!q || !a || a->n_t < 3) return RAD_E_INVAL;
-    const RadTensor *GU = opt(a, 0), *Q = opt(a, 1), *S = opt(a, 2);
+    const RadTensor *GU = opt(a, 0), *Q = opt(a, 1), *S = opt(a, 2), *OB = opt(a, 3);
     if (!GU || !Q || !S) return RAD_E_INVAL;
     if (GU->dtype != RAD_BF16 || Q->dtype != RAD_I8 || S->dtype != RAD_F32) return RAD_E_DTYPE;
+    if (OB && OB->dtype != RAD_BF16) return RAD_E_DTYPE;
     const int64_t n = geti_or(a, "n", Q->shape[Q->rank - 1]);
     const int64_t G = geti_or(a, "group", 128);
+    const float gcap = (float)getf_or(a, "gate_cap", 0.0);
+    const float ucap = (float)getf_or(a, "up_cap", 0.0);
     if (n <= 0 || (n % 128) != 0 || (G != 128 && G != 256) || (n % G) != 0) return RAD_E_SHAPE;
     const char* acts = gets(a, "act");
     int act_mode = 0;
-    if (acts && std::strcmp(acts, "gelu_tanh") == 0) act_mode = 1;
-    else if (acts && std::strcmp(acts, "gelu") == 0) act_mode = 2;
+    if (acts && *acts) {
+        if (std::strcmp(acts, "silu") == 0) act_mode = 0;
+        else if (std::strcmp(acts, "sigmoid") == 0) act_mode = 1;
+        else if (std::strcmp(acts, "situ") == 0) act_mode = 2;
+        else if (std::strcmp(acts, "gelu_tanh") == 0) act_mode = 3;
+        else if (std::strcmp(acts, "gelu") == 0) act_mode = 4;
+        else return RAD_E_UNSUPPORTED;
+    }
 
     const int64_t ng = n / G;
     const int nsub = (int)(G / 128);
-    int64_t M = 0, Mq = 0, Ms = 0;
+    int64_t M = 0, Mq = 0, Ms = 0, Mob = 0;
     const int64_t gu_ld = rows_pitch(GU, 2 * n, &M);
     const int64_t q_ld = rows_pitch(Q, n, &Mq);
     const int64_t s_ld = rows_pitch(S, ng, &Ms);
-    if (gu_ld < 0 || q_ld < 0 || s_ld < 0 || M <= 0 || Mq < M || Ms < M) return RAD_E_STRIDE;
+    const int64_t ob_ld = OB ? rows_pitch(OB, n, &Mob) : 0;
+    if (gu_ld < 0 || q_ld < 0 || s_ld < 0 || ob_ld < 0 || M <= 0 || Mq < M || Ms < M ||
+        (OB && Mob < M)) return RAD_E_STRIDE;
 
     const auto* gup = reinterpret_cast<const uint16_t*>(GU->data);
     auto* qp = reinterpret_cast<int8_t*>(Q->data);
     auto* sp = reinterpret_cast<float*>(S->data);
+    auto* obp = OB ? reinterpret_cast<uint16_t*>(OB->data) : nullptr;
     constexpr int kWg = 128;
     const size_t nwg = (size_t)M * (size_t)ng;
     try {
@@ -698,12 +747,20 @@ extern "C" int xpu_rad_gated_had_quant_i8g(const RadArgs* a, RadStream stream) {
                 float mx = 0.0f;
                 for (int sub = 0; sub < nsub; ++sub) {
                     const int c = k0 + sub * 128 + tid;
-                    const float gv = bf2f(gup[(int64_t)m * gu_ld + c]);
-                    const float uv = bf2f(gup[(int64_t)m * gu_ld + n + c]);
-                    const float ga = (act_mode == 1) ? act_gelu_tanh(gv)
-                                     : (act_mode == 2 ? act_gelu(gv) : act_silu(gv));
+                    float gv = bf2f(gup[(int64_t)m * gu_ld + c]);
+                    float uv = bf2f(gup[(int64_t)m * gu_ld + n + c]);
+                    if (gcap > 0.0f) gv = sycl::fmin(gv, gcap);
+                    if (ucap > 0.0f) uv = sycl::fmin(sycl::fmax(uv, -ucap), ucap);
+                    float prod = 0.0f;
+                    if (act_mode == 0) prod = act_silu(gv) * uv;
+                    else if (act_mode == 1) prod = act_sigmoid(gv) * uv;
+                    else if (act_mode == 2) prod = act_silu(gv) * (uv + 1.0f);
+                    else if (act_mode == 3) prod = act_gelu_tanh(gv) * uv;
+                    else prod = act_gelu(gv) * uv;
+                    const uint16_t pb = f2bf(prod);
+                    if (obp) obp[(int64_t)m * ob_ld + c] = pb;
                     float* sb = &sBuf[sub * 128];
-                    sb[tid] = bf2f(f2bf(bf2f(f2bf(ga)) * uv));
+                    sb[tid] = bf2f(pb);
                     fwht128_slm(sb, tid, it.get_group());
                     const float av = sycl::fabs(sb[tid]);
                     if (av > mx) mx = av;
@@ -714,8 +771,8 @@ extern "C" int xpu_rad_gated_had_quant_i8g(const RadArgs* a, RadStream stream) {
                     if (tid < s && sMax[tid + s] > sMax[tid]) sMax[tid] = sMax[tid + s];
                     sycl::group_barrier(it.get_group());
                 }
-                const float sc = sMax[0] > 0.0f ? (sMax[0] / 127.0f) : 0.0f;
-                const float inv = sc > 0.0f ? (1.0f / sc) : 0.0f;
+                const float sc = sMax[0] > 0.0f ? (sMax[0] / 127.0f) : 1.0f;
+                const float inv = sMax[0] > 0.0f ? (1.0f / sc) : 0.0f;
                 if (tid == 0) sp[(int64_t)m * s_ld + g] = sc;
                 for (int sub = 0; sub < nsub; ++sub) {
                     const float qv = sycl::rint(sBuf[sub * 128 + tid] * inv);
@@ -1282,6 +1339,7 @@ static int launch_gdn_recurrent(
                         sycl::group_barrier(it.get_group());
                     }
                     const float qinv = sycl::rsqrt(sRed[0] + l2eps) * scale;
+                    sycl::group_barrier(it.get_group());
                     sRed[tid] = kraw * kraw;
                     sycl::group_barrier(it.get_group());
                     for (int st = kWg >> 1; st > 0; st >>= 1) {
