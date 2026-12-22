@@ -76,6 +76,7 @@ jobs:
             gawk \
             git \
             gnupg \
+            gpgv \
             libavcodec-dev \
             libavformat-dev \
             libavutil-dev \
@@ -212,6 +213,7 @@ jobs:
             gawk \
             git \
             gnupg \
+            gpgv \
             libavcodec-dev \
             libavformat-dev \
             libavutil-dev \
