@@ -146,6 +146,7 @@ uint32_t st_dtype(const std::string& s) {
     if (s == "I8")   return RAD_I8;
     if (s == "U8")   return RAD_U8;
     if (s == "I16")  return RAD_I16;
+    if (s == "U16")  return RAD_U16;
     if (s == "I32")  return RAD_I32;
     if (s == "I64")  return RAD_I64;
     if (s == "U32")  return RAD_U32;

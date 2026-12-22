@@ -781,6 +781,7 @@ __device__ __forceinline__ float ld_scale_dt(const void* p, int64_t idx, uint32_
     if (dt == RAD_F32)  return reinterpret_cast<const float*>(p)[idx];
     if (dt == RAD_BF16) return bf16_to_f32(reinterpret_cast<const uint16_t*>(p)[idx]);
     if (dt == RAD_F16)  return f16_to_f32(reinterpret_cast<const uint16_t*>(p)[idx]);
+    if (dt == RAD_E8M0 || dt == RAD_U8) return ue8m0_to_f32(reinterpret_cast<const uint8_t*>(p)[idx]);
     return 1.0f;
 }
 
@@ -788,7 +789,7 @@ template <int MT>
 __global__ __launch_bounds__(128) void gemm_fp8_decode_kernel(
     const uint8_t* __restrict__ A, const float* __restrict__ AS, const uint8_t* __restrict__ B,
     const void* __restrict__ BS, uint32_t bs_dt, int bs_rblk, uint16_t* __restrict__ Y,
-    int M, int N, int K, int G, int a_ld, int b_ld, int y_ld, int as_ld, int bs_ld) {
+    int M, int N, int K, int G, int a_grp, int a_ld, int b_ld, int y_ld, int as_ld, int bs_ld) {
     constexpr int kKL = 8;
     constexpr int kRowsBlk = 16;
 
@@ -831,10 +832,11 @@ __global__ __launch_bounds__(128) void gemm_fp8_decode_kernel(
         for (int m = 0; m < MT; ++m) sub[m] = xor_sum<kKL>(sub[m]);
         if (kl == 0) {
             const float sb = BS ? ld_scale_dt(BS, (int64_t)bs_row * bs_ld + g, bs_dt) : 1.0f;
+            const int ag = (g * G) / a_grp;
 #pragma unroll
             for (int m = 0; m < MT; ++m) {
                 if (m < M) {
-                    const float sa = AS ? AS[(size_t)m * as_ld + g] : 1.0f;
+                    const float sa = AS ? AS[(size_t)m * as_ld + ag] : 1.0f;
                     acc[m] += (sub[m] * sa) * sb;
                 }
             }
@@ -852,7 +854,7 @@ __global__ __launch_bounds__(128) void gemm_fp8_decode_kernel(
 __global__ __launch_bounds__(256) void gemm_fp8_tile32_kernel(
     const uint8_t* __restrict__ A, const float* __restrict__ AS, const uint8_t* __restrict__ B,
     const void* __restrict__ BS, uint32_t bs_dt, int bs_rblk, uint16_t* __restrict__ Y,
-    int M, int N, int K, int G, int a_ld, int b_ld, int y_ld, int as_ld, int bs_ld) {
+    int M, int N, int K, int G, int a_grp, int a_ld, int b_ld, int y_ld, int as_ld, int bs_ld) {
     /* 32x32 output tile, 16x16 threads (2x2 outputs/thread), KS=32 staged in smem as float. */
     __shared__ float sA[32][33];
     __shared__ float sB[32][33];
@@ -885,10 +887,11 @@ __global__ __launch_bounds__(256) void gemm_fp8_tile32_kernel(
             }
             __syncthreads();
         }
+        const int ag = (g * G) / a_grp;
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
             const int gm = m0 + ty * 2 + i;
-            const float sa = (gm < M && AS) ? AS[(size_t)gm * as_ld + g] : 1.0f;
+            const float sa = (gm < M && AS) ? AS[(size_t)gm * as_ld + ag] : 1.0f;
 #pragma unroll
             for (int j = 0; j < 2; ++j) {
                 const int gn = n0 + tx * 2 + j;
@@ -980,9 +983,14 @@ extern "C" int cu_rad_gemm_fp8a8(const RadArgs* a, RadStream stream) {
         return RAD_E_DTYPE;
     if (AS->data && AS->dtype != RAD_F32) return RAD_E_DTYPE;
 
-    const int64_t G = cu_geti_or(a, "group", 128);
+    int64_t G = cu_geti_or(a, "group", 128);
     const int64_t K = cu_geti_or(a, "K", B->rank >= 2 ? B->shape[B->rank - 1] : 0);
     const int64_t N = cu_geti_or(a, "N", B->rank >= 2 ? B->shape[B->rank - 2] : 0);
+    if (BS->data && (BS->dtype == RAD_E8M0 || BS->dtype == RAD_U8)) {
+        const int64_t bs_cols = BS->rank >= 2 ? BS->shape[BS->rank - 1] : 0;
+        if (bs_cols > 0 && K > 0 && (K % bs_cols) == 0) G = K / bs_cols;
+        else G = 32;
+    }
     if (G <= 0 || K <= 0 || N <= 0 || (K % G) != 0 || (G % 32) != 0) return RAD_E_SHAPE;
     const int64_t M = cu_numel(Y) / N;
     if (M <= 0 || cu_numel(A) < M * K || cu_numel(B) < N * K) return RAD_E_SHAPE;
@@ -992,12 +1000,19 @@ extern "C" int cu_rad_gemm_fp8a8(const RadArgs* a, RadStream stream) {
     if (!cu_row_pitch(A, K, M, &a_ld) || !cu_row_pitch(B, K, N, &b_ld) ||
         !cu_row_pitch(Y, N, M, &y_ld))
         return RAD_E_STRIDE;
-    if (AS->data && !cu_row_pitch(AS, ng, M, &as_ld)) return RAD_E_STRIDE;
+    int64_t a_grp = G;
+    if (AS->data) {
+        const int64_t as_cols = AS->rank >= 2 ? AS->shape[AS->rank - 1] : (cu_numel(AS) / M);
+        if (as_cols <= 0 || (K % as_cols) != 0) return RAD_E_SHAPE;
+        a_grp = K / as_cols;
+        if (!cu_row_pitch(AS, as_cols, M, &as_ld)) return RAD_E_STRIDE;
+    }
 
     int bs_rblk = 1;
     uint32_t bs_dt = BS->data ? BS->dtype : RAD_F32;
     if (BS->data) {
-        if (bs_dt != RAD_F32 && bs_dt != RAD_BF16 && bs_dt != RAD_F16) return RAD_E_DTYPE;
+        if (bs_dt != RAD_F32 && bs_dt != RAD_BF16 && bs_dt != RAD_F16 &&
+            bs_dt != RAD_E8M0 && bs_dt != RAD_U8) return RAD_E_DTYPE;
         const int64_t bs_rows = BS->rank >= 2 ? BS->shape[BS->rank - 2] : (cu_numel(BS) / ng);
         if (bs_rows <= 0) return RAD_E_SHAPE;
         bs_rblk = (int)((N + bs_rows - 1) / bs_rows);
@@ -1005,12 +1020,14 @@ extern "C" int cu_rad_gemm_fp8a8(const RadArgs* a, RadStream stream) {
         if (!cu_row_pitch(BS, ng, bs_rows, &bs_ld)) return RAD_E_STRIDE;
     }
 
+    const bool tc_fp8_ok = (G == 128) && (a_grp == 128) &&
+                           (bs_dt == RAD_F32 || bs_dt == RAD_BF16 || bs_dt == RAD_F16);
     cudaStream_t cs = (cudaStream_t)stream;
     const int cc = device_cc();
 #ifdef CU_HAVE_SM120A
     /* sm_120a cubins are architecture-locked to exact sm_120; newer/unlisted sm_121+/sm_130+
      * fall cleanly through to PTX-JITtable cu_ada_tc below. */
-    if (cc == 120 &&
+    if (tc_fp8_ok && cc == 120 &&
         cu_bw_launch_gemm_fp8a8(cs, (const uint8_t*)A->data, (const float*)AS->data,
                                 (const uint8_t*)B->data, BS->data, bs_dt, bs_rblk,
                                 (uint16_t*)Y->data, (int)M, (int)N, (int)K, (int)G,
@@ -1019,7 +1036,7 @@ extern "C" int cu_rad_gemm_fp8a8(const RadArgs* a, RadStream stream) {
     }
 #endif
 #ifdef CU_HAVE_SM89
-    if (cc >= 89 &&
+    if (tc_fp8_ok && cc >= 89 &&
         cu_ada_launch_gemm_fp8a8(cs, (const uint8_t*)A->data, (const float*)AS->data,
                                  (const uint8_t*)B->data, BS->data, bs_dt, bs_rblk,
                                  (uint16_t*)Y->data, (int)M, (int)N, (int)K, (int)G,
@@ -1028,7 +1045,7 @@ extern "C" int cu_rad_gemm_fp8a8(const RadArgs* a, RadStream stream) {
     }
 #endif
 #ifdef CU_HAVE_SM80
-    if (cc >= 80 &&
+    if (tc_fp8_ok && cc >= 80 &&
         cu_amp_launch_gemm_fp8a8(cs, (const uint8_t*)A->data, (const float*)AS->data,
                                  (const uint8_t*)B->data, BS->data, bs_dt, bs_rblk,
                                  (uint16_t*)Y->data, (int)M, (int)N, (int)K, (int)G,
@@ -1042,29 +1059,29 @@ extern "C" int cu_rad_gemm_fp8a8(const RadArgs* a, RadStream stream) {
             gemm_fp8_decode_kernel<1><<<grid, 128, 0, cs>>>(
                 (const uint8_t*)A->data, (const float*)AS->data, (const uint8_t*)B->data,
                 BS->data, bs_dt, bs_rblk, (uint16_t*)Y->data, (int)M, (int)N, (int)K, (int)G,
-                (int)a_ld, (int)b_ld, (int)y_ld, (int)as_ld, (int)bs_ld);
+                (int)a_grp, (int)a_ld, (int)b_ld, (int)y_ld, (int)as_ld, (int)bs_ld);
         else if (M <= 4)
             gemm_fp8_decode_kernel<4><<<grid, 128, 0, cs>>>(
                 (const uint8_t*)A->data, (const float*)AS->data, (const uint8_t*)B->data,
                 BS->data, bs_dt, bs_rblk, (uint16_t*)Y->data, (int)M, (int)N, (int)K, (int)G,
-                (int)a_ld, (int)b_ld, (int)y_ld, (int)as_ld, (int)bs_ld);
+                (int)a_grp, (int)a_ld, (int)b_ld, (int)y_ld, (int)as_ld, (int)bs_ld);
         else if (M <= 8)
             gemm_fp8_decode_kernel<8><<<grid, 128, 0, cs>>>(
                 (const uint8_t*)A->data, (const float*)AS->data, (const uint8_t*)B->data,
                 BS->data, bs_dt, bs_rblk, (uint16_t*)Y->data, (int)M, (int)N, (int)K, (int)G,
-                (int)a_ld, (int)b_ld, (int)y_ld, (int)as_ld, (int)bs_ld);
+                (int)a_grp, (int)a_ld, (int)b_ld, (int)y_ld, (int)as_ld, (int)bs_ld);
         else
             gemm_fp8_decode_kernel<16><<<grid, 128, 0, cs>>>(
                 (const uint8_t*)A->data, (const float*)AS->data, (const uint8_t*)B->data,
                 BS->data, bs_dt, bs_rblk, (uint16_t*)Y->data, (int)M, (int)N, (int)K, (int)G,
-                (int)a_ld, (int)b_ld, (int)y_ld, (int)as_ld, (int)bs_ld);
+                (int)a_grp, (int)a_ld, (int)b_ld, (int)y_ld, (int)as_ld, (int)bs_ld);
     } else {
         const dim3 grid((unsigned)((N + 31) / 32), (unsigned)((M + 31) / 32));
         const dim3 blk(16, 16);
         gemm_fp8_tile32_kernel<<<grid, blk, 0, cs>>>(
             (const uint8_t*)A->data, (const float*)AS->data, (const uint8_t*)B->data,
             BS->data, bs_dt, bs_rblk, (uint16_t*)Y->data, (int)M, (int)N, (int)K, (int)G,
-            (int)a_ld, (int)b_ld, (int)y_ld, (int)as_ld, (int)bs_ld);
+            (int)a_grp, (int)a_ld, (int)b_ld, (int)y_ld, (int)as_ld, (int)bs_ld);
     }
     return cudaGetLastError() == cudaSuccess ? RAD_OK : RAD_E_DEVICE;
 }

@@ -52,6 +52,7 @@ __device__ __forceinline__ float u_ld_scale_dt(const void* p, int64_t idx, uint3
     if (dt == RAD_F32)  return reinterpret_cast<const float*>(p)[idx];
     if (dt == RAD_BF16) return gen_bf2f(reinterpret_cast<const uint16_t*>(p)[idx]);
     if (dt == RAD_F16)  return gen_h_bits_to_f(reinterpret_cast<const uint16_t*>(p)[idx]);
+    if (dt == RAD_E8M0 || dt == RAD_U8) return u_ue8m0_to_f32(reinterpret_cast<const uint8_t*>(p)[idx]);
     return 1.0f;
 }
 
@@ -1172,9 +1173,14 @@ static int launch_gen_gemm_nt_q(const RadArgs* a, RadStream stream, int mode) {
     if (Y->dtype != RAD_BF16) return GEN_NO(RAD_E_DTYPE);
     if (AS && AS->dtype != RAD_F32) return GEN_NO(RAD_E_DTYPE);
 
-    const int64_t G = gen_geti_or(a, "group", mode == GQ_MXFP4 ? 32 : 128);
+    int64_t G = gen_geti_or(a, "group", mode == GQ_MXFP4 ? 32 : 128);
     const int64_t K = gen_geti_or(a, "K", B->rank >= 2 ? B->shape[B->rank - 1] : 0);
     const int64_t N = gen_geti_or(a, "N", B->rank >= 2 ? B->shape[B->rank - 2] : 0);
+    if (mode == GQ_FP8A8 && BS && (BS->dtype == RAD_E8M0 || BS->dtype == RAD_U8)) {
+        const int64_t bs_cols = BS->rank >= 2 ? BS->shape[BS->rank - 1] : 0;
+        if (bs_cols > 0 && K > 0 && (K % bs_cols) == 0) G = K / bs_cols;
+        else G = 32;
+    }
     if (G <= 0 || K <= 0 || N <= 0 || (K % G) != 0) return GEN_NO(RAD_E_SHAPE);
 
     long long M = 0;
@@ -1382,8 +1388,13 @@ static int launch_gen_moe_gemm_q(const RadArgs* a, RadStream stream, int mode) {
     const int64_t parts    = gen_geti_or(a, "parts", 1);
     const int64_t n_expert = gen_geti_or(a, "n_expert", 0);
     const int64_t top_k    = gen_geti_or(a, "top_k", 1);
-    const int64_t w_grp    = gen_geti_or(a, "group", mode == GQ_MXFP4 ? 32 : 128);
-    const int64_t a_grp    = gen_geti_or(a, "a_group", w_grp);
+    int64_t w_grp    = gen_geti_or(a, "group", mode == GQ_MXFP4 ? 32 : 128);
+    int64_t a_grp    = gen_geti_or(a, "a_group", w_grp);
+    if (mode == GQ_FP8A8 && WS0 && (WS0->dtype == RAD_E8M0 || WS0->dtype == RAD_U8)) {
+        const int64_t ws_cols = WS0->rank >= 3 ? WS0->shape[2] : 0;
+        if (ws_cols > 0 && K0 > 0 && (K0 % ws_cols) == 0) w_grp = K0 / ws_cols;
+        else w_grp = 32;
+    }
     if (N0 <= 0 || K0 <= 0 || N1 <= 0 || K1 <= 0 || parts <= 0 || n_expert <= 0 || top_k <= 0 ||
         w_grp <= 0 || a_grp <= 0 || (K0 % w_grp) != 0 || (K1 % w_grp) != 0)
         return GEN_NO(RAD_E_SHAPE);
@@ -1393,6 +1404,10 @@ static int launch_gen_moe_gemm_q(const RadArgs* a, RadStream stream, int mode) {
     long long T = 0, AR = 0, Mas = 0;
     const long long y_ld  = gen_rows_pitch(Y, N, &T);
     const long long a_ld  = gen_rows_pitch(A, K, &AR);
+    if (AS && AR > 0) {
+        const int64_t as_cols = AS->rank >= 2 ? AS->shape[AS->rank - 1] : (gen_numel(AS) / AR);
+        if (as_cols > 0 && (K % as_cols) == 0) a_grp = K / as_cols;
+    }
     const long long as_ld = AS ? gen_rows_pitch(AS, K / a_grp, &Mas) : (K / a_grp);
     if (y_ld < 0 || a_ld < 0 || as_ld < 0 || T <= 0 || AR <= 0) return GEN_NO(RAD_E_STRIDE);
 

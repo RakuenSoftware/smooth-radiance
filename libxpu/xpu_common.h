@@ -135,7 +135,7 @@ inline float ld_scale_any(const void* p, int64_t idx, uint32_t dt) {
     if (dt == RAD_F32)  return reinterpret_cast<const float*>(p)[idx];
     if (dt == RAD_BF16) return bf2f(reinterpret_cast<const uint16_t*>(p)[idx]);
     if (dt == RAD_F16)  return h2f(reinterpret_cast<const uint16_t*>(p)[idx]);
-    if (dt == RAD_U8 || dt == RAD_I8) return e8m0_to_f(reinterpret_cast<const uint8_t*>(p)[idx]);
+    if (dt == RAD_U8 || dt == RAD_I8 || dt == RAD_E8M0) return e8m0_to_f(reinterpret_cast<const uint8_t*>(p)[idx]);
     return reinterpret_cast<const float*>(p)[idx];
 }
 
