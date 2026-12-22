@@ -32,7 +32,8 @@ set(_xpu_sycl_srcs
   xpu_elem.cpp
   xpu_quant_moe_gdn.cpp
   xpu_ggml.cpp
-  xpu_sample.cpp)
+  xpu_sample.cpp
+  xpu_xmx.cpp)
 
 set(_xpu_libs "")
 if(RAD_XPU_MKL_FOUND)
@@ -63,4 +64,6 @@ endif()
 if(RAD_XPU_ONEDNN_FOUND)
   target_compile_definitions(libxpu PRIVATE XPU_HAVE_ONEDNN=1)
   target_include_directories(libxpu SYSTEM PRIVATE ${RAD_ONEDNN_INCLUDE})
+  get_filename_component(_rad_onednn_libdir "${RAD_ONEDNN_LIB}" DIRECTORY)
+  set_property(TARGET libxpu APPEND PROPERTY INSTALL_RPATH "${_rad_onednn_libdir}")
 endif()

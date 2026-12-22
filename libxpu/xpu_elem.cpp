@@ -10,6 +10,7 @@
 #include "xpu_common.h"
 #include "xpu_plugin.h"
 #include "xpu_vllm_infra.h"
+#include "rad_yarn.h"
 
 #include <algorithm>
 #include <cmath>
@@ -1612,6 +1613,173 @@ extern "C" int xpu_rad_kv_store_fp8(const RadArgs* a, RadStream stream) {
             const int64_t base = blk * kv_sb + h * kv_sh + off * kv_so;
             kvp[base + d] = f_to_e4m3(bf2f(kp[(int64_t)t * k_ld + idx]) * inv_ks);
             kvp[base + head_dim + d] = f_to_e4m3(bf2f(vp[(int64_t)t * v_ld + idx]) * inv_vs);
+        });
+        return RAD_OK;
+    } catch (...) {
+        return RAD_E_DEVICE;
+    }
+}
+
+/* ================================================================== gather_rows & scatter_rows */
+namespace {
+
+int launch_gather_scatter(const RadArgs* a, RadStream stream, bool scatter) {
+    auto* q = stream_queue(stream);
+    if (!q || !a || !a->t || a->n_t < 3) return RAD_E_INVAL;
+    const RadTensor* packed = scatter ? opt(a, 0) : opt(a, 2);
+    const RadTensor* idx    = opt(a, 1);
+    const RadTensor* pool   = scatter ? opt(a, 2) : opt(a, 0);
+    if (!packed || !idx || !pool) return RAD_E_INVAL;
+    if (packed->dtype != pool->dtype) return RAD_E_DTYPE;
+    if (idx->dtype != RAD_I32 && idx->dtype != RAD_I64) return RAD_E_DTYPE;
+
+    const int64_t n = geti_or(a, "n", packed->rank >= 1 ? packed->shape[packed->rank - 1] : 0);
+    if (n <= 0) return RAD_E_SHAPE;
+    int64_t M = 0, pool_rows = 0;
+    const int64_t p_ld = rows_pitch(packed, n, &M);
+    const int64_t q_ld = rows_pitch(pool, n, &pool_rows);
+    if (p_ld < 0 || q_ld < 0 || M <= 0 || pool_rows <= 0 || numel(idx) < M) return RAD_E_STRIDE;
+
+    const size_t eb = (packed->dtype == RAD_F32 || packed->dtype == RAD_I32 || packed->dtype == RAD_U32) ? 4
+                    : (packed->dtype == RAD_BF16 || packed->dtype == RAD_F16 || packed->dtype == RAD_I16) ? 2
+                    : (packed->dtype == RAD_U8 || packed->dtype == RAD_I8 || packed->dtype == RAD_F8E4M3) ? 1 : 0;
+    if (eb == 0) return RAD_E_DTYPE;
+
+    const int64_t row_bytes = n * (int64_t)eb;
+    const int64_t p_bstride = p_ld * (int64_t)eb;
+    const int64_t q_bstride = q_ld * (int64_t)eb;
+    const bool idx64 = (idx->dtype == RAD_I64);
+    const void* idxp = idx->data;
+    auto* packed_b = reinterpret_cast<uint8_t*>(packed->data);
+    auto* pool_b   = reinterpret_cast<uint8_t*>(pool->data);
+
+    try {
+        const bool vec16 = (row_bytes % 16 == 0) && (p_bstride % 16 == 0) && (q_bstride % 16 == 0) &&
+                           is_aligned16(packed_b) && is_aligned16(pool_b);
+        if (vec16) {
+            const int64_t nv = row_bytes / 16;
+            const int64_t pv_ld = p_bstride / 16;
+            const int64_t qv_ld = q_bstride / 16;
+            const int64_t total = M * nv;
+            auto* pv = reinterpret_cast<vec_n_t<uint32_t, 4>*>(packed_b);
+            auto* qv = reinterpret_cast<vec_n_t<uint32_t, 4>*>(pool_b);
+            constexpr size_t kWg = 256;
+            const size_t global = (size_t)((total + (int64_t)kWg - 1) / (int64_t)kWg) * kWg;
+            sycl_submit_1d(*q, global, kWg, [=](sycl::nd_item<1> it) {
+                const int64_t gid = (int64_t)it.get_global_linear_id();
+                if (gid >= total) return;
+                const int64_t m = gid / nv;
+                const int64_t c = gid - m * nv;
+                const int64_t r = idx64 ? reinterpret_cast<const int64_t*>(idxp)[m]
+                                        : (int64_t)reinterpret_cast<const int32_t*>(idxp)[m];
+                if (r < 0 || r >= pool_rows) {
+                    if (!scatter) {
+                        vec_n_t<uint32_t, 4> z{};
+                        pv[m * pv_ld + c] = z;
+                    }
+                    return;
+                }
+                if (scatter) qv[r * qv_ld + c] = pv[m * pv_ld + c];
+                else         pv[m * pv_ld + c] = qv[r * qv_ld + c];
+            });
+            return RAD_OK;
+        }
+        const int64_t total = M * row_bytes;
+        constexpr size_t kWg = 256;
+        const size_t global = (size_t)((total + (int64_t)kWg - 1) / (int64_t)kWg) * kWg;
+        sycl_submit_1d(*q, global, kWg, [=](sycl::nd_item<1> it) {
+            const int64_t gid = (int64_t)it.get_global_linear_id();
+            if (gid >= total) return;
+            const int64_t m = gid / row_bytes;
+            const int64_t b = gid - m * row_bytes;
+            const int64_t r = idx64 ? reinterpret_cast<const int64_t*>(idxp)[m]
+                                    : (int64_t)reinterpret_cast<const int32_t*>(idxp)[m];
+            if (r < 0 || r >= pool_rows) {
+                if (!scatter) packed_b[m * p_bstride + b] = 0;
+                return;
+            }
+            if (scatter) pool_b[r * q_bstride + b] = packed_b[m * p_bstride + b];
+            else         packed_b[m * p_bstride + b] = pool_b[r * q_bstride + b];
+        });
+        return RAD_OK;
+    } catch (...) {
+        return RAD_E_DEVICE;
+    }
+}
+
+}  // namespace
+
+extern "C" int xpu_rad_gather_rows(const RadArgs* a, RadStream stream) {
+    return launch_gather_scatter(a, stream, false);
+}
+
+extern "C" int xpu_rad_scatter_rows(const RadArgs* a, RadStream stream) {
+    return launch_gather_scatter(a, stream, true);
+}
+
+/* ================================================================== rope_table */
+extern "C" int xpu_rad_rope_table(const RadArgs* a, RadStream stream) {
+    auto* q = stream_queue(stream);
+    if (!q || !a || !a->t || a->n_t < 2) return RAD_E_INVAL;
+    const RadTensor *pos = opt(a, 0), *cs = opt(a, 1);
+    if (!pos || !cs) return RAD_E_INVAL;
+    if (cs->dtype != RAD_F32 && cs->dtype != RAD_BF16 && cs->dtype != RAD_F16) return RAD_E_DTYPE;
+    if (pos->dtype != RAD_I32 && pos->dtype != RAD_U32 && pos->dtype != RAD_I64) return RAD_E_DTYPE;
+
+    const int64_t rot      = geti_or(a, "rot", 0);
+    const int64_t head_dim = geti_or(a, "head_dim", 0);
+    const float   theta    = (float)getf_or(a, "theta", 10000.0);
+    const float   rscale   = (float)getf_or(a, "scale", 1.0);
+    if (rot < 2 || (rot & 1)) return RAD_E_SHAPE;
+    const char* ladder = gets(a, "ladder");
+    int64_t den = rot;
+    if (ladder && std::strcmp(ladder, "head_dim") == 0) {
+        if (head_dim <= 0) return RAD_E_SHAPE;
+        den = head_dim;
+    }
+    const int64_t M = numel(pos);
+    if (M <= 0 || numel(cs) % rot != 0) return RAD_E_SHAPE;
+    const int64_t rows = numel(cs) / rot;
+    const int64_t half = rot / 2;
+
+    const RadYarn yarn = rad_yarn_args(a);
+    if (!rad_yarn_valid(yarn) || (yarn.factor != 0.0f && rscale != 1.0f)) return RAD_E_INVAL;
+    const float y_factor = yarn.factor;
+    const float y_low    = yarn.low;
+    const float y_high   = yarn.high;
+    const float y_mag    = yarn.magnitude;
+    const float div      = rscale != 0.0f ? rscale : 1.0f;
+    const float neg_log2_theta_inv_den = -std::log2f(theta) / (float)den;
+
+    const uint32_t pdt = pos->dtype, cdt = cs->dtype;
+    const void* posp = pos->data;
+    void* csp = cs->data;
+    const int64_t total = M * half;
+    constexpr size_t kWg = 128;
+    const size_t global = (size_t)((total + (int64_t)kWg - 1) / (int64_t)kWg) * kWg;
+    try {
+        sycl_submit_1d(*q, global, kWg, [=](sycl::nd_item<1> it) {
+            const int64_t gid = (int64_t)it.get_global_linear_id();
+            if (gid >= total) return;
+            const int64_t m = gid / half;
+            const int64_t i = gid - m * half;
+            const int64_t pp = (pdt == RAD_I64) ? reinterpret_cast<const int64_t*>(posp)[m]
+                             : (pdt == RAD_U32) ? (int64_t)reinterpret_cast<const uint32_t*>(posp)[m]
+                                                : (int64_t)reinterpret_cast<const int32_t*>(posp)[m];
+            if (pp < 0 || pp >= rows) return;
+            const float p = (float)pp / div;
+            float inv = sycl::exp2((float)(2 * i) * neg_log2_theta_inv_den);
+            if (y_factor != 0.0f) {
+                const float width = (y_high == y_low) ? 0.001f : (y_high - y_low);
+                const float ramp = sycl::fmin(1.0f, sycl::fmax(0.0f, ((float)i - y_low) / width));
+                const float mask = 1.0f - ramp;
+                inv = (inv / y_factor) * (1.0f - mask) + inv * mask;
+            }
+            const float ang = p * inv;
+            float c = 0.0f;
+            const float s = sycl::sincos(ang, &c);
+            st_any(csp, pp * rot + i,        c * y_mag, cdt);
+            st_any(csp, pp * rot + half + i, s * y_mag, cdt);
         });
         return RAD_OK;
     } catch (...) {

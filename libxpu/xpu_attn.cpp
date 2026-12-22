@@ -15,6 +15,23 @@
 #include <cstdint>
 #include <mutex>
 
+extern "C" {
+int xpu_launch_attn_paged_xmx_bf16(
+    sycl::queue& q, const uint16_t* Q, const uint16_t* KV,
+    const int32_t* block_table, const int32_t* seq_used, uint16_t* O,
+    int qrows, int qh, int gqa, int hd, int bs, int causal, int window,
+    float scale, int n_seq, int q_len, int64_t jcap,
+    int64_t q_rs, int64_t q_hs, int64_t o_rs, int64_t o_hs,
+    int64_t bt_rs, int64_t bt_cs, int64_t kv_bs, int64_t kv_hs, int64_t kv_ts);
+int xpu_launch_attn_dense_xmx_bf16(
+    sycl::queue& q, const uint16_t* Q, const uint16_t* K, const uint16_t* V, uint16_t* O,
+    int B, int q_len, int kv_len, int qh, int gqa, int hd, int causal, float scale,
+    int64_t q_bs, int64_t q_rs, int64_t q_hs,
+    int64_t k_bs, int64_t k_rs, int64_t k_hs,
+    int64_t v_bs, int64_t v_rs, int64_t v_hs,
+    int64_t o_bs, int64_t o_rs, int64_t o_hs);
+}
+
 namespace {
 
 using namespace xpu;
@@ -327,8 +344,19 @@ int launch_attn_paged(sycl::queue& q, const uint16_t* Q, const void* KV,
                       int causal, int window, float scale, int n_seq, int q_len, int64_t jcap,
                       int64_t q_rs, int64_t q_hs, int64_t o_rs, int64_t o_hs,
                       int64_t bt_rs, int64_t bt_cs, int64_t kv_bs, int64_t kv_hs, int64_t kv_ts) {
-    /* Engage Split-KV decode when batch*heads cannot saturate all Xe cores and context is deep. */
+    /* Engage XMX FlashAttention-2 prefill on Arc / PVC / Xe2 / Xe3 hardware. */
     const auto& caps = dev_caps(q);
+    if constexpr (FORM == XKV_BF16) {
+        if (caps.has_xmx && !cu_seqlens && q_len >= 16 && (hd % 16 == 0) && hd <= 256) {
+            const int rc = xpu_launch_attn_paged_xmx_bf16(
+                q, Q, reinterpret_cast<const uint16_t*>(KV), block_table, seq_used, O,
+                qrows, qh, gqa, hd, bs, causal, window, scale, n_seq, q_len, jcap,
+                q_rs, q_hs, o_rs, o_hs, bt_rs, bt_cs, kv_bs, kv_hs, kv_ts);
+            if (rc == RAD_OK) return RAD_OK;
+        }
+    }
+
+    /* Engage Split-KV decode when batch*heads cannot saturate all Xe cores and context is deep. */
     const int64_t base_wgs = (int64_t)qrows * qh;
     if (qrows <= 8 && jcap >= 512 && base_wgs < (int64_t)caps.eu_count * 2) {
         int splits = std::min<int>(16, std::max<int>(2, (int)((int64_t)caps.eu_count * 2 / std::max<int64_t>(1, base_wgs))));
@@ -595,6 +623,14 @@ extern "C" int xpu_rad_attn_dense_bf16(const RadArgs* a, RadStream stream) {
     const auto* vp = reinterpret_cast<const uint16_t*>(V->data);
     const auto* cup = CU ? reinterpret_cast<const int32_t*>(CU->data) : nullptr;
     auto* op = reinterpret_cast<uint16_t*>(O->data);
+
+    /* Engage XMX FlashAttention-2 prefill on Arc / PVC / Xe2 / Xe3 hardware. */
+    if (!cup && window == 0 && dev_caps(*q).has_xmx && qrows >= 16 && (hd % 16 == 0) && hd <= 256) {
+        const int rc = xpu_launch_attn_dense_xmx_bf16(
+            *q, qp, kp, vp, op, 1, (int)qrows, (int)qrows, (int)qh, (int)gqa, (int)hd,
+            (int)causal, scale, 0, q_rs, q_hs, 0, k_rs, k_hs, 0, v_rs, v_hs, 0, o_rs, o_hs);
+        if (rc == RAD_OK) return RAD_OK;
+    }
 
     /* Register-only online softmax with hardware group reduction (0 SLM, 1 barrier per KV token). */
     constexpr int kWg = 64;

@@ -117,4 +117,4 @@ endif
 # Plugin .so files resolve host-ABI symbols back to the radiance binary at dlopen,
 # and ROCm/CUDA/oneAPI libraries may come from vendor packages or local toolkit installs.
 override_dh_shlibdeps:
-	dh_shlibdeps -l$(ROCM_PATH)/lib:$(CUDA_PATH)/lib64:$(ONEAPI_PATH)/compiler/latest/lib:$(ONEAPI_PATH)/mkl/latest/lib:/opt/radiance/lib --dpkg-shlibdeps-params=--ignore-missing-info
+	dh_shlibdeps -l$(ROCM_PATH)/lib:$(CUDA_PATH)/lib64:$(ONEAPI_PATH)/compiler/latest/lib:$(ONEAPI_PATH)/mkl/latest/lib:$(ONEAPI_PATH)/dnnl/latest/lib:/opt/radiance/lib --dpkg-shlibdeps-params=--ignore-missing-info

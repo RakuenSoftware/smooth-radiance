@@ -10,21 +10,25 @@
 #include "xpu_common.h"
 #include "xpu_plugin.h"
 #include "xpu_vllm_infra.h"
+#include "xpu_onednn.h"
 
 #ifdef XPU_HAVE_ONEMKL
 #  include <oneapi/mkl/blas.hpp>
 #endif
 
-#ifdef XPU_HAVE_ONEDNN
-#  include <oneapi/dnnl/dnnl.hpp>
-#  include <oneapi/dnnl/dnnl_sycl.hpp>
-#  include <list>
-#  include <mutex>
-#  include <unordered_map>
-#endif
-
 #include <cstdint>
 #include <cstring>
+
+extern "C" {
+int xpu_launch_gemm_w4a16_xmx(sycl::queue& q, const uint16_t* A, uint32_t a_dt,
+                              const uint8_t* B, const uint32_t* BS, uint16_t* Y,
+                              int M, int N, int K, int G,
+                              int64_t a_ld, int64_t b_ld, int64_t bs_ld, int64_t y_ld);
+int xpu_launch_gemm_w4a8_xmx(sycl::queue& q, const int8_t* A, const float* AS, int a_grp,
+                             const uint8_t* B, const uint32_t* BS, uint16_t* Y,
+                             int M, int N, int K, int G,
+                             int64_t a_ld, int64_t as_ld, int64_t b_ld, int64_t bs_ld, int64_t y_ld);
+}
 
 namespace {
 
@@ -41,108 +45,6 @@ enum XpuQMode : int {
     XQ_W4A16  = 3,
     XQ_W4A8I8 = 4,
 };
-
-#ifdef XPU_HAVE_ONEDNN
-/* Optional oneDNN primitive cache (adapted from vllm-xpu-kernels csrc/xpu/onednn/onednn_ext.h).
- * Accelerates large-M prefill BF16/F16/FP8 matmul on Xe/XMX engines with 512-entry LRU cache. */
-struct OneDnnKey {
-    int64_t M, N, K, lda, ldb, ldc;
-    int     mode;
-    bool operator==(const OneDnnKey& o) const {
-        return M == o.M && N == o.N && K == o.K && lda == o.lda && ldb == o.ldb &&
-               ldc == o.ldc && mode == o.mode;
-    }
-};
-struct OneDnnKeyHash {
-    size_t operator()(const OneDnnKey& k) const {
-        size_t h = (size_t)k.M;
-        auto mix = [&](int64_t v) { h ^= (size_t)v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2); };
-        mix(k.N); mix(k.K); mix(k.lda); mix(k.ldb); mix(k.ldc); mix(k.mode);
-        return h;
-    }
-};
-struct OneDnnEntry {
-    dnnl::matmul prim;
-    dnnl::memory m_src, m_wei, m_dst, m_scratch;
-    size_t       scratch_bytes = 0;
-};
-struct OneDnnCache {
-    static constexpr size_t kCap = 512;
-    std::mutex mu;
-    std::unique_ptr<dnnl::engine> eng;
-    void* scratch_ptr = nullptr;
-    size_t scratch_cap = 0;
-    std::list<OneDnnKey> lru;
-    std::unordered_map<OneDnnKey, std::pair<OneDnnEntry, std::list<OneDnnKey>::iterator>, OneDnnKeyHash> map;
-
-    bool try_bf16_gemm(sycl::queue& q, const void* A, int64_t lda, const void* W, int64_t ldw,
-                       void* Y, int64_t ldc, int64_t M, int64_t N, int64_t K, bool out_f32) {
-        std::lock_guard<std::mutex> lk(mu);
-        try {
-            if (!eng) {
-                eng = std::make_unique<dnnl::engine>(
-                    dnnl::sycl_interop::make_engine(q.get_device(), q.get_context()));
-            }
-            dnnl::stream strm = dnnl::sycl_interop::make_stream(*eng, q);
-            const OneDnnKey key{ M, N, K, lda, ldw, ldc, out_f32 ? 1 : 0 };
-            auto it = map.find(key);
-            if (it == map.end()) {
-                if (map.size() >= kCap) {
-                    map.erase(lru.back());
-                    lru.pop_back();
-                }
-                dnnl::memory::desc src_md({M, K}, dnnl::memory::data_type::bf16, {lda, 1});
-                dnnl::memory::desc wei_md({K, N}, dnnl::memory::data_type::bf16, {1, ldw});
-                dnnl::memory::desc dst_md(
-                    {M, N}, out_f32 ? dnnl::memory::data_type::f32 : dnnl::memory::data_type::bf16, {ldc, 1});
-                dnnl::primitive_attr attr;
-                attr.set_scratchpad_mode(dnnl::scratchpad_mode::user);
-                dnnl::matmul::primitive_desc pd(*eng, src_md, wei_md, dst_md, attr);
-                OneDnnEntry e;
-                e.prim = dnnl::matmul(pd);
-                e.m_src = dnnl::sycl_interop::make_memory(src_md, *eng, dnnl::sycl_interop::memory_kind::usm, const_cast<void*>(A));
-                e.m_wei = dnnl::sycl_interop::make_memory(wei_md, *eng, dnnl::sycl_interop::memory_kind::usm, const_cast<void*>(W));
-                e.m_dst = dnnl::sycl_interop::make_memory(dst_md, *eng, dnnl::sycl_interop::memory_kind::usm, Y);
-                e.scratch_bytes = pd.scratchpad_desc().get_size();
-                if (e.scratch_bytes > scratch_cap) {
-                    if (scratch_ptr) sycl::free(scratch_ptr, q);
-                    scratch_ptr = sycl::malloc_device(e.scratch_bytes, q);
-                    scratch_cap = scratch_ptr ? e.scratch_bytes : 0;
-                }
-                if (e.scratch_bytes > 0) {
-                    if (!scratch_ptr) return false;
-                    e.m_scratch = dnnl::sycl_interop::make_memory(
-                        pd.scratchpad_desc(), *eng, dnnl::sycl_interop::memory_kind::usm, scratch_ptr);
-                }
-                lru.push_front(key);
-                it = map.emplace(key, std::make_pair(std::move(e), lru.begin())).first;
-            } else {
-                lru.splice(lru.begin(), lru, it->second.second);
-                OneDnnEntry& e = it->second.first;
-                e.m_src.set_data_handle(const_cast<void*>(A));
-                e.m_wei.set_data_handle(const_cast<void*>(W));
-                e.m_dst.set_data_handle(Y);
-                if (e.scratch_bytes > 0) e.m_scratch.set_data_handle(scratch_ptr);
-            }
-            OneDnnEntry& e = it->second.first;
-            std::unordered_map<int, dnnl::memory> args{
-                { DNNL_ARG_SRC, e.m_src },
-                { DNNL_ARG_WEIGHTS, e.m_wei },
-                { DNNL_ARG_DST, e.m_dst },
-            };
-            if (e.scratch_bytes > 0) args[DNNL_ARG_SCRATCHPAD] = e.m_scratch;
-            e.prim.execute(strm, args);
-            return true;
-        } catch (...) {
-            return false;
-        }
-    }
-};
-OneDnnCache& onednn_cache() {
-    static OneDnnCache* c = new OneDnnCache();
-    return *c;
-}
-#endif
 
 /* ================================================================== Subgroup-Vectorized Decode GEMV
  * 1 sub-group of 16 lanes per output (m, n), 16-byte vec_n_t<uint16_t, 8> loads across K
@@ -303,6 +205,60 @@ int launch_bias_act_epilogue(sycl::queue& q, uint16_t* Y, int64_t ldc, const uin
             }
             if (res) v = bf2f(f2bf(v + bf2f(res[(int64_t)m * ldr + n])));
             Y[(int64_t)m * ldc + n] = f2bf(v);
+        });
+        return RAD_OK;
+    } catch (...) {
+        return RAD_E_DEVICE;
+    }
+}
+
+/* 16x16 SLM-tiled INT8 quantized GEMM for prefill (M >= 16) on non-XMX GPUs: reuses every
+ * loaded int8 activation & weight byte 16x in SLM across each group G. */
+int launch_gemm_nt_q_i8_tiled(sycl::queue& q, const int8_t* A, const float* AS, int a_grp,
+                              const int8_t* B, const void* BS, uint32_t bs_dt, int bs_rblk,
+                              uint16_t* Y, int M, int N, int K, int G,
+                              int64_t a_ld, int64_t as_ld, int64_t b_ld, int64_t bs_ld, int64_t y_ld) {
+    constexpr int kT = 16;
+    const size_t gm = (size_t)((M + kT - 1) / kT) * kT;
+    const size_t gn = (size_t)((N + kT - 1) / kT) * kT;
+    const int ng = K / G;
+    try {
+        q.submit([&](sycl::handler& h) {
+            sycl::local_accessor<int8_t, 2> sA(sycl::range<2>(kT, kT), h);
+            sycl::local_accessor<int8_t, 2> sB(sycl::range<2>(kT, kT), h);
+            h.parallel_for(
+                sycl::nd_range<2>(sycl::range<2>(gm, gn), sycl::range<2>(kT, kT)),
+                [=](sycl::nd_item<2> it) {
+                    const int lm = (int)it.get_local_id(0);
+                    const int ln = (int)it.get_local_id(1);
+                    const int m  = (int)it.get_group(0) * kT + lm;
+                    const int n  = (int)it.get_group(1) * kT + ln;
+                    const int n_col = (int)it.get_group(1) * kT + lm;
+                    const int64_t bs_row = (n < N) ? ((int64_t)(n / bs_rblk) * bs_ld) : 0;
+                    float acc = 0.0f;
+                    for (int g = 0; g < ng; ++g) {
+                        const int k_base = g * G;
+                        int32_t isum = 0;
+                        for (int k0 = 0; k0 < G; k0 += kT) {
+                            const int ka = k_base + k0 + ln;
+                            const int kb = k_base + k0 + ln;
+                            sA[lm][ln] = (m < M && ka < K) ? A[(int64_t)m * a_ld + ka] : (int8_t)0;
+                            sB[lm][ln] = (n_col < N && kb < K) ? B[(int64_t)n_col * b_ld + kb] : (int8_t)0;
+                            sycl::group_barrier(it.get_group());
+#pragma unroll
+                            for (int kk = 0; kk < kT; ++kk) {
+                                isum += (int32_t)sA[lm][kk] * (int32_t)sB[ln][kk];
+                            }
+                            sycl::group_barrier(it.get_group());
+                        }
+                        if (m < M && n < N) {
+                            const float sc_a = AS ? AS[(int64_t)m * as_ld + (k_base / a_grp)] : 1.0f;
+                            const float sc_b = BS ? ld_scale_any(BS, bs_row + g, bs_dt) : 1.0f;
+                            acc += (float)isum * (sc_a * sc_b);
+                        }
+                    }
+                    if (m < M && n < N) Y[(int64_t)m * y_ld + n] = f2bf(acc);
+                });
         });
         return RAD_OK;
     } catch (...) {
@@ -543,11 +499,49 @@ int launch_gemm_nt_q_common(const RadArgs* a, RadStream stream, int mode) {
         const void* bs_ptr = BS ? (reinterpret_cast<const uint8_t*>(BS->data) + (size_t)(n0 / bs_rblk) * bs_ld * bs_eb) : nullptr;
         uint16_t* y_ptr    = reinterpret_cast<uint16_t*>(Y->data) + (size_t)n0;
         int rc = RAD_E_UNSUPPORTED;
-        if (mode == XQ_I8A8)
-            rc = launch_gemm_nt_q_part<XQ_I8A8>(*q, a_ptr, A->dtype, as_ptr, a_grp, b_ptr, bs_ptr,
-                                                bs_dt, bs_rblk, y_ptr, (int)M, (int)pn, (int)K, (int)G,
-                                                a_ld, as_ld, b_ld, bs_ld, y_ld);
-        else if (mode == XQ_FP8A8)
+#ifdef XPU_HAVE_ONEDNN
+        if (M > 8) {
+            bool ok = false;
+            if (mode == XQ_I8A8)
+                ok = onednn_engine().try_i8a8(*q, a_ptr, a_ld, as_ptr, as_ld, a_grp, b_ptr, b_ld,
+                                              bs_ptr, bs_ld, bs_dt, bs_rblk, y_ptr, y_ld, M, pn, K, (int)G);
+            else if (mode == XQ_FP8A8)
+                ok = onednn_engine().try_fp8(*q, a_ptr, A->dtype, a_ld, as_ptr, as_ld, a_grp,
+                                             b_ptr, b_ld, bs_ptr, bs_ld, bs_dt, bs_rblk,
+                                             y_ptr, y_ld, M, pn, K, (int)G);
+            else if (mode == XQ_MXFP4)
+                ok = onednn_engine().try_mxfp4(*q, a_ptr, A->dtype, a_ld, as_ptr, as_ld, a_grp,
+                                               b_ptr, b_ld, bs_ptr, bs_ld, bs_dt, bs_rblk,
+                                               y_ptr, y_ld, M, pn, K, (int)G);
+            if (ok) continue;
+        }
+#endif
+        if (M > 8 && dev_caps(*q).has_xmx) {
+            if (mode == XQ_W4A16) {
+                rc = xpu_launch_gemm_w4a16_xmx(
+                    *q, reinterpret_cast<const uint16_t*>(a_ptr), A->dtype,
+                    reinterpret_cast<const uint8_t*>(b_ptr), reinterpret_cast<const uint32_t*>(bs_ptr),
+                    y_ptr, (int)M, (int)pn, (int)K, (int)G, a_ld, b_ld, bs_ld, y_ld);
+                if (rc == RAD_OK) continue;
+            } else if (mode == XQ_W4A8I8) {
+                rc = xpu_launch_gemm_w4a8_xmx(
+                    *q, reinterpret_cast<const int8_t*>(a_ptr), as_ptr, a_grp,
+                    reinterpret_cast<const uint8_t*>(b_ptr), reinterpret_cast<const uint32_t*>(bs_ptr),
+                    y_ptr, (int)M, (int)pn, (int)K, (int)G, a_ld, as_ld, b_ld, bs_ld, y_ld);
+                if (rc == RAD_OK) continue;
+            }
+        }
+        if (mode == XQ_I8A8) {
+            if (M >= 16 && (G % 16) == 0)
+                rc = launch_gemm_nt_q_i8_tiled(*q, reinterpret_cast<const int8_t*>(a_ptr), as_ptr,
+                                               a_grp, reinterpret_cast<const int8_t*>(b_ptr), bs_ptr,
+                                               bs_dt, bs_rblk, y_ptr, (int)M, (int)pn, (int)K, (int)G,
+                                               a_ld, as_ld, b_ld, bs_ld, y_ld);
+            else
+                rc = launch_gemm_nt_q_part<XQ_I8A8>(*q, a_ptr, A->dtype, as_ptr, a_grp, b_ptr, bs_ptr,
+                                                    bs_dt, bs_rblk, y_ptr, (int)M, (int)pn, (int)K, (int)G,
+                                                    a_ld, as_ld, b_ld, bs_ld, y_ld);
+        } else if (mode == XQ_FP8A8)
             rc = launch_gemm_nt_q_part<XQ_FP8A8>(*q, a_ptr, A->dtype, as_ptr, a_grp, b_ptr, bs_ptr,
                                                  bs_dt, bs_rblk, y_ptr, (int)M, (int)pn, (int)K, (int)G,
                                                  a_ld, as_ld, b_ld, bs_ld, y_ld);
@@ -615,7 +609,8 @@ extern "C" int xpu_rad_gemm_nt(const RadArgs* a, RadStream stream) {
     }
 #endif
 #ifdef XPU_HAVE_ONEDNN
-    if (M > 8 && bf16 && onednn_cache().try_bf16_gemm(*q, A->data, lda, W->data, ldw, Y->data, ldc, M, N, K, false))
+    if (M > 8 && onednn_engine().try_dense(*q, A->data, lda, W->data, ldw, nullptr,
+                                           Y->data, ldc, M, N, K, f16, false, 0))
         return RAD_OK;
 #endif
 
@@ -672,6 +667,12 @@ extern "C" int xpu_rad_gemm_nt_bias(const RadArgs* a, RadStream stream) {
     const uint16_t* bp = reinterpret_cast<const uint16_t*>(B->data);
     const uint16_t* rp = RES ? reinterpret_cast<const uint16_t*>(RES->data) : nullptr;
 
+#ifdef XPU_HAVE_ONEDNN
+    if (M > 8 && !rp && act_mode >= 0 && act_mode <= 3 &&
+        onednn_engine().try_dense(*q, A->data, lda, W->data, ldw, bp,
+                                  Y->data, ldc, M, N, K, false, false, act_mode))
+        return RAD_OK;
+#endif
 #ifdef XPU_HAVE_ONEMKL
     if (M > 8) {
         try {
@@ -714,6 +715,11 @@ extern "C" int xpu_rad_logits_gemm(const RadArgs* a, RadStream stream) {
     const int64_t ldw = rows_pitch(W, K, &Mw);
     if (ldc < 0 || lda < 0 || ldw < 0 || M <= 0 || Ma < M || Mw < N) return RAD_E_STRIDE;
 
+#ifdef XPU_HAVE_ONEDNN
+    if (M > 8 && onednn_engine().try_dense(*q, A->data, lda, W->data, ldw, nullptr,
+                                           Y->data, ldc, M, N, K, false, true, 0))
+        return RAD_OK;
+#endif
 #ifdef XPU_HAVE_ONEMKL
     if (M > 8) {
         try {

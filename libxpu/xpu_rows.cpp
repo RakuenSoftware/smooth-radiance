@@ -75,6 +75,12 @@ static const RadConstraint cXpuEmbed[] = {
 static const RadConstraint cXpuRope[] = {
     C_GE("head_dim", 1), C_IN("mode", "neox gptj"),
 };
+static const RadConstraint cXpuRopeTable[] = {
+    C_GE("rot", 2), C_DIV("rot", 2),
+};
+static const RadConstraint cXpuGatherScatter[] = {
+    C_IN("dtype", "bf16 f16 f32 u8 i8"), C_GE("n", 1),
+};
 static const RadConstraint cXpuQkNormRope[] = {
     C_GE("head_dim", 1), C_LE("head_dim", 512), C_IN("mode", "neox gptj"),
 };
@@ -90,6 +96,9 @@ static const RadConstraint cXpuKvFp8[] = {
 
 static const RadConstraint cXpuQuantFp8[] = {
     C_IN("dtype", "bf16"), C_GE("n", 1), C_GE("group", 1),
+};
+static const RadConstraint cXpuQuantI8[] = {
+    C_IN("dtype", "bf16 f16 f32"), C_GE("n", 16), C_DIV("n", 16),
 };
 static const RadConstraint cXpuQuantI8g[] = {
     C_IN("dtype", "bf16"), C_GE("n", 32), C_GE("group", 32),
@@ -124,6 +133,17 @@ static const RadConstraint cXpuMoeGather[] = {
 static const RadConstraint cXpuRouterTopk[] = {
     C_IN("dtype", "bf16 f16 f32"), C_GE("M", 1), C_GE("n_expert", 1), C_LE("n_expert", 1024),
     C_GE("top_k", 1), C_LE("top_k", 32),
+};
+static const RadConstraint cXpuRouterTopkScatter[] = {
+    C_IN("dtype", "bf16 f16 f32"), C_GE("M", 1), C_GE("n_expert", 1), C_LE("n_expert", 512),
+    C_GE("top_k", 1), C_LE("top_k", 32),
+};
+static const RadConstraint cXpuRouterGemmTopkScatter[] = {
+    C_IN("dtype", "bf16 f16"), C_GE("M", 1), C_GE("K", 1),
+    C_GE("n_expert", 1), C_LE("n_expert", 512), C_GE("top_k", 1), C_LE("top_k", 32),
+};
+static const RadConstraint cXpuRowTopk[] = {
+    C_IN("dtype", "bf16 f16 f32"), C_GE("N", 1), C_GE("R", 1), C_LE("R", 64),
 };
 
 static const RadConstraint cXpuGdnConvUpdate[] = {
@@ -181,8 +201,9 @@ static const RadConstraint cXpuGgEmbed32[] = {
     C_IN("type", XPU_GG_T32), C_IN("dtype", "bf16"),
 };
 
-static const RadConstraint cXpuSampleVoc[]  = { C_GE("n_vocab", 1) };
-static const RadConstraint cXpuSampleCand[] = { C_GE("n_cand", 1), C_LE("n_cand", 4096) };
+static const RadConstraint cXpuSampleVoc[]      = { C_GE("n_vocab", 1) };
+static const RadConstraint cXpuSampleCand[]     = { C_GE("n_cand", 1), C_LE("n_cand", 4096) };
+static const RadConstraint cXpuSampleLogprobs[] = { C_GE("n_vocab", 1), C_GE("k", 1), C_LE("k", 64) };
 
 /* ================================================================== kernel table */
 
@@ -300,9 +321,18 @@ static const RadKernelInfo kKernels[] = {
     ROW_DEV_NOTUNE("xpu_embed_lookup", "embed_lookup", "embed",
                    "Intel XPU SYCL token embedding gather", "any n_embd, n_vocab >= 1", "bf16/f16/f32",
                    XPU_PRIO, cXpuEmbed, xpu_rad_embed_lookup),
+    ROW_DEV_NOTUNE("xpu_gather_rows", "gather_rows", "elem",
+                   "Intel XPU SYCL vectorized row gather", "bf16/f16/f32/u8/i8", "pool, i32 idx -> packed",
+                   XPU_PRIO, cXpuGatherScatter, xpu_rad_gather_rows),
+    ROW_DEV_NOTUNE("xpu_scatter_rows", "scatter_rows", "elem",
+                   "Intel XPU SYCL vectorized row scatter", "bf16/f16/f32/u8/i8", "packed, i32 idx -> pool",
+                   XPU_PRIO, cXpuGatherScatter, xpu_rad_scatter_rows),
     ROW_DEV_NOTUNE("xpu_rope_bf16", "rope", "attn",
                    "Intel XPU SYCL RoPE (neox/gptj)", "any head_dim, even rotary_dim", "bf16",
                    XPU_PRIO, cXpuRope, xpu_rad_rope),
+    ROW_DEV_NOTUNE("xpu_rope_table", "rope_table", "attn",
+                   "Intel XPU SYCL cos/sin RoPE table builder (with YaRN)", "rot even >= 2", "i32 pos -> f32/bf16/f16 cs",
+                   XPU_PRIO, cXpuRopeTable, xpu_rad_rope_table),
     ROW_DEV_NOTUNE("xpu_qk_norm_rope_bf16", "qk_norm_rope", "attn",
                    "Intel XPU SYCL fused QK-RMSNorm + RoPE", "head_dim <= 512, neox/gptj", "bf16",
                    XPU_PRIO, cXpuQkNormRope, xpu_rad_qk_norm_rope),
@@ -326,6 +356,9 @@ static const RadKernelInfo kKernels[] = {
     ROW_DEV_NOTUNE("xpu_gated_quant_fp8", "gated_quant_fp8", "quant",
                    "Intel XPU SYCL fused gated activation + FP8 E4M3 quantizer", "any n, group >= 1", "bf16 -> fp8, f32",
                    XPU_PRIO, cXpuQuantFp8, xpu_rad_gated_quant_fp8),
+    ROW_DEV_NOTUNE("xpu_quant_act_i8", "quant_act_i8", "quant",
+                   "Intel XPU SYCL per-row symmetric INT8 activation quantization", "n % 16 == 0", "bf16/f16/f32 -> i8, f32",
+                   XPU_PRIO, cXpuQuantI8, xpu_rad_quant_act_i8),
     ROW_DEV_NOTUNE("xpu_quant_act_i8g", "quant_act_i8g", "quant",
                    "Intel XPU SYCL BF16 -> INT8 groupwise quantizer", "group >= 32", "bf16 -> i8, f32",
                    XPU_PRIO, cXpuQuantI8g, xpu_rad_quant_act_i8g),
@@ -361,6 +394,15 @@ static const RadKernelInfo kKernels[] = {
     ROW_DEV_NOTUNE("xpu_router_topk", "router_topk", "moe",
                    "Intel XPU SYCL softmax + 2x32-bit sub-group top-k router", "n_expert <= 1024, top_k <= 32", "bf16/f16/f32 -> i32, w",
                    XPU_PRIO, cXpuRouterTopk, xpu_rad_router_topk),
+    ROW_DEV_NOTUNE("xpu_router_topk_scatter", "router_topk_scatter", "moe",
+                   "Intel XPU SYCL router top-k + parallel expert scatter", "n_expert <= 512, top_k <= 32", "logits -> ids, w, sorted, off, cnt",
+                   XPU_PRIO, cXpuRouterTopkScatter, xpu_rad_router_topk_scatter),
+    ROW_DEV_NOTUNE("xpu_router_gemm_topk_scatter", "router_gemm_topk_scatter", "moe",
+                   "Intel XPU SYCL router GEMM + top-k + parallel expert scatter", "n_expert <= 512, top_k <= 32", "a, w -> logits, ids, w, sorted, off, cnt",
+                   XPU_PRIO, cXpuRouterGemmTopkScatter, xpu_rad_router_gemm_topk_scatter),
+    ROW_DEV_NOTUNE("xpu_row_topk", "row_topk", "select",
+                   "Intel XPU SYCL exact per-row descending top-R (2x32-bit)", "R <= 64", "bf16/f16/f32 -> i32, f32/bf16",
+                   XPU_PRIO, cXpuRowTopk, xpu_rad_row_topk),
 
     /* --- GDN --- */
     ROW_DEV_NOTUNE("xpu_gdn_conv_update", "gdn_conv_update", "gdn",
@@ -415,6 +457,21 @@ static const RadKernelInfo kKernels[] = {
     ROW_DEV_NOTUNE("xpu_sample_temp", "sample_temp", "sample",
                    "Intel XPU SYCL temperature scaling", "n_vocab >= 1", "f32",
                    XPU_PRIO, cXpuSampleVoc, xpu_rad_sample_temp),
+    ROW_DEV_NOTUNE("xpu_sample_mask", "sample_mask", "sample",
+                   "Intel XPU SYCL grammar bitmask filter", "n_vocab >= 1", "f32, params, u32 mask",
+                   XPU_PRIO, cXpuSampleVoc, xpu_rad_sample_mask),
+    ROW_DEV_NOTUNE("xpu_sample_penalties", "sample_penalties", "sample",
+                   "Intel XPU SYCL repetition/frequency/presence penalties", "n_vocab >= 1", "f32, params, i32 hist",
+                   XPU_PRIO, cXpuSampleVoc, xpu_rad_sample_penalties),
+    ROW_DEV_NOTUNE("xpu_sample_dry", "sample_dry", "sample",
+                   "Intel XPU SYCL DRY repetition penalty", "n_vocab >= 1", "f32, params, i32 hist",
+                   XPU_PRIO, cXpuSampleVoc, xpu_rad_sample_dry),
+    ROW_DEV_NOTUNE("xpu_sample_ngram_ban", "sample_ngram_ban", "sample",
+                   "Intel XPU SYCL sliding-window no-repeat n-gram ban", "n_vocab >= 1", "f32, params, i32 hist, i32 ngram",
+                   XPU_PRIO, cXpuSampleVoc, xpu_rad_sample_ngram_ban),
+    ROW_DEV_NOTUNE("xpu_sample_logprobs", "sample_logprobs", "sample",
+                   "Intel XPU SYCL row max, exp-sum, and top-k logprobs", "k in [1, 64]", "f32 -> f32 [M, 2+2k]",
+                   XPU_PRIO, cXpuSampleLogprobs, xpu_rad_sample_logprobs),
     ROW_DEV_NOTUNE("xpu_sample_topk", "sample_topk", "sample",
                    "Intel XPU SYCL descending tie-broken top-k", "n_vocab >= 1", "f32 -> i32, f32",
                    XPU_PRIO, cXpuSampleVoc, xpu_rad_sample_topk),
@@ -424,6 +481,12 @@ static const RadKernelInfo kKernels[] = {
     ROW_DEV_NOTUNE("xpu_sample_minp", "sample_minp", "sample",
                    "Intel XPU SYCL min-p filter", "n_cand <= 4096", "i32, f32",
                    XPU_PRIO, cXpuSampleCand, xpu_rad_sample_minp),
+    ROW_DEV_NOTUNE("xpu_sample_typical", "sample_typical", "sample",
+                   "Intel XPU SYCL locally-typical filter", "n_cand <= 4096", "i32, f32",
+                   XPU_PRIO, cXpuSampleCand, xpu_rad_sample_typical),
+    ROW_DEV_NOTUNE("xpu_sample_xtc", "sample_xtc", "sample",
+                   "Intel XPU SYCL exclude-top-choices (XTC) filter", "n_cand <= 4096", "i32, f32",
+                   XPU_PRIO, cXpuSampleCand, xpu_rad_sample_xtc),
     ROW_DEV_NOTUNE("xpu_sample_pick", "sample_pick", "sample",
                    "Intel XPU SYCL splitmix64 inverse-CDF draw", "n_cand <= 4096", "i32, f32 -> i32",
                    XPU_PRIO, cXpuSampleCand, xpu_rad_sample_pick),
