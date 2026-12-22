@@ -86,6 +86,13 @@ struct SrcTensor {
      * scale row covers. 0 for other tensors. */
     int32_t              gptq_bits = 0;
     int64_t              gptq_group = 0;
+    bool                 gptq_v2 = false;      /* gptq_v2 stores qzeros without the -1 offset */
+    const SrcTensor*     gptq_zero = nullptr;  /* non-null for asymmetric GPTQ qzeros [G, N*bits/32] */
+    /* AWQ GEMM (AutoAWQ / vLLM): `data` is qweight's int32 words [K, N / 8] in AWQ nibble order,
+     * `awq_zero` is qzeros [K / group, N / 8] in AWQ nibble order, `scales` is [K / group, N].
+     * Logical shape is [N, K], `rad_dtype` RAD_U4. 0 for other tensors. */
+    int64_t              awq_group = 0;
+    const SrcTensor*     awq_zero = nullptr;
     /* CT-INT4 (compressed-tensors' pack-quantized int4): `data` is X.weight_packed's int32 words
      * [N, K / 8], eight codes per word along K from the low bits up, each the signed code plus 8.
      * The tensor described is the logical [N, K] code matrix, `rad_dtype` RAD_I4 (symmetric) or
@@ -273,8 +280,9 @@ public:
      * even element is in the low nibble (kMistralMxfp4EvenLowNibble, checkpoint.cpp) -- and every
      * other weight stock: the BF16 trunk reads as stored, its F32 `X.qscale_weight` MX block
      * scales stay plain tensors a plugin may declare (a later MXFP8 trunk option). */
-    enum class Import { None, Gptq, QuarkMx, ErnieMx, CtInt4, ParoMx, ParoM2, ParoI5, ParoI4,
-                        Nvfp4, CtFp8, ModelOpt, PerTensor, Gguf, Fp8Mx, MistralMx, FractionalQ4 };
+    enum class Import { None, Gptq, Awq, QuarkMx, ErnieMx, CtInt4, CtInt8, ParoMx, ParoM2,
+                        ParoI5, ParoI4, Nvfp4, CtFp8, ModelOpt, PerTensor, Gguf, Fp8Mx,
+                        MistralMx, FractionalQ4 };
     Import imports() const { return import_; }
     /* The form `name` is read in: a drafter merged by add_draft ships its own quantisation (a
      * ModelOpt NVFP4 drafter beside a bf16 target), so names under its prefix take that one. */
@@ -394,6 +402,8 @@ private:
     std::string draft_prefix_;
     int64_t     ct_group_ = 0;   /* CtInt4: the group every weight's config states */
     bool        ct_asym_  = false;   /* CtInt4: the config states asymmetric weights */
+    bool        gptq_v2_  = false;   /* Gptq: gptq_v2 stores qzeros without -1 offset */
+    int64_t     awq_group_ = 128;    /* Awq: group size along K */
     /* import_piece's answers by name, so a weight resolved twice reuses its views. */
     std::unordered_map<std::string, std::pair<const SrcTensor*, const SrcTensor*>> imported_;
     /* The metadata plane of an imported form that has one (ParoM2), by name. */

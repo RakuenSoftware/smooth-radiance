@@ -74,6 +74,30 @@ __device__ __forceinline__ void quant_group_i8(const float v[SUB][4], int8_t* __
 }
 
 template <int SUB>
+__global__ __launch_bounds__(kThr) void quant_act_i8g_kernel(
+    const uint16_t* __restrict__ x, int8_t* __restrict__ q, float* __restrict__ s,
+    int nkb, int xp, int qp, int sp, int64_t work) {
+    const int lane = (int)threadIdx.x & 31;
+    const int wave = (int)threadIdx.x >> 5;
+    const int64_t idx = (int64_t)blockIdx.x * 4 + wave;
+    if (idx >= work) return;
+    pdl_wait();
+
+    const int64_t row = idx / nkb;
+    const int g = (int)(idx % nkb);
+    float v[SUB][4];
+    int64_t c0[SUB];
+#pragma unroll
+    for (int b = 0; b < SUB; ++b) {
+        const int col = (g * SUB + b) * kHad + lane * 4;
+        c0[b] = row * qp + col;
+        ld_bf4(x + row * xp + col, v[b]);
+    }
+    quant_group_i8<SUB>(v, q, s + row * sp + g, c0, lane);
+    pdl_launch_dependents();
+}
+
+template <int SUB>
 __global__ __launch_bounds__(kThr) void had_quant_act_kernel(
     const uint16_t* __restrict__ x, int8_t* __restrict__ q, float* __restrict__ s,
     int nkb, int xp, int qp, int sp, int64_t work) {
@@ -460,6 +484,36 @@ bool q_dtype_bf16(const RadArgs* a) {
 }
 
 }  // namespace
+
+extern "C" int cu_rad_quant_act_i8g(const RadArgs* a, RadStream stream) {
+    if (!a) return RAD_E_INVAL;
+    const RadTensor* X = cu_opt(a, 0);
+    const RadTensor* Q = cu_opt(a, 1);
+    const RadTensor* S = cu_opt(a, 2);
+    if (!X || !q_dtype_bf16(a)) return RAD_E_INVAL;
+    const int64_t n = cu_geti_or(a, "n", 0);
+    if (n <= 0 || cu_numel(X) % n) return RAD_E_SHAPE;
+    const int64_t rows = cu_numel(X) / n;
+
+    QPlan pl;
+    int rc = q_plan_i8(a, n, rows, Q, S, &pl);
+    if (rc != RAD_OK) return rc;
+    int64_t xp = 0;
+    if ((rc = q_bf16_plane(X, n, rows, &xp)) != RAD_OK) return rc;
+
+    const int64_t work = rows * pl.nkb;
+    const unsigned grid = (unsigned)((work + 3) / 4);
+    cudaStream_t cs = (cudaStream_t)stream;
+    if (pl.sub == 1)
+        launch_pdl(quant_act_i8g_kernel<1>, dim3(grid), dim3(kThr), 0, cs,
+                   (const uint16_t*)X->data, (int8_t*)Q->data, (float*)S->data,
+                   (int)pl.nkb, (int)xp, (int)pl.qp, (int)pl.sp, work);
+    else
+        launch_pdl(quant_act_i8g_kernel<2>, dim3(grid), dim3(kThr), 0, cs,
+                   (const uint16_t*)X->data, (int8_t*)Q->data, (float*)S->data,
+                   (int)pl.nkb, (int)xp, (int)pl.qp, (int)pl.sp, work);
+    return cudaGetLastError() == cudaSuccess ? RAD_OK : RAD_E_DEVICE;
+}
 
 extern "C" int cu_rad_had_quant_act_i8g(const RadArgs* a, RadStream stream) {
     if (!a) return RAD_E_INVAL;

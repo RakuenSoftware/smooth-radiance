@@ -176,7 +176,7 @@ inline int G4Linear::declare(RadBuilder* b, Names& nm, const Geom& g, const char
         return op ? RAD_OK : RAD_E_INVAL;
     }
     i8g = known && linear_is_w8(enc);
-    a4 = known && (linear_is_asym(enc, RAD_U4) || linear_is_asym(enc, RAD_U5));
+    a4 = known && (linear_is_w4(enc) || linear_is_asym(enc, RAD_U4) || linear_is_asym(enc, RAD_U5));
     w5 = a4 && cdt == RAD_U5;
     if (i8g || a4) {
         if (N % 16 || K % RAD_SCALE_GROUP) {

@@ -1621,6 +1621,16 @@ inline bool linear_is_w4(const RadEncoding& e) {
            zp->block[1] == RAD_SCALE_GROUP;
 }
 
+/* Block-scaled or per-row-scaled E4M3 FP8 weight (fp8_e4m3*{bf16|f32}[{1|128}x128]). */
+inline bool linear_is_fp8(const RadEncoding& e) {
+    const RadEncPlane* sc = rad_enc_plane(&e, "scale");
+    return rad_enc_is(&e, "affine") && e.n_planes == 2 && !e.transform[0] &&
+           e.plane[0].dtype == RAD_F8E4M3 && e.plane[0].block[1] == 1 && sc &&
+           (sc->dtype == RAD_BF16 || sc->dtype == RAD_F32) &&
+           (sc->block[0] == 1 || sc->block[0] == RAD_SCALE_GROUP) &&
+           sc->block[1] == RAD_SCALE_GROUP;
+}
+
 inline int LinearQ::probe(RadBuilder* b, Names& nm, const Geom& g, const char* base,
                             std::initializer_list<const char*> src) {
     if (src.size() == 0) return RAD_E_INVAL;
@@ -1691,19 +1701,21 @@ inline int decl_block_fp8_views(RadBuilder* b, const char* base, const char* wn,
                                 const char* stored, const char* sw, uint32_t scale_dt, int64_t N,
                                 int64_t K, int access, int shard, RadWeightGroup grp,
                                 std::initializer_list<int64_t> row_parts, rad_weight* w_out,
-                                rad_weight* ws_out) {
-    if (N % RAD_SCALE_GROUP || K % RAD_SCALE_GROUP) {
+                                rad_weight* ws_out, int64_t row_blk = RAD_SCALE_GROUP) {
+    if ((row_blk > 1 && N % row_blk) || K % RAD_SCALE_GROUP) {
         fprintf(stderr, "radiance: '%s' is %lldx%lld per rank, which is not a whole number of "
-                        "%dx%d scale blocks. A block-scaled fp8 weight cannot be split inside a "
+                        "%lldx%d scale blocks. A block-scaled fp8 weight cannot be split inside a "
                         "block; use a bf16 linear here or a world_size that divides cleanly\n",
-                base, (long long)N, (long long)K, RAD_SCALE_GROUP, RAD_SCALE_GROUP);
+                base, (long long)N, (long long)K, (long long)row_blk, RAD_SCALE_GROUP);
         return RAD_E_INVAL;
     }
     RowParts rp;
-    RAD_ARCH_TRY(rp.set(row_parts, RAD_SCALE_GROUP, RAD_SCALE_GROUP, base, "scale blocks"));
+    RAD_ARCH_TRY(rp.set(row_parts, row_blk, row_blk, base,
+                        row_blk == 1 ? "rows" : "scale blocks"));
+    const int64_t srows = row_blk == 1 ? N : (N + row_blk - 1) / row_blk;
     *w_out  = decl_view(b, wn, stored, "codes", RAD_F8E4M3, { N, K }, access, shard, grp,
                         rp.w, rp.n);
-    *ws_out = decl_view(b, sn, sw, "scale", scale_dt, { scale_groups(N), scale_groups(K) },
+    *ws_out = decl_view(b, sn, sw, "scale", scale_dt, { srows, scale_groups(K) },
                         access, shard, grp, rp.s, rp.n);
     return *w_out && *ws_out ? RAD_OK : RAD_E_INVAL;
 }
@@ -1730,7 +1742,8 @@ inline int LinearQ::declare(RadBuilder* b, Names& nm, const Geom& g, const char*
                        enc.plane[0].dtype == RAD_BF16;
     /* A quantised linear inside a model that also holds bf16 linears (DeepSeek's mixed trunk)
      * takes its own form; only an unquantised weight is read at bf16. */
-    const bool quant = known && (linear_is_w8(enc) || linear_is_w8h(enc) || linear_is_wnh(enc));
+    const bool quant = known && (linear_is_w8(enc) || linear_is_w8h(enc) || linear_is_wnh(enc) ||
+                                 linear_is_w4(enc) || linear_is_fp8(enc));
 
     /* ---- A GGUF weight, imported as its type's planes: `gemm_nt_ggml` over `a.x`, the planes
      * relayouted into llama.cpp's native blocks at load (docs/OPS.md). Ahead of the bf16 branch,
@@ -2036,20 +2049,22 @@ inline int LinearQ::declare(RadBuilder* b, Names& nm, const Geom& g, const char*
         return RAD_E_DTYPE;
     }
 
-    /* Block fp8 is the last form; any other encoding is refused by name with the ones read. */
+    /* Block or per-row fp8 is the last form; any other encoding is refused by name. */
     if (known) {
         const RadEncPlane* sc = rad_enc_plane(&enc, "scale");
         if (!rad_enc_is(&enc, "affine") || enc.n_planes != 2 || enc.transform[0] ||
             enc.plane[0].dtype != RAD_F8E4M3 || !sc ||
             (sc->dtype != RAD_BF16 && sc->dtype != RAD_F32) ||
-            sc->block[0] != RAD_SCALE_GROUP || sc->block[1] != RAD_SCALE_GROUP) {
+            (sc->block[0] != 1 && sc->block[0] != RAD_SCALE_GROUP) ||
+            sc->block[1] != RAD_SCALE_GROUP) {
             char en[256];
             rad_enc_format(&enc, en, sizeof en);
             fprintf(stderr, "radiance: '%s' is %s, which this model's linears do not read; they "
-                            "read bf16, fp8_e4m3*bf16[128x128] or *f32[128x128], i8*bf16[1x128], "
-                            "fp4_e2m1*e8m0[1x32], u4*f16[1x128]-u4[1x128] (or a u8 zero) and the "
-                            "ParoQuant forms. A recipe rule stores the weight in one of them "
-                            "(docs/TOOLS.md, the import rule for a shipped int4 grid)\n", wn, en);
+                            "read bf16, fp8_e4m3*bf16[128x128] or *f32[128x128] (or [1x128]), "
+                            "i8*bf16[1x128], fp4_e2m1*e8m0[1x32], u4*f16[1x128]-u4[1x128] (or a "
+                            "u8 zero) and the ParoQuant forms. A recipe rule stores the weight in "
+                            "one of them (docs/TOOLS.md, the import rule for a shipped int4 grid)\n",
+                    wn, en);
             return RAD_E_DTYPE;
         }
     }
@@ -2059,23 +2074,22 @@ inline int LinearQ::declare(RadBuilder* b, Names& nm, const Geom& g, const char*
     f32_scale = fp8_scale && fp8_scale->dtype == RAD_F32;
     w_dtype = RAD_F8E4M3;
     w_group = RAD_SCALE_GROUP;
-    ws_row_div = RAD_SCALE_GROUP;
+    ws_row_div = (fp8_scale && fp8_scale->block[0] == 1) ? 1 : RAD_SCALE_GROUP;
     ws_dtype = f32_scale ? (uint32_t)RAD_F32 : (uint32_t)RAD_BF16;
     ws_cols = scale_groups(K);
     std::snprintf(qdt_name, sizeof qdt_name, "%s", f32_scale ? "fp8a8f32" : "fp8a8");
     RAD_ARCH_TRY(decl_block_fp8_views(b, base, wn, sn, stored, sw, f32_scale ? RAD_F32 : RAD_BF16,
-                                      N, K, access, shard, grp, row_parts, &w, &ws));
-    /* An uneven slice; the scale plane takes the same slice in blocks. */
+                                      N, K, access, shard, grp, row_parts, &w, &ws, ws_row_div));
+    /* An uneven slice; the scale plane takes the same slice in blocks (or rows for per-row FP8). */
     if (span_hi > 0) {
-        if (span_lo % RAD_SCALE_GROUP || span_hi % RAD_SCALE_GROUP) {
-            fprintf(stderr, "radiance: '%s' is sliced [%lld, %lld) on this rank, which cuts a %d-"
+        if (span_lo % ws_row_div || span_hi % ws_row_div) {
+            fprintf(stderr, "radiance: '%s' is sliced [%lld, %lld) on this rank, which cuts a %lld-"
                             "wide scale block\n", base, (long long)span_lo, (long long)span_hi,
-                    RAD_SCALE_GROUP);
+                    (long long)ws_row_div);
             return RAD_E_INVAL;
         }
         RAD_ARCH_TRY(rad_weight_shard_span(b, w, span_lo, span_hi));
-        RAD_ARCH_TRY(rad_weight_shard_span(b, ws, span_lo / RAD_SCALE_GROUP,
-                                           span_hi / RAD_SCALE_GROUP));
+        RAD_ARCH_TRY(rad_weight_shard_span(b, ws, span_lo / ws_row_div, span_hi / ws_row_div));
     }
 
     /* `M` ranges over the token count and selects libr4d's narrow (M <= 16) or tiled kernel. A
@@ -2445,7 +2459,9 @@ inline rad_op decl_gated_fold(RadBuilder* b, int64_t rows, int64_t N, int64_t K,
                               bool wide = false) {
     const int64_t hi = wide ? rows : (rows < 64 ? rows : 64);
     if (hi <= 0) return 0;
-    const rad_op op = rw(b, RAD_OP(b, wide ? "gemm_nt_q_gated_wide" : "gemm_nt_q_gated",
+    const char* op_name = wide ? "gemm_nt_q_gated_wide" : "gemm_nt_q_gated";
+    if (!rad_op_declared(b, op_name)) return 0;
+    const rad_op op = rw(b, RAD_OP(b, op_name,
                              RAD_PARAMS(RAD_RANGE("M", 1, hi), RAD_INT("N", N), RAD_INT("K", K),
                                         RAD_INT("group", RAD_SCALE_GROUP),
                                         RAD_STR("dtype", "fp8a8"),
