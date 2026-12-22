@@ -604,9 +604,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         return RAD_E_UNSUPPORTED;
     }
     const char* q = meta->quant ? meta->quant : "";
-    if (*q && std::strncmp(q, "gguf_", 5) != 0) {
+    const bool vllm_q = std::strncmp(q, "fp8", 3) == 0 ||
+                        std::strcmp(q, "compressed-tensors") == 0 ||
+                        std::strcmp(q, "awq") == 0 || std::strcmp(q, "gptq") == 0 ||
+                        std::strcmp(q, "auto-round") == 0 || std::strcmp(q, "fbgemm_fp8") == 0 ||
+                        std::strcmp(q, "modelopt") == 0 || std::strcmp(q, "quark") == 0;
+    if (*q && std::strncmp(q, "gguf_", 5) != 0 && !vllm_q) {
         fprintf(stderr, "radiance: gemma4 serves a container converted from the bf16 checkpoint "
-                        "(google/gemma-4-*-it) or GGUF, with the recipe choosing what is fp8, "
+                        "(google/gemma-4-*-it), a vLLM-quantised checkpoint, or GGUF, "
                         "and this one declares '%s'.\n", q);
         return RAD_E_UNSUPPORTED;
     }

@@ -62,13 +62,19 @@ static const RadConstraint cGemmIq8r256[] = {
     C_IN("dtype", "i8a8h"), C_EQ("group", 256), C_DIV("K", 256), C_GE("M", 1), C_GE("N", 1),
 };
 static const RadConstraint cGemmIq8r128[] = {
-    C_IN("dtype", "i8a8h"), C_EQ("group", 128), C_DIV("K", 128), C_GE("M", 1), C_GE("N", 1),
+    C_IN("dtype", "i8a8h i8a8"), C_EQ("group", 128), C_DIV("K", 128), C_GE("M", 1), C_GE("N", 1),
 };
 static const RadConstraint cGemmFp8a8[] = {
-    C_IN("dtype", "fp8a8"), C_EQ("group", 128), C_DIV("K", 128), C_GE("M", 1), C_GE("N", 1),
+    C_IN("dtype", "fp8a8 fp8a8f32"), C_EQ("group", 128), C_DIV("K", 128), C_GE("M", 1), C_GE("N", 1),
 };
 static const RadConstraint cGemmMxfp4a8[] = {
     C_IN("dtype", "mxfp4a8"), C_EQ("group", 32), C_DIV("K", 32), C_GE("M", 1), C_GE("N", 1),
+};
+static const RadConstraint cGemmW4a16Asym[] = {
+    C_IN("dtype", "w4a16_asym"), C_EQ("group", 128), C_DIV("K", 128), C_GE("M", 1), C_GE("N", 1),
+};
+static const RadConstraint cGemmW4a8i8Asym[] = {
+    C_IN("dtype", "w4a8i8_asym"), C_EQ("group", 128), C_DIV("K", 128), C_GE("M", 1), C_GE("N", 1),
 };
 
 static const RadConstraint cLogitsBf16[] = {
@@ -158,7 +164,7 @@ static const RadConstraint cMoeGemmI8a8h[] = {
     C_GE("n_expert", 1), C_LE("n_expert", 65536), C_GE("top_k", 1),
 };
 static const RadConstraint cMoeGemmFp8a8[] = {
-    C_IN("dtype", "fp8a8"), C_EQ("group", 128), C_GE("M", 1), C_GE("N", 1), C_GE("K", 1),
+    C_IN("dtype", "fp8a8 fp8a8f32"), C_EQ("group", 128), C_GE("M", 1), C_GE("N", 1), C_GE("K", 1),
     C_GE("n_expert", 1), C_LE("n_expert", 65536), C_GE("top_k", 1),
 };
 static const RadConstraint cMoeGemmMxfp4a8[] = {
@@ -372,18 +378,31 @@ static const RadKernelInfo kKernels[] = {
                    CU_PRIO, cGemmIq8r256, cu_rad_gemm_i8a8h_g256, nullptr, cu_layout_iq8r,
                    cu_relayout_iq8r, cu_shape_gemm_i8a8h),
     ROW_DEV_NOTUNE("cu_gemm_i8a8h_g128", "gemm_nt_q", "gemm",
-                   "CUDA __dp4a w8a8 retrieval GEMM (group 128)",
-                   "dtype=i8a8h, group=128, K%128==0", "i8 a/b, f32 a_scale, bf16 b_scale -> bf16 y",
+                   "CUDA __dp4a w8a8 GEMM (group 128, i8a8h and unrotated i8a8)",
+                   "dtype=i8a8h/i8a8, group=128, K%128==0",
+                   "i8 a/b, f32 a_scale, bf16 b_scale -> bf16 y",
                    CU_PRIO, cGemmIq8r128, cu_rad_gemm_i8a8h_g128, nullptr, nullptr, nullptr,
                    cu_shape_gemm_i8a8h),
     ROW_DEV_NOTUNE("cu_gemm_fp8a8", "gemm_nt_q", "gemm",
-                   "CUDA E4M3 FP8 block-scaled GEMM (group 128)",
-                   "dtype=fp8a8, group=128, K%128==0", "fp8 a/b, scales -> bf16 y",
+                   "CUDA E4M3 FP8 block/per-row GEMM (group 128, bf16/f32 weight scales)",
+                   "dtype=fp8a8/fp8a8f32, group=128, K%128==0", "fp8 a/b, scales -> bf16 y",
                    CU_PRIO, cGemmFp8a8, cu_rad_gemm_fp8a8),
     ROW_DEV_NOTUNE("cu_gemm_mxfp4a8", "gemm_nt_q", "gemm",
                    "CUDA OCP MXFP4 E2M1 + UE8M0 GEMM (group 32, optional ParoQuant parts)",
                    "dtype=mxfp4a8, group=32, K%32==0", "fp8/bf16 a, fp4 b, u8 b_scale -> bf16 y",
                    CU_PRIO, cGemmMxfp4a8, cu_rad_gemm_mxfp4a8),
+    ROW_DEV_NOTUNE("cu_gemm_w4a16_asym", "gemm_nt_q", "gemm",
+                   "CUDA 4-bit asymmetric GEMM (w4a16_asym: AWQ/GPTQ/CT-INT4, group 128)",
+                   "dtype=w4a16_asym, group=128, K%128==0",
+                   "bf16/f16 a, u4 b, packed f16 scale+zero -> bf16 y",
+                   CU_PRIO, cGemmW4a16Asym, cu_rad_gemm_w4a16_asym, nullptr, cu_layout_w4_asym,
+                   cu_relayout_w4_asym, nullptr, cu_unrelayout_w4_asym),
+    ROW_DEV_NOTUNE("cu_gemm_w4a8i8_asym", "gemm_nt_q", "gemm",
+                   "CUDA __dp4a 4-bit asymmetric x int8 activation GEMM (w4a8i8_asym, group 128)",
+                   "dtype=w4a8i8_asym, group=128, K%128==0",
+                   "i8 a, f32 a_scale, u4 b, packed f16 scale+zero -> bf16 y",
+                   CU_PRIO, cGemmW4a8i8Asym, cu_rad_gemm_w4a8i8_asym, nullptr, cu_layout_w4_asym,
+                   cu_relayout_w4_asym, nullptr, cu_unrelayout_w4_asym),
 
     /* LM-head logits GEMM */
     ROW_DEV_NOTUNE("cu_logits_gemm_i8", "logits_gemm", "head",
@@ -504,7 +523,12 @@ static const RadKernelInfo kKernels[] = {
                    cu_rad_gdn_conv_recurrent_scratch, nullptr, nullptr,
                    cu_shape_gdn_conv_recurrent_had, nullptr, cu_fuse_gdn_conv_recurrent_had),
 
-    /* Hadamard & FP8 Quantizers */
+    /* Hadamard, i8g & FP8 Quantizers */
+    ROW_DEV_NOTUNE("cu_quant_act_i8g_128", "quant_act_i8g", "quant",
+                   "CUDA warp-32 group-128 unrotated int8 activation quantizer",
+                   "group=128, n%128==0, dtype=bf16", "bf16 x -> i8 q, f32 scale",
+                   CU_PRIO, cHadQuantI8g128, cu_rad_quant_act_i8g, nullptr, nullptr, nullptr,
+                   cu_shape_had_quant_act_i8g),
     ROW_DEV_NOTUNE("cu_had_quant_act_i8g_256", "had_quant_act_i8g", "quant",
                    "CUDA warp-32 unnormalized FWHT128 + group-256 int8 quantizer",
                    "group=256, n%256==0, dtype=bf16", "bf16 x -> i8 q, f32 scale",

@@ -466,6 +466,64 @@ WeightSourceFn CheckpointSources::fn() {
     };
 }
 
+namespace {
+
+/* Normalize an imported or per-row/per-tensor checkpoint weight into a directly served kernel
+ * encoding so `radiance --model <vllm-dir>` serves vLLM checkpoints without manual rad-convert:
+ *   - per-row or per-tensor FP8 -> fp8_e4m3*{bf16|f32}[1x128] (or [128x128] for aligned per-tensor)
+ *   - 4-bit integer grids (CT-INT4 sym/asym, AWQ, GPTQ 4-bit sym/asym) -> u4*f16[1x128]-u{4|8}[1x128]
+ *   - 8-bit integer grids (CT-INT8, GPTQ 8-bit sym) -> already i8*bf16[1x128]
+ * Failures leave `w` unchanged so the caller reports its original refusal. */
+void normalize_for_serving(CkptWeight* w, const Checkpoint& ck) {
+    if (!w || w->pieces.empty() || w->paro || w->ggml_blocks || w->wnorm || !w->derived.empty())
+        return;
+    /* Many vLLM AWQ/GPTQ checkpoints store unquantised 2D weights (embed_tokens, lm_head,
+     * excluded linears) as F16 while architecture plugins declare them BF16. Convert on load. */
+    if (ck.imports() != Checkpoint::Import::None && rad_enc_is(&w->enc, "plain") &&
+        w->enc.n_planes == 1 && w->enc.plane[0].dtype == RAD_F16 && w->rank >= 2) {
+        w->enc = rad_enc_plain(RAD_BF16);
+        w->imported = true;
+        w->trivial = false;
+        return;
+    }
+    const RadEncPlane* sp = rad_enc_plane(&w->enc, "scale");
+    if (!sp) return;
+    std::string why;
+
+    if (w->enc.plane[0].dtype == RAD_F8E4M3 && sp->block[0] == 1 && sp->block[1] == 0 &&
+        w->cols > 0 && w->cols % 128 == 0) {
+        ImportForm f{};
+        f.scale = (sp->dtype == RAD_BF16 || sp->dtype == RAD_F32) ? sp->dtype : (uint32_t)RAD_F32;
+        bool all_one_aligned = (w->rows > 0 && w->rows % 128 == 0);
+        for (size_t i = 0; all_one_aligned && i < w->pieces.size(); ++i) {
+            const SrcTensor* s = i < w->scales.size() ? w->scales[i] : nullptr;
+            const bool one = s && (s->shape.empty() || s->numel() == 1);
+            if (!one || w->pieces[i]->shape.empty() || w->pieces[i]->shape[0] % 128 != 0)
+                all_one_aligned = false;
+        }
+        f.block[0] = all_one_aligned ? 128 : 1;
+        f.block[1] = 128;
+        (void)ckpt_import_form(w, f, &why);
+        return;
+    }
+
+    const SrcTensor& p0 = *w->pieces[0];
+    if (w->imported && (p0.ct_group || p0.awq_group || p0.gptq_bits == 4) &&
+        w->cols > 0 && w->cols % 128 == 0 && (p0.ct_group == 0 || p0.ct_group == 128)) {
+        ImportForm f{};
+        f.codes = RAD_U4;
+        f.scale = RAD_F16;
+        f.zero  = (p0.gptq_zero && !p0.gptq_v2) ? (uint32_t)RAD_U8 : (uint32_t)RAD_U4;
+        (void)ckpt_import_form(w, f, &why);
+    }
+}
+
+bool ckpt_weight_servable(const CkptWeight& w) {
+    return w.trivial || w.ggml_blocks || (w.imported && !w.paro && w.enc.n_planes > 0);
+}
+
+}  /* namespace */
+
 int CheckpointSources::answer(const std::string& name, const Program& prog, WeightSource* out) {
     std::lock_guard<std::mutex> lk(mu_);
     auto it = got_.find(name);
@@ -484,10 +542,11 @@ int CheckpointSources::answer(const std::string& name, const Program& prog, Weig
             refused_[name] = why;
             return st;
         }
+        normalize_for_serving(&w, ck_);
         it = got_.emplace(name, std::move(w)).first;
     }
     const CkptWeight& w = it->second;
-    if (!w.trivial && !w.ggml_blocks) {
+    if (!ckpt_weight_servable(w)) {
         refused_[name] = w.why;
         return RAD_E_UNSUPPORTED;
     }
@@ -500,7 +559,7 @@ int CheckpointSources::answer(const std::string& name, const Program& prog, Weig
 const CkptWeight* CheckpointSources::find(const std::string& name) const {
     std::lock_guard<std::mutex> lk(mu_);
     auto it = got_.find(name);
-    return it == got_.end() || (!it->second.trivial && !it->second.ggml_blocks) ? nullptr : &it->second;
+    return it == got_.end() || !ckpt_weight_servable(it->second) ? nullptr : &it->second;
 }
 
 std::string CheckpointSources::missing(const std::string& name) const {

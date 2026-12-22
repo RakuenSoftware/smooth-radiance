@@ -155,11 +155,21 @@ static int check_window(const RadModelMeta* meta, const Geom& g) {
 /* The quantisation descriptor is the selection key but is checked anyway: `--arch` can override
  * the architecture id at convert time, and a plugin handed the wrong checkpoint should say which
  * half disagrees rather than fail at a name map. */
+static bool is_imported_vllm_quant(const char* q) {
+    if (!q || !*q) return false;
+    return std::strcmp(q, "compressed-tensors") == 0 || std::strcmp(q, "awq") == 0 ||
+           std::strcmp(q, "gptq") == 0 || std::strcmp(q, "auto-round") == 0 ||
+           std::strcmp(q, "fbgemm_fp8") == 0 || std::strcmp(q, "modelopt") == 0 ||
+           std::strcmp(q, "quark") == 0;
+}
+
 static int check_format(const RadModelMeta* meta) {
     const char* q = meta->quant ? meta->quant : "";
-    if (*q && std::strncmp(q, "fp8", 3) != 0 && std::strncmp(q, "gguf_", 5) != 0) {
-        fprintf(stderr, "radiance: llama_fp8 serves an unquantised, block-scaled fp8 or GGUF "
-                        "checkpoint and this one declares '%s'\n", q);
+    if (*q && std::strncmp(q, "fp8", 3) != 0 && std::strncmp(q, "gguf_", 5) != 0 &&
+        !is_imported_vllm_quant(q)) {
+        fprintf(stderr, "radiance: llama_fp8 serves an unquantised, fp8, vLLM-quantised "
+                        "(compressed-tensors/awq/gptq/fbgemm_fp8/modelopt) or GGUF checkpoint "
+                        "and this one declares '%s'\n", q);
         return RAD_E_UNSUPPORTED;
     }
     if (meta->n_expert > 0) {
@@ -451,6 +461,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * resize before the layer loop keeps the layers sized here. */
     const int64_t q_dim = g.q_dim(), kv_dim = g.kv_dim();
     m.layers.resize((size_t)m.n_phys);
+    bool trunk_i8_rot = false;
     if (m.n_phys > 0 && !m.gguf) {
         const char* pre = "model.layers";
         RAD_ARCH_TRY(m.layers[0].attn.qkv.probe(
@@ -459,9 +470,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
               nm.ckpt("%s.0.self_attn.k_proj.weight", pre),
               nm.ckpt("%s.0.self_attn.v_proj.weight", pre) }));
         RadEncoding enc{};
-        m.trunk_i8 = weight_enc(b, nm.f("blk.0.attn_qkv.weight"), &enc) &&
-                     (linear_is_w8h(enc) || linear_is_wnh(enc));
-        if (m.trunk_i8) m.trunk_g8 = linear_w8h_group(enc);
+        if (weight_enc(b, nm.f("blk.0.attn_qkv.weight"), &enc)) {
+            trunk_i8_rot = linear_is_w8h(enc) || linear_is_wnh(enc);
+            m.trunk_i8 = trunk_i8_rot || linear_is_w8(enc);
+            if (m.trunk_i8) m.trunk_g8 = linear_w8h_group(enc);
+            if (linear_is_fp8(enc)) g.native_fp = true;
+        }
     }
     if (m.trunk_i8 && (g.n_embd % m.trunk_g8 || q_dim % m.trunk_g8 || g.n_ff % m.trunk_g8)) {
         fprintf(stderr, "radiance: llama: the int8 trunk keeps one scale a %lld of K, which does "
@@ -475,9 +489,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * the rotated forms: the norms write had_quant_act_i8g's codes for q|k|v and gate|up, the
      * gated product for the down projection, and the attention output's own quantiser for the
      * out-projection, so no projection declares one and the activation carries no E4M3 pair.
-     * Where a form is not declared (the CPU kernels), the producer keeps its E4M3 pair and each
-     * projection quantises its own input from the bf16 plane. */
-    if (m.trunk_i8) {
+     * Unrotated int8 trunks (vLLM W8A8 INT8) keep q8_fed=false so each linear quantises its
+     * own input via quant_act_i8g. */
+    if (trunk_i8_rot) {
         if (rad_op_declared(b, "rmsnorm_had_quant_i8g") &&
             (g.world != 2 || rad_op_declared(b, "ar_rmsnorm_had_quant_i8g")))
             m.a_h.q8_fed = m.a_h.q8_rot = true;

@@ -3613,14 +3613,23 @@ void Checkpoint::detect_import() {
                           "128x128 weight_block_size, which ErnieMx reads";
     } else if (qm == "fp8") {
         /* DeepSeek-V4's release: block-FP8 linears under `X.scale` e8m0 planes, and routed
-         * experts packed two e2m1 codes a byte under an e8m0 scale per 32 of K. */
+         * experts packed two e2m1 codes a byte under an e8m0 scale per 32 of K.
+         * vLLM dynamic/static per-tensor or per-channel FP8 omits `weight_block_size`: read
+         * through CtFp8 so each weight's scale plane (`weight_scale` / `weight_scale_inv`) is
+         * normalised for direct serving or conversion. Stock block-128 FP8 reads as plain FP8. */
         if (qc("scale_fmt") == "ue8m0" && qc("expert_dtype") == "fp4" && fp8_br_ == 32 &&
             fp8_bc_ == 32)
             import_ = Import::Fp8Mx;
-        else
+        else if (!qc("expert_dtype").empty() || qc("scale_fmt") == "ue8m0")
             import_why_ = "fp8 here is neither ue8m0 block scales in 32x32 blocks with packed "
                           "FP4 experts, which is the DeepSeek-V4 release form, nor a stock FP8 "
                           "checkpoint";
+        else if (qc("weight_block_size").empty())
+            import_ = Import::CtFp8;
+    } else if (qm == "fbgemm_fp8") {
+        /* Meta's Llama 3.1 FP8 (`fbgemm_fp8` in vLLM/HF): E4M3 weights with per-channel F32
+         * `X.weight_scale` [N, 1]. Read by the stock FP8 path via CtFp8. */
+        import_ = Import::CtFp8;
     } else if (qm == "auto-round") {
         /* AutoRound's GPTQ-compatible export; its own `auto_round` packing is not read. */
         const std::string pf = qc("packing_format");
@@ -3628,11 +3637,40 @@ void Checkpoint::detect_import() {
         else import_why_ = "AutoRound's packing_format '" + pf + "' is not one this reads; its "
                            "auto_round:auto_gptq export is";
     } else if (qm == "gptq") {
-        /* v1 (auto_gptq's) stores the zero point less one; gptq_v2 does not, and reading it as v1
-         * would shift every code by one. */
+        /* v1 (auto_gptq's) stores the zero point less one; gptq_v2 stores it directly. */
         const std::string cf = qc("checkpoint_format");
-        if (cf.empty() || cf == "gptq") import_ = Import::Gptq;
-        else import_why_ = "GPTQ's checkpoint_format '" + cf + "' is not one this reads; 'gptq' is";
+        if (cf.empty() || cf == "gptq") {
+            import_ = Import::Gptq;
+            gptq_v2_ = false;
+        } else if (cf == "gptq_v2") {
+            import_ = Import::Gptq;
+            gptq_v2_ = true;
+        } else {
+            import_why_ = "GPTQ's checkpoint_format '" + cf + "' is not one this reads; 'gptq' "
+                          "and 'gptq_v2' are";
+        }
+    } else if (qm == "gptq_marlin") {
+        import_why_ = "gptq_marlin stores repacked Marlin tiles, which are not read; use a "
+                      "standard 'gptq' or 'gptq_v2' checkpoint";
+    } else if (qm == "awq") {
+        /* AutoAWQ / vLLM GEMM 4-bit AWQ: qweight [K, N/8], qzeros [K/G, N/8], scales [K/G, N]. */
+        const std::string ver  = qc("version");
+        const std::string bits = qc("bits");
+        const std::string gs_s = qc("group_size");
+        const std::string zp   = qc("zero_point");
+        const long long gs = gs_s.empty() ? 128 : std::atoll(gs_s.c_str());
+        if ((ver.empty() || ver == "gemm") && (bits.empty() || bits == "4") &&
+            (zp.empty() || zp == "1" || zp == "true") && gs > 0 && gs % 128 == 0) {
+            import_ = Import::Awq;
+            awq_group_ = gs;
+        } else {
+            import_why_ = "AWQ here (version='" + ver + "', bits='" + bits + "', group_size='" +
+                          gs_s + "') is not one this reads; 4-bit GEMM AWQ with zero_point and "
+                          "group_size a multiple of 128 is";
+        }
+    } else if (qm == "awq_marlin") {
+        import_why_ = "awq_marlin stores repacked Marlin tiles, which are not read; use a "
+                      "standard GEMM 'awq' checkpoint";
     } else if (qm == "quark") {
         const std::string w = "global_quant_config.weight.";
         /* Quark can retain block-FP8 attention/MTP weights alongside MXFP4 experts.
@@ -3699,7 +3737,7 @@ void Checkpoint::detect_import() {
             }
         std::string why;
         int64_t group = 0;
-        int n_int4 = 0, n_nvfp4 = 0, n_fp8 = 0, n_asym = 0;
+        int n_int4 = 0, n_int8 = 0, n_nvfp4 = 0, n_fp8 = 0, n_asym = 0;
         if (groups.empty()) why = "its quantization_config names no config group";
         for (const std::string& g : groups) {
             if (!why.empty()) break;
@@ -3713,17 +3751,30 @@ void Checkpoint::detect_import() {
                     why = "config group '" + g + "' is nvfp4-pack-quantized but its weights are not "
                           "4-bit floats in groups of 16";
                 ++n_nvfp4;
-            } else if (f == "float-quantized") {
+            } else if (f == "float-quantized" || f == "fp8-quantized" ||
+                       (f == "naive-quantized" && qc(w + "type") == "float" &&
+                        qc(w + "num_bits") == "8")) {
                 if (qc(w + "num_bits") != "8" || qc(w + "type") != "float")
-                    why = "config group '" + g + "' is float-quantized but its weights are not "
+                    why = "config group '" + g + "' is " + f + " but its weights are not "
                           "8-bit floats";
                 ++n_fp8;
+            } else if (f == "int-quantized") {
+                /* W8A8 INT8 (RedHatAI/NeuralMagic *-quantized.w8a8): signed int8 weights with
+                 * per-channel, per-tensor or group-128 scales. Static input_scale tensors are
+                 * ignored; activations are quantised dynamically per 128-group at serve time. */
+                if (qc(w + "num_bits") != "8" || qc(w + "type") != "int" ||
+                    qc(w + "symmetric") == "0")
+                    why = "config group '" + g + "' is int-quantized but its weights are not "
+                          "symmetric 8-bit ints";
+                ++n_int8;
             } else if (f == "pack-quantized") {
                 const std::string gs = qc(w + "group_size");
                 const long long gn = gs.empty() ? 0 : std::atoll(gs.c_str());
                 const std::string ao = qc(w + "actorder");
-                if (qc("format") != "pack-quantized")
-                    why = "its format is '" + qc("format") + "', and an int4 group is read only "
+                const std::string tf = qc("format");
+                const std::string dyn = qc(w + "dynamic");
+                if (!tf.empty() && tf != "pack-quantized" && tf != "mixed-precision")
+                    why = "its format is '" + tf + "', and an int4 group is read only "
                           "in a pack-quantized config";
                 else if (ao == "group" || ao == "dynamic")
                     why = "config group '" + g + "' has act-order '" + ao + "', which reorders "
@@ -3732,7 +3783,7 @@ void Checkpoint::detect_import() {
                           "contiguous) or none is read";
                 else if (qc(w + "num_bits") != "4" || qc(w + "type") != "int" ||
                          (qc(w + "symmetric") != "1" && qc(w + "symmetric") != "0") ||
-                         qc(w + "strategy") != "group" || qc(w + "dynamic") != "0" || gn <= 0 ||
+                         qc(w + "strategy") != "group" || (!dyn.empty() && dyn != "0") || gn <= 0 ||
                          (!ao.empty() && ao != "static" && ao != "weight") ||
                          any_under("config_groups." + g + ".input_activations."))
                     why = "config group '" + g + "' is not 4-bit int weights in groups, packed, "
@@ -3747,18 +3798,22 @@ void Checkpoint::detect_import() {
                 why = "config group '" + g + "' is in the format '" + f + "'";
             }
         }
-        if (why.empty() && n_int4 && (n_nvfp4 || n_fp8))
-            why = "it mixes pack-quantized int4 groups with float ones";
+        if (why.empty() && n_int4 && (n_nvfp4 || n_fp8 || n_int8))
+            why = "it mixes pack-quantized int4 groups with other formats";
+        if (why.empty() && n_int8 && (n_nvfp4 || n_fp8))
+            why = "it mixes int-quantized int8 groups with float ones";
         if (why.empty() && n_asym && n_asym != n_int4)
             why = "it mixes symmetric and asymmetric int4 groups";
         if (!why.empty()) {
             import_why_ = "compressed-tensors: " + why + "; the formats read are pack-quantized "
-                          "(int4, symmetric or with a zero point), nvfp4-pack-quantized and "
-                          "float-quantized (8-bit float)";
+                          "(int4, symmetric or with a zero point), int-quantized (symmetric int8), "
+                          "nvfp4-pack-quantized and float-quantized (8-bit float)";
         } else if (n_int4) {
             import_ = Import::CtInt4;
             ct_group_ = group;
             ct_asym_ = n_asym > 0;
+        } else if (n_int8) {
+            import_ = Import::CtInt8;
         } else {
             import_ = n_nvfp4 ? Import::Nvfp4 : Import::CtFp8;
         }
@@ -4515,6 +4570,65 @@ int Checkpoint::import_piece(const std::string& name, const SrcTensor** codes,
         return commit(push_view(std::move(pv)), push_view(std::move(sv)));
     }
 
+    if (im == Import::CtInt8) {
+        /* compressed-tensors W8A8 INT8: `X.weight` I8 [N, K] beside float `X.weight_scale`
+         * ([N, 1], [N], [1]/scalar, or [N, K/128]). Non-I8 weights (embeddings, norms, lm_head)
+         * read stock via RAD_E_NOTFOUND. */
+        const SrcTensor* w = find(name);
+        if (!w || w->rad_dtype != RAD_I8 || w->shape.size() != 2) return RAD_E_NOTFOUND;
+        const SrcTensor* sc = find(name + "_scale");
+        if (!sc) sc = find(name + "_scale_inv");
+        if (!sc || !is_float_dt(sc->rad_dtype))
+            return refuse(RAD_E_FORMAT, "'" + name + "' is int8 with no float '" + name +
+                                        "_scale' beside it");
+        const int64_t N = w->shape[0], K = w->shape[1];
+        const bool one = sc->shape.empty() || sc->numel() == 1;
+        const bool row1 = sc->shape.size() == 1 && sc->shape[0] == N;
+        const bool row2 = sc->shape.size() == 2 && sc->shape[0] == N && sc->shape[1] == 1;
+        const bool grp  = sc->shape.size() == 2 && sc->shape[0] == N && K % 128 == 0 &&
+                          sc->shape[1] == K / 128;
+        if (!one && !row1 && !row2 && !grp)
+            return refuse(RAD_E_SHAPE, "'" + sc->name + "' is not a per-tensor, per-row or "
+                                       "128-group scale of '" + name + "'");
+        return commit(w, sc);
+    }
+
+    if (im == Import::Awq) {
+        /* AutoAWQ / vLLM GEMM 4-bit AWQ: `base.qweight` I32 [K, N/8], `base.qzeros` I32 [G, N/8],
+         * `base.scales` float [G, N] (AWQ nibble order along N). */
+        std::string base;
+        if (!weight_base(name, &base)) return RAD_E_NOTFOUND;
+        const SrcTensor* qw = find(base + ".qweight");
+        if (!qw) return RAD_E_NOTFOUND;
+        const SrcTensor* sc = find(base + ".scales");
+        const SrcTensor* qz = find(base + ".qzeros");
+        const std::string what = "'" + qw->name + "'";
+        if (qw->rad_dtype != RAD_I32 || qw->shape.size() != 2)
+            return refuse(RAD_E_FORMAT, what + " is not an int32 [K, N/8] AWQ matrix");
+        if (!sc || sc->shape.size() != 2 || !is_float_dt(sc->rad_dtype))
+            return refuse(RAD_E_FORMAT, what + " has no float [groups, N] '" + base +
+                                        ".scales' beside it");
+        if (!qz || qz->rad_dtype != RAD_I32 || qz->shape.size() != 2)
+            return refuse(RAD_E_FORMAT, what + " has no int32 '" + base + ".qzeros' beside it");
+        const int64_t K = qw->shape[0], N = qw->shape[1] * 8, G = sc->shape[0];
+        if (N <= 0 || K <= 0 || G <= 0 || K % G || sc->shape[1] != N ||
+            qz->shape[0] != G || qz->shape[1] != N / 8)
+            return refuse(RAD_E_SHAPE, what + " planes do not fit a [" + std::to_string(N) + ", " +
+                                       std::to_string(K) + "] AWQ weight");
+        const int64_t group = K / G;
+        if (K % 128 || group % 128)
+            return refuse(RAD_E_UNSUPPORTED, what + " has groups of " + std::to_string(group) +
+                                             " columns; the imported form scales a 128 of K, so "
+                                             "the group must be a multiple of 128");
+        SrcTensor c = *qw;
+        c.name = name;
+        c.rad_dtype = RAD_U4;
+        c.shape = { N, K };
+        c.awq_group = group;
+        c.awq_zero = qz;
+        return commit(push_view(std::move(c)), sc);
+    }
+
     /* GPTQ-packed: `X.weight` ships as X.qweight, X.scales, X.qzeros and optionally X.g_idx. */
     std::string base;
     if (!weight_base(name, &base)) return RAD_E_NOTFOUND;
@@ -4547,20 +4661,23 @@ int Checkpoint::import_piece(const std::string& name, const SrcTensor** codes,
     if (qz->shape[0] != G)
         return refuse(RAD_E_SHAPE, "'" + qz->name + "' has " + std::to_string(qz->shape[0]) +
                                    " rows for " + std::to_string(G) + " groups");
-    const uint32_t zero = bits == 4 ? 0x77777777u : 0x7f7f7f7fu;
+    const uint32_t sym_zero = bits == 4 ? (gptq_v2_ ? 0x88888888u : 0x77777777u)
+                                        : (gptq_v2_ ? 0x80808080u : 0x7f7f7f7fu);
+    bool all_sym = true;
     for (int64_t i = 0; i < qz->numel(); ++i) {
         uint32_t v;
         std::memcpy(&v, (const uint8_t*)qz->data + i * 4, 4);
-        if (v != zero)
-            return refuse(RAD_E_UNSUPPORTED, "'" + qz->name + "' holds a zero point other than "
-                                             "the symmetric one; an asymmetric weight is not read");
+        if (v != sym_zero) { all_sym = false; break; }
     }
     RAD_TRY(check_in_order_gidx(find(base + ".g_idx"), K, group, /*allow_i64=*/false));
     SrcTensor c = *qw;
-    c.rad_dtype = bits == 4 ? RAD_I4 : RAD_I8;
+    c.rad_dtype = all_sym ? (bits == 4 ? RAD_I4 : RAD_I8)
+                          : (bits == 4 ? RAD_U4 : RAD_U8);
     c.shape = { N, K };
     c.gptq_bits = (int32_t)bits;
     c.gptq_group = group;
+    c.gptq_v2 = gptq_v2_;
+    c.gptq_zero = all_sym ? nullptr : qz;
     return commit(push_view(std::move(c)), sc);
 }
 
@@ -6165,25 +6282,54 @@ int ckpt_resolve(Checkpoint& ck, const Program& prog, const std::string& name, b
                        ", which rad-convert imports with its zero points and rotation tables -- "
                        "serve the container it writes";
         }
+    } else if (p0.awq_group) {
+        /* AutoAWQ / vLLM GEMM 4-bit AWQ: asymmetric u4 codes with f16/bf16/f32 scales and u4
+         * zero points per group of K, normalized onto 128-wide scale groups along K. */
+        out->imported = true;
+        for (size_t k = 1; k < out->pieces.size() && out->imported; ++k)
+            if (out->pieces[k]->awq_group != p0.awq_group ||
+                out->scales[k]->rad_dtype != out->scales[0]->rad_dtype) {
+                out->imported = false;
+                out->why = "its AWQ pieces differ in group or scale dtype";
+            }
+        if (out->imported && d != 0 && out->pieces.size() > 1) {
+            out->imported = false;
+            out->why = "its AWQ pieces are joined along a column, across their groups";
+        }
+        if (out->imported) {
+            set_enc("affine", RAD_U4, RAD_F16, 1, 128, "zero", RAD_U4, 1, 128);
+            out->why = "it is AWQ int4, which is imported onto u4*f16[1x128]-u4[1x128]";
+        }
     } else if (p0.gptq_bits) {
         /* GPTQ-packed: one width and group throughout, joined only along rows (a column join
-         * would put two pieces' groups in one scale block). */
+         * would put two pieces' groups in one scale block). Symmetric weights keep signed codes
+         * and bf16 scales; asymmetric weights keep unsigned codes with a zero plane. */
         out->imported = true;
         for (size_t k = 1; k < out->pieces.size() && out->imported; ++k)
             if (out->pieces[k]->gptq_bits != p0.gptq_bits ||
-                out->pieces[k]->gptq_group != p0.gptq_group) {
+                out->pieces[k]->gptq_group != p0.gptq_group ||
+                !out->pieces[k]->gptq_zero != !p0.gptq_zero ||
+                out->pieces[k]->gptq_v2 != p0.gptq_v2) {
                 out->imported = false;
-                out->why = "its GPTQ-packed pieces differ in width or group";
+                out->why = "its GPTQ-packed pieces differ in width, group or zero point";
             }
         if (out->imported && d != 0 && out->pieces.size() > 1) {
             out->imported = false;
             out->why = "its GPTQ-packed pieces are joined along a column, across their groups";
         }
         if (out->imported) {
-            set_enc("affine", dt, RAD_BF16, 1, 128);
-            out->why = "it is GPTQ-packed int" + std::to_string(p0.gptq_bits) + ", which "
-                       "rad-convert imports with its scales rounded to bf16 -- serve the "
-                       "container it writes";
+            if (p0.gptq_zero) {
+                const uint32_t zdt = (p0.gptq_v2 && p0.gptq_bits == 4) ? (uint32_t)RAD_U4
+                                                                       : (uint32_t)RAD_U8;
+                set_enc("affine", dt, RAD_F16, 1, 128, "zero", zdt, 1, 128);
+                out->why = "it is asymmetric GPTQ int" + std::to_string(p0.gptq_bits) +
+                           ", which is imported with its zero points";
+            } else {
+                set_enc("affine", dt, RAD_BF16, 1, 128);
+                out->why = "it is GPTQ-packed int" + std::to_string(p0.gptq_bits) + ", which "
+                           "rad-convert imports with its scales rounded to bf16 -- serve the "
+                           "container it writes";
+            }
         }
     } else if (ck.imports_at(p0.name) == Checkpoint::Import::PerTensor && scaled) {
         /* Inkling 2's per-tensor experts (import_expert): one piece, its codes and scales as the
@@ -6352,6 +6498,19 @@ int ckpt_resolve(Checkpoint& ck, const Program& prog, const std::string& name, b
             set_enc("affine", dt, sdt, n_row || n_rowblk ? 1 : br,
                     n_row ? 0 : bc);
         }
+    } else if (dt == RAD_I8 && scaled && ck.imports_at(p0.name) == Checkpoint::Import::CtInt8) {
+        /* compressed-tensors W8A8 INT8: I8 codes with per-tensor, per-row or group-128 float
+         * scales, normalized to i8*bf16[1x128] (unrotated W8A8). */
+        if (d != 0 && out->pieces.size() > 1) {
+            out->why = "its int8 pieces are joined along a column, across their scale planes";
+        } else if (out->cols % 128) {
+            out->why = "its int8 weight has " + std::to_string(out->cols) +
+                       " columns, not a multiple of 128";
+        } else {
+            out->imported = true;
+            set_enc("affine", RAD_I8, RAD_BF16, 1, 128);
+            out->why = "it is compressed-tensors int8, imported onto i8*bf16[1x128]";
+        }
     } else if (p0.ct_group) {
         /* CT-INT4: one group throughout, joined only along rows, as GPTQ. A symmetric weight's
          * codes become signed i4 (the offset removed at relayout); an asymmetric one keeps its u4
@@ -6445,6 +6604,26 @@ int ct_zero_at(const SrcTensor& t, int64_t n, int64_t g) {
     return (int)((w >> ((n % 8) * 4)) & 0xFu);
 }
 
+/* AWQ nibble order: column c of an 8-column word lives in nibble awq_nib(c). */
+int awq_nib(int c) { return (c & 1) == 0 ? (c >> 1) : 4 + (c >> 1); }
+
+int awq_zero_at(const SrcTensor& t, int64_t n, int64_t g) {
+    const SrcTensor& z = *t.awq_zero;
+    uint32_t w;
+    std::memcpy(&w, (const uint8_t*)z.data + (g * z.shape[1] + n / 8) * 4, 4);
+    return (int)((w >> (4 * awq_nib((int)(n % 8)))) & 0xFu);
+}
+
+int gptq_zero_at(const SrcTensor& t, int64_t n, int64_t g) {
+    const SrcTensor& z = *t.gptq_zero;
+    const int64_t per = 32 / t.gptq_bits;
+    const uint32_t mask = (1u << t.gptq_bits) - 1u;
+    uint32_t w;
+    std::memcpy(&w, (const uint8_t*)z.data + (g * z.shape[1] + n / per) * 4, 4);
+    const int raw = (int)((w >> ((n % per) * t.gptq_bits)) & mask);
+    return t.gptq_v2 ? raw : (raw + 1);
+}
+
 /* One PEFT stacked-expert patch (LoraPatch's n_expert form) added into elements [e, e + n) of `t`,
  * `out` holding them in f32: each row's expert and its rank-r delta, rounded to the tensor's
  * dtype as the plain form does. */
@@ -6497,13 +6676,24 @@ int piece_f32(const SrcTensor& t, int64_t e, int64_t n, float* out) {
         }
         return RAD_OK;
     }
+    if (t.awq_group) {
+        /* AWQ GEMM: qweight is int32 [K, N/8] in AWQ nibble order along N. */
+        const int64_t N = t.shape[0], K = t.shape[1];
+        for (int64_t i = 0; i < n; ++i) {
+            const int64_t row = (e + i) / K, k = (e + i) % K;
+            uint32_t w;
+            std::memcpy(&w, (const uint8_t*)t.data + (k * (N / 8) + row / 8) * 4, 4);
+            out[i] = (float)((w >> (4 * awq_nib((int)(row % 8)))) & 0xFu);
+        }
+        return RAD_OK;
+    }
     if (t.gptq_bits) {
         /* Element (row, k) of the logical [N, K] matrix is field k % (32/bits) of word
-         * [k / (32/bits), row], less the zero point. */
+         * [k / (32/bits), row], less the zero point for symmetric weights. */
         const int64_t N = t.shape[0], K = t.shape[1];
         const int64_t per = 32 / t.gptq_bits;
         const uint32_t mask = (1u << t.gptq_bits) - 1u;
-        const int zp = 1 << (t.gptq_bits - 1);
+        const int zp = t.gptq_zero ? 0 : (1 << (t.gptq_bits - 1));
         for (int64_t i = 0; i < n; ++i) {
             const int64_t row = (e + i) / K, k = (e + i) % K;
             uint32_t w;
@@ -6690,7 +6880,7 @@ int ckpt_rows_f32(const CkptWeight& w, int64_t r0, int64_t nr, float* out, std::
      * group's zero point subtracted first, (q - zero) * scale. Both factors are small integers
      * times one float, so the f32 value is exact. An NVFP4 import has neither group and takes the
      * scale-plane form below. */
-    if (w.imported && (w.pieces[0]->gptq_group || w.pieces[0]->ct_group)) {
+    if (w.imported && (w.pieces[0]->gptq_group || w.pieces[0]->ct_group || w.pieces[0]->awq_group)) {
         int64_t base = 0;
         for (size_t k = 0; k < w.pieces.size(); ++k) {
             const SrcTensor& pk = *w.pieces[k];
@@ -6700,10 +6890,14 @@ int ckpt_rows_f32(const CkptWeight& w, int64_t r0, int64_t nr, float* out, std::
                 for (int64_t c = 0; c < w.cols; ++c) {
                     float& v = out[(r - r0) * w.cols + c];
                     if (pk.ct_zero) v -= (float)ct_zero_at(pk, r - base, c / pk.ct_group);
-                    v *= rad_load_f32(
-                        sk.data, sk.rad_dtype,
-                        pk.ct_group ? (r - base) * (w.cols / pk.ct_group) + c / pk.ct_group
-                                    : (c / pk.gptq_group) * pr + (r - base));
+                    else if (pk.awq_zero) v -= (float)awq_zero_at(pk, r - base, c / pk.awq_group);
+                    else if (pk.gptq_zero) v -= (float)gptq_zero_at(pk, r - base, c / pk.gptq_group);
+                    const int64_t sidx = pk.ct_group
+                        ? (r - base) * (w.cols / pk.ct_group) + c / pk.ct_group
+                        : pk.awq_group
+                            ? (c / pk.awq_group) * pr + (r - base)
+                            : (c / pk.gptq_group) * pr + (r - base);
+                    v *= rad_load_f32(sk.data, sk.rad_dtype, sidx);
                 }
             base += pr;
         }
@@ -6730,17 +6924,23 @@ int ckpt_rows_f32(const CkptWeight& w, int64_t r0, int64_t nr, float* out, std::
             rad_enc_view((uint32_t)pk.shape.size(), pk.shape.data(), &pr, &pc);
             const int64_t br = br0 > 0 ? br0 : pr, bc = bc0 > 0 ? bc0 : pc;
             const int64_t sc = (pc + bc - 1) / bc;
-            /* A piece's single scale (FP8 per tensor) covers every one of its rows. */
+            /* A piece's single scale (FP8/INT8 per tensor) covers every one of its rows;
+             * a per-row scale ([N] or [N, 1]) has 1 column even when `enc` expands it to 128-wide
+             * groups (CtInt8). */
             const bool one = per_tensor_scale(sk, pr);
+            const bool row_only = !one && (sk.shape.size() == 1 ||
+                                           (br == 1 && sk.shape.size() == 2 &&
+                                            sk.shape[0] == pr && sk.shape[1] == 1));
             const float lv = k < w.levels.size() && w.levels[k]
                                  ? rad_load_f32(w.levels[k]->data, RAD_F32, 0) : 1.0f;
             for (int64_t r = std::max(r0, base); r < std::min(r0 + nr, base + pr); ++r)
                 for (int64_t c = 0; c < w.cols; ++c) {
                     /* Scale, then level: the order the golden reference multiplies in, so the
                      * product rounds the same way (a combined factor differs in the last bit). */
-                    out[(r - r0) * w.cols + c] *=
-                        rad_load_f32(sk.data, sk.rad_dtype,
-                                     one ? 0 : ((r - base) / br) * sc + c / bc);
+                    const int64_t sidx = one ? 0
+                                       : row_only ? (r - base)
+                                       : ((r - base) / br) * sc + c / bc;
+                    out[(r - r0) * w.cols + c] *= rad_load_f32(sk.data, sk.rad_dtype, sidx);
                     out[(r - r0) * w.cols + c] *= lv;
                 }
             base += pr;
@@ -6817,11 +7017,11 @@ int ckpt_import_form(CkptWeight* w, const ImportForm& f, std::string* why) {
     RadEncoding e{};
     rad_enc_copy_str(e.scheme, "affine");
 
-    if (w->imported && (p0.gptq_group || p0.ct_group)) {
-        /* An integer grid: GPTQ's or CT-INT4's codes, a scale per group and, when asymmetric, a
-         * zero point. */
-        const int bits = p0.ct_group ? 4 : p0.gptq_bits;
-        const bool asym = p0.ct_zero != nullptr;
+    if (w->imported && (p0.gptq_group || p0.ct_group || p0.awq_group)) {
+        /* An integer grid: GPTQ's, AWQ's, or CT-INT4's codes, a scale per group and, when
+         * asymmetric, a zero point. */
+        const int bits = (p0.ct_group || p0.awq_group) ? 4 : p0.gptq_bits;
+        const bool asym = p0.ct_zero != nullptr || p0.awq_zero != nullptr || p0.gptq_zero != nullptr;
         if (f.block[0] || f.block[1])
             return refuse(RAD_E_INVAL, "'" + w->name + "' is an integer grid (" + en + "); the "
                                        "import rule's block= re-grids an FP8 scale, not a group");
@@ -6837,8 +7037,11 @@ int ckpt_import_form(CkptWeight* w, const ImportForm& f, std::string* why) {
             return refuse(RAD_E_INVAL, "'" + w->name + "' is a symmetric grid (" + en + ") and has "
                                        "no zero point for zero= to store; codes=u" +
                                        std::to_string(bits) + " makes one");
+        const uint32_t def_zdt = (p0.gptq_zero && (!p0.gptq_v2 || bits == 8))
+                                     ? (uint32_t)RAD_U8
+                                     : (uint32_t)RAD_U4;
         const uint32_t zdt = f.zero != RAD_DT_INVALID ? f.zero
-                           : asym ? (uint32_t)RAD_U4 : (uint32_t)RAD_DT_INVALID;
+                           : asym ? def_zdt : (uint32_t)RAD_DT_INVALID;
         if (unsign && zdt == RAD_DT_INVALID)
             return refuse(RAD_E_INVAL, "the import rule's codes=" + std::string(rad_dtype_name(f.codes)) +
                                        " makes '" + w->name + "' unsigned and needs zero= for the "
@@ -7933,18 +8136,9 @@ int ckpt_plane_rows(const CkptWeight& w, int k, int64_t r0, int64_t nr, void* ds
         }
         return RAD_OK;
     }
-    if (w.imported && !w.paro && (w.pieces[0]->gptq_group || w.pieces[0]->ct_group)) {
-        /* GPTQ-packed and CT-INT4, re-laid row by row. Both store each code plus 2^(bits-1)
-         * (GPTQ's symmetric zero point, CT's packing offset), so a signed code is the stored field
-         * with its top bit flipped and an unsigned one (CT's asymmetric codes, or an `import`
-         * rule's codes=uN) is the field as stored.
-         *   codes  GPTQ: a column of the qweight, its words' bytes in order (int4: two codes a
-         *          byte, low nibble first); CT: a row of the packed words, already in that order
-         *   scale  GPTQ: a column of the scale tensor, one per 128 of K; CT: a row of the scale
-         *          tensor, one per group. Stored in the plane's dtype, rounded to nearest (bf16
-         *          by default for GPTQ, as shipped for CT)
-         *   zero   CT's asymmetric zero point as stored, or 2^(bits-1) for a symmetric grid an
-         *          `import` rule made unsigned */
+    if (w.imported && !w.paro &&
+        (w.pieces[0]->gptq_group || w.pieces[0]->ct_group || w.pieces[0]->awq_group)) {
+        /* GPTQ-packed, AWQ GEMM, and CT-INT4, re-laid row by row. */
         const std::string role = w.enc.plane[k].role;
         const bool unsign = unsigned_int_dt(w.enc.plane[0].dtype);
         int64_t base = 0;
@@ -7952,15 +8146,26 @@ int ckpt_plane_rows(const CkptWeight& w, int k, int64_t r0, int64_t nr, void* ds
             const SrcTensor& c = *w.pieces[p];
             const SrcTensor& s = *w.scales[p];
             const int64_t N = c.shape[0], K = c.shape[1];
-            const int bits = c.ct_group ? 4 : c.gptq_bits;
+            const int bits = (c.ct_group || c.awq_group) ? 4 : c.gptq_bits;
             const uint8_t flip = unsign ? 0 : bits == 4 ? 0x88 : 0x80;
-            /* Scales a row: one per CT group, or one per 128 of K for GPTQ. */
+            /* Scales a row: one per CT group, or one per 128 of K for GPTQ / AWQ. */
             const int64_t gs = c.ct_group ? c.ct_group : 128, G = K / gs;
             for (int64_t r = std::max(r0, base); r < std::min(r0 + nr, base + N); ++r) {
                 const int64_t n = r - base;
                 if (role == "codes" && c.ct_group) {
                     const uint8_t* q = (const uint8_t*)c.data + n * (K / 2);
                     for (int64_t i = 0; i < K / 2; ++i) *o++ = q[i] ^ flip;
+                } else if (role == "codes" && c.awq_group) {
+                    const uint8_t* q = (const uint8_t*)c.data;
+                    const int sh = 4 * awq_nib((int)(n % 8));
+                    for (int64_t kk = 0; kk < K; kk += 2) {
+                        uint32_t w0, w1;
+                        std::memcpy(&w0, q + ((kk + 0) * (N / 8) + n / 8) * 4, 4);
+                        std::memcpy(&w1, q + ((kk + 1) * (N / 8) + n / 8) * 4, 4);
+                        const uint8_t lo = (uint8_t)((w0 >> sh) & 0xFu);
+                        const uint8_t hi = (uint8_t)((w1 >> sh) & 0xFu);
+                        *o++ = (uint8_t)(lo | (hi << 4));
+                    }
                 } else if (role == "codes") {
                     const uint8_t* q = (const uint8_t*)c.data;
                     for (int64_t wi = 0; wi < K * c.gptq_bits / 32; ++wi) {
@@ -7969,16 +8174,28 @@ int ckpt_plane_rows(const CkptWeight& w, int k, int64_t r0, int64_t nr, void* ds
                         for (int b = 0; b < 4; ++b) *o++ = (uint8_t)(v >> (8 * b)) ^ flip;
                     }
                 } else if (role == "scale") {
-                    for (int64_t g = 0; g < G; ++g)
-                        rad_store_f32(o, dt, g, rad_load_f32(s.data, s.rad_dtype,
-                                                             c.ct_group ? n * G + g
-                                                                        : ((g * 128) / c.gptq_group) * N + n));
+                    for (int64_t g = 0; g < G; ++g) {
+                        const int64_t sidx = c.ct_group
+                            ? n * G + g
+                            : c.awq_group
+                                ? ((g * 128) / c.awq_group) * N + n
+                                : ((g * 128) / c.gptq_group) * N + n;
+                        rad_store_f32(o, dt, g, rad_load_f32(s.data, s.rad_dtype, sidx));
+                    }
                     o += G * eb;
                 } else if (role == "zero") {
                     const int64_t zb = rad_enc_row_bytes(dt, G);
                     std::memset(o, 0, (size_t)zb);
-                    for (int64_t g = 0; g < G; ++g)
-                        rad_store_code(o, dt, g, c.ct_zero ? ct_zero_at(c, n, g) : 1 << (bits - 1));
+                    for (int64_t g = 0; g < G; ++g) {
+                        const int zv = c.ct_zero
+                            ? ct_zero_at(c, n, g)
+                            : c.awq_zero
+                                ? awq_zero_at(c, n, (g * 128) / c.awq_group)
+                                : c.gptq_zero
+                                    ? gptq_zero_at(c, n, (g * 128) / c.gptq_group)
+                                    : (1 << (bits - 1));
+                        rad_store_code(o, dt, g, zv);
+                    }
                     o += zb;
                 } else {
                     return refuse(RAD_E_STATE, "plane '" + role + "' is not one of an integer grid");
@@ -8037,10 +8254,13 @@ int ckpt_plane_rows(const CkptWeight& w, int k, int64_t r0, int64_t nr, void* ds
         std::vector<float> fbuf;
         auto copy_run = [&](const SrcTensor& s, int64_t e, int64_t n) -> int {
             if ((e * bits) % 8 || (n * bits) % 8) return RAD_E_SHAPE;
-            if (s.loras.empty()) {
+            if (s.loras.empty() && s.rad_dtype == dt) {
                 std::memcpy(o, (const uint8_t*)s.data + e * bits / 8, (size_t)(n * bits / 8));
             } else {
-                if (s.rad_dtype != dt) return RAD_E_UNSUPPORTED;
+                const bool float_cvt =
+                    (s.rad_dtype == RAD_F16 || s.rad_dtype == RAD_BF16 || s.rad_dtype == RAD_F32) &&
+                    (dt == RAD_F16 || dt == RAD_BF16 || dt == RAD_F32);
+                if (s.rad_dtype != dt && !float_cvt) return RAD_E_UNSUPPORTED;
                 fbuf.resize((size_t)n);
                 const int rc = piece_f32(s, e, n, fbuf.data());
                 if (rc != RAD_OK) return rc;
@@ -8064,6 +8284,31 @@ int ckpt_plane_rows(const CkptWeight& w, int k, int64_t r0, int64_t nr, void* ds
         j.init(src, w.concat_dim);
         return j.walk(r0 * pc, (r0 + nr) * pc,
                       [&](int p, int64_t e, int64_t n) { return copy_run(*src[(size_t)p], e, n); });
+    }
+    /* An imported INT8 weight (CtInt8): broadcast per-tensor/per-row scale or convert per-group
+     * scale into [nr, pc] of `dt` (bf16). */
+    if (w.imported && k > 0 && w.enc.plane[0].dtype == RAD_I8) {
+        int64_t base = 0;
+        for (size_t p = 0; p < w.pieces.size(); ++p) {
+            const SrcTensor& s = *src[p];
+            const int64_t Np = w.pieces[p]->shape[0];
+            const bool one = per_tensor_scale(s, Np);
+            const bool row_only = !one && (s.shape.size() == 1 ||
+                                           (s.shape.size() == 2 && s.shape[1] == 1));
+            for (int64_t r = std::max(r0, base); r < std::min(r0 + nr, base + Np); ++r) {
+                const int64_t n = r - base;
+                if (one || row_only) {
+                    const float v = rad_load_f32(s.data, s.rad_dtype, one ? 0 : n);
+                    for (int64_t j = 0; j < pc; ++j) rad_store_f32(o, dt, j, v);
+                } else {
+                    for (int64_t j = 0; j < pc; ++j)
+                        rad_store_f32(o, dt, j, rad_load_f32(s.data, s.rad_dtype, n * pc + j));
+                }
+                o += pc * eb;
+            }
+            base += Np;
+        }
+        return RAD_OK;
     }
     /* An FP8 scale shipped once per row or per tensor and written per row (a per-tensor piece's
      * scale repeated), or over the block grid an `import` rule asks for, rounded to the plane's

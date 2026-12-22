@@ -11,6 +11,7 @@
 #include "format/checkpoint.h"
 #include "format/encoding.h"
 #include "format/recipe.h"
+#include "build/startup.h"
 #include "../libquant/lq_ggml_planes.h"
 #include "../libquant/lq_ggml_dequant.h"
 #include "rad_plugin.h"
@@ -882,9 +883,6 @@ TEST(an_import_refuses_what_it_cannot_read) {
         expect_resolve_fail(ck, map("x", RAD_MAP_COPY, { "x.weight" }), expect);
     };
     std::vector<T> ts = gptq(128, 4, true);
-    ts[2].bytes[0] = 0x76;
-    refused(ts, "symmetric");
-    ts = gptq(128, 4, true);
     ((int32_t*)ts[3].bytes.data())[0] = 1;
     refused(ts, "act-order");
     refused(gptq(64, 5, false), "multiple of 128");    /* four scale rows for 256 columns */
@@ -3639,13 +3637,13 @@ TEST(a_compressed_tensors_release_in_an_unread_form_is_refused_by_name) {
     {
         const char* cfg =
             "{\"model_type\":\"qwen3_5\",\"quantization_config\":{\"quant_method\":"
-            "\"compressed-tensors\",\"format\":\"int-quantized\",\"config_groups\":{"
-            "\"group_0\":{\"format\":\"int-quantized\",\"weights\":{\"num_bits\":8,"
+            "\"compressed-tensors\",\"format\":\"marlin-24\",\"config_groups\":{"
+            "\"group_0\":{\"format\":\"marlin-24\",\"weights\":{\"num_bits\":4,"
             "\"type\":\"int\"}}}}}";
         Checkpoint ck;
         REQUIRE_OK(open_ck(ck, { bf16("x", { 2, 2 }, 0) }, cfg));
         CHECK(ck.imports() == Checkpoint::Import::None);
-        CHECK(ck.import_refusal().find("int-quantized") != std::string::npos);
+        CHECK(ck.import_refusal().find("marlin-24") != std::string::npos);
         CHECK(ck.import_refusal().find("nvfp4-pack-quantized") != std::string::npos);
     }
 }
@@ -6454,5 +6452,212 @@ TEST(the_mistrallarge5_release_expert_planes_are_its_file_bytes) {
         REQUIRE_EQ(ckpt_plane_rows(w, 1, 0, w.rows, sp.data(), &why), RAD_OK);
         CHECK(cp == codes);
         CHECK(sp == scales);
+    }
+}
+
+/* vLLM compressed-tensors W8A8 INT8 (`int-quantized`): symmetric int8 weights with per-row or
+ * per-tensor float scales normalize onto `i8*bf16[1x128]` and decode cleanly. */
+TEST(vllm_compressed_tensors_w8a8_int8_imports_and_serves) {
+    const char* cfg =
+        "{\"model_type\":\"llama\",\"quantization_config\":{\"quant_method\":"
+        "\"compressed-tensors\",\"format\":\"int-quantized\",\"config_groups\":{"
+        "\"group_0\":{\"format\":\"int-quantized\",\"weights\":{\"num_bits\":8,"
+        "\"type\":\"int\",\"symmetric\":true,\"strategy\":\"channel\"}}}}}";
+    const int64_t N = 16, K = 256;
+    T w{ "a.weight", "I8", { N, K }, {} };
+    w.bytes.resize((size_t)(N * K));
+    for (int64_t r = 0; r < N; ++r)
+        for (int64_t c = 0; c < K; ++c)
+            w.bytes[(size_t)(r * K + c)] = (uint8_t)(int8_t)(((r + c) % 15) - 7);
+    T sc{ "a.weight_scale", "F32", { N, 1 }, {} };
+    sc.bytes.resize((size_t)(N * 4));
+    for (int64_t r = 0; r < N; ++r) {
+        const float v = 0.25f * (float)(r + 1);
+        std::memcpy(sc.bytes.data() + r * 4, &v, 4);
+    }
+    Checkpoint ck;
+    REQUIRE_OK(open_ck(ck, { w, sc }, cfg));
+    CHECK(ck.imports() == Checkpoint::Import::CtInt8);
+    CHECK(ck.import_refusal().empty());
+    CkptWeight cw;
+    std::string why;
+    REQUIRE_OK(resolve_one(ck, "a", "a.weight", &cw, &why));
+    CHECK(cw.imported);
+    CHECK_EQ(enc_name(cw.enc), std::string("i8*bf16[1x128]"));
+    std::vector<float> rows((size_t)(N * K));
+    REQUIRE_EQ(ckpt_rows_f32(cw, 0, N, rows.data(), &why), RAD_OK);
+    CHECK_EQ(rows[3 * K + 5], (float)(((3 + 5) % 15) - 7) * 1.0f);
+    std::vector<uint16_t> sp((size_t)(N * (K / 128)));
+    REQUIRE_EQ(ckpt_plane_rows(cw, 1, 0, N, sp.data(), &why), RAD_OK);
+    CHECK_EQ(rad_load_f32(sp.data(), RAD_BF16, 3 * 2 + 1), 1.0f);
+    /* CheckpointSources accepts it directly without rad-convert. */
+    Program prog;
+    prog.name_map.push_back(map("a", RAD_MAP_COPY, { "a.weight" }));
+    CheckpointSources src(ck);
+    WeightSource ws{};
+    REQUIRE_EQ(src.fn()("a", prog, &ws), RAD_OK);
+    CHECK_EQ(enc_name(ws.enc), std::string("i8*bf16[1x128]"));
+}
+
+/* vLLM / AutoAWQ GEMM 4-bit AWQ: qweight [K, N/8] and qzeros [K/G, N/8] in AWQ nibble order
+ * plus scales [K/G, N] import onto `u4*f16[1x128]-u4[1x128]` and decode identically. */
+TEST(vllm_awq_gemm_4bit_imports_and_serves) {
+    const char* cfg =
+        "{\"model_type\":\"llama\",\"quantization_config\":{\"quant_method\":\"awq\","
+        "\"bits\":4,\"group_size\":128,\"zero_point\":true,\"version\":\"gemm\"}}";
+    auto awq_nib = [](int c) { return (c & 1) == 0 ? (c >> 1) : 4 + (c >> 1); };
+    const int64_t N = 16, K = 256, G = K / 128;
+    T qw{ "a.qweight", "I32", { K, N / 8 }, {} };
+    T qz{ "a.qzeros",  "I32", { G, N / 8 }, {} };
+    T sc{ "a.scales",  "F16", { G, N }, {} };
+    qw.bytes.assign((size_t)(K * (N / 8) * 4), 0);
+    qz.bytes.assign((size_t)(G * (N / 8) * 4), 0);
+    sc.bytes.resize((size_t)(G * N * 2));
+    auto code_of = [](int64_t n, int64_t k) { return (int)((n * 3 + k * 5) & 0xF); };
+    auto zero_of = [](int64_t n, int64_t g) { return (int)((n + g * 3 + 2) & 0xF); };
+    for (int64_t k = 0; k < K; ++k)
+        for (int64_t n = 0; n < N; ++n) {
+            uint32_t w;
+            std::memcpy(&w, qw.bytes.data() + (k * (N / 8) + n / 8) * 4, 4);
+            w |= (uint32_t)code_of(n, k) << (4 * awq_nib((int)(n % 8)));
+            std::memcpy(qw.bytes.data() + (k * (N / 8) + n / 8) * 4, &w, 4);
+        }
+    for (int64_t g = 0; g < G; ++g)
+        for (int64_t n = 0; n < N; ++n) {
+            uint32_t w;
+            std::memcpy(&w, qz.bytes.data() + (g * (N / 8) + n / 8) * 4, 4);
+            w |= (uint32_t)zero_of(n, g) << (4 * awq_nib((int)(n % 8)));
+            std::memcpy(qz.bytes.data() + (g * (N / 8) + n / 8) * 4, &w, 4);
+            rad_store_f32(sc.bytes.data(), RAD_F16, g * N + n, 0.5f * (float)(g + 1));
+        }
+    Checkpoint ck;
+    REQUIRE_OK(open_ck(ck, { qw, qz, sc }, cfg));
+    CHECK(ck.imports() == Checkpoint::Import::Awq);
+    CHECK(ck.import_refusal().empty());
+    CkptWeight cw;
+    std::string why;
+    REQUIRE_OK(resolve_one(ck, "a", "a.weight", &cw, &why));
+    CHECK(cw.imported);
+    CHECK_EQ(enc_name(cw.enc), std::string("u4*f16[1x128]-u4[1x128]"));
+    std::vector<float> rows((size_t)(N * K));
+    REQUIRE_EQ(ckpt_rows_f32(cw, 0, N, rows.data(), &why), RAD_OK);
+    int bad = 0;
+    for (int64_t n = 0; n < N; ++n)
+        for (int64_t k = 0; k < K; ++k) {
+            const int64_t g = k / 128;
+            const float want = (float)(code_of(n, k) - zero_of(n, g)) * (0.5f * (float)(g + 1));
+            if (rows[(size_t)(n * K + k)] != want) ++bad;
+        }
+    CHECK_EQ(bad, 0);
+    /* Packed planes match codes, scale, and zero. */
+    std::vector<uint8_t> pc((size_t)(N * (K / 2))), pz((size_t)(N * ((G + 1) / 2)));
+    std::vector<uint16_t> ps((size_t)(N * G));
+    REQUIRE_EQ(ckpt_plane_rows(cw, 0, 0, N, pc.data(), &why), RAD_OK);
+    REQUIRE_EQ(ckpt_plane_rows(cw, 1, 0, N, ps.data(), &why), RAD_OK);
+    REQUIRE_EQ(ckpt_plane_rows(cw, 2, 0, N, pz.data(), &why), RAD_OK);
+    for (int64_t n = 0; n < N; ++n) {
+        for (int64_t k = 0; k < K; ++k)
+            if ((int)rad_load_bits(pc.data() + n * (K / 2), 4, k) != code_of(n, k)) ++bad;
+        for (int64_t g = 0; g < G; ++g) {
+            if (rad_load_f32(ps.data(), RAD_F16, n * G + g) != 0.5f * (float)(g + 1)) ++bad;
+            if ((int)rad_load_bits(pz.data() + n * ((G + 1) / 2), 4, g) != zero_of(n, g)) ++bad;
+        }
+    }
+    CHECK_EQ(bad, 0);
+    /* Marlin AWQ is refused cleanly by name. */
+    const char* marlin_cfg =
+        "{\"model_type\":\"llama\",\"quantization_config\":{\"quant_method\":\"awq\","
+        "\"bits\":4,\"group_size\":128,\"zero_point\":true,\"version\":\"marlin\"}}";
+    Checkpoint c2;
+    REQUIRE_OK(open_ck(c2, { bf16("x", { 2, 2 }, 0) }, marlin_cfg));
+    CHECK(c2.imports() == Checkpoint::Import::None);
+    CHECK(c2.import_refusal().find("marlin") != std::string::npos);
+}
+
+/* Asymmetric GPTQ v1 (qzeros stored less one) and GPTQ v2 (qzeros stored directly) both import
+ * cleanly and decode to exact (q - zp) * scale. */
+TEST(vllm_gptq_v1_and_v2_asymmetric_import_and_decode) {
+    for (int v2 : { 0, 1 }) {
+        const std::string cfg =
+            std::string("{\"model_type\":\"llama\",\"quantization_config\":{\"quant_method\":\"gptq\",") +
+            "\"bits\":4,\"group_size\":128,\"checkpoint_format\":\"" +
+            (v2 ? "gptq_v2" : "gptq") + "\"}}";
+        const int64_t N = 16, K = 128, G = 1;
+        T qw{ "a.qweight", "I32", { K / 8, N }, {} };
+        T qz{ "a.qzeros",  "I32", { G, N / 8 }, {} };
+        T sc{ "a.scales",  "F16", { G, N }, {} };
+        qw.bytes.assign((size_t)((K / 8) * N * 4), 0);
+        qz.bytes.assign((size_t)(G * (N / 8) * 4), 0);
+        sc.bytes.resize((size_t)(G * N * 2));
+        for (int64_t k = 0; k < K; ++k)
+            for (int64_t n = 0; n < N; ++n) {
+                uint32_t w;
+                std::memcpy(&w, qw.bytes.data() + ((k / 8) * N + n) * 4, 4);
+                w |= (uint32_t)((n + k) & 0xF) << ((k % 8) * 4);
+                std::memcpy(qw.bytes.data() + ((k / 8) * N + n) * 4, &w, 4);
+            }
+        for (int64_t n = 0; n < N; ++n) {
+            const uint32_t zp_true = (uint32_t)(3 + (n % 5));
+            const uint32_t stored = v2 ? zp_true : (zp_true - 1);
+            uint32_t w;
+            std::memcpy(&w, qz.bytes.data() + (n / 8) * 4, 4);
+            w |= stored << ((n % 8) * 4);
+            std::memcpy(qz.bytes.data() + (n / 8) * 4, &w, 4);
+            rad_store_f32(sc.bytes.data(), RAD_F16, n, 0.25f);
+        }
+        Checkpoint ck;
+        REQUIRE_OK(open_ck(ck, { qw, qz, sc }, cfg.c_str()));
+        CHECK(ck.imports() == Checkpoint::Import::Gptq);
+        CHECK(ck.import_refusal().empty());
+        CkptWeight cw;
+        std::string why;
+        REQUIRE_OK(resolve_one(ck, "a", "a.weight", &cw, &why));
+        CHECK(cw.imported);
+        CHECK_EQ(enc_name(cw.enc),
+                 std::string(v2 ? "u4*f16[1x128]-u4[1x128]" : "u4*f16[1x128]-u8[1x128]"));
+        std::vector<float> rows((size_t)(N * K));
+        REQUIRE_EQ(ckpt_rows_f32(cw, 0, N, rows.data(), &why), RAD_OK);
+        int bad = 0;
+        for (int64_t n = 0; n < N; ++n)
+            for (int64_t k = 0; k < K; ++k) {
+                const float want = (float)(((n + k) & 0xF) - (int)(3 + (n % 5))) * 0.25f;
+                if (rows[(size_t)(n * K + k)] != want) ++bad;
+            }
+        CHECK_EQ(bad, 0);
+    }
+}
+
+/* vLLM fbgemm_fp8 and blockless dynamic fp8 import via CtFp8 with no refusal, and
+ * CheckpointSources normalizes per-row FP8 to [1x128] for direct serving. */
+TEST(vllm_fbgemm_fp8_and_blockless_fp8_serve_directly) {
+    for (const char* cfg : {
+            "{\"model_type\":\"llama\",\"quantization_config\":{\"quant_method\":\"fbgemm_fp8\"}}",
+            "{\"model_type\":\"llama\",\"quantization_config\":{\"quant_method\":\"fp8\","
+            "\"activation_scheme\":\"dynamic\"}}" }) {
+        std::vector<T> ts = { fp8("a.weight", { 16, 256 }) };
+        T sc{ "a.weight_scale", "F32", { 16, 1 }, {} };
+        sc.bytes.resize(16 * 4);
+        for (int i = 0; i < 16; ++i) {
+            const float v = 0.5f * (float)(i + 1);
+            std::memcpy(sc.bytes.data() + i * 4, &v, 4);
+        }
+        ts.push_back(sc);
+        Checkpoint ck;
+        REQUIRE_OK(open_ck(ck, ts, cfg));
+        CHECK(ck.imports() == Checkpoint::Import::CtFp8);
+        CHECK(ck.import_refusal().empty());
+        Program prog;
+        prog.name_map.push_back(map("a", RAD_MAP_COPY, { "a.weight" }));
+        CheckpointSources src(ck);
+        WeightSource ws{};
+        REQUIRE_EQ(src.fn()("a", prog, &ws), RAD_OK);
+        CHECK_EQ(enc_name(ws.enc), std::string("fp8_e4m3*f32[1x128]"));
+        const CkptWeight* cw = src.find("a");
+        REQUIRE(cw != nullptr);
+        std::vector<float> sp(16 * 2);
+        std::string why;
+        REQUIRE_EQ(ckpt_plane_rows(*cw, 1, 0, 16, sp.data(), &why), RAD_OK);
+        CHECK_EQ(sp[3 * 2 + 0], 2.0f);
+        CHECK_EQ(sp[3 * 2 + 1], 2.0f);
     }
 }

@@ -218,3 +218,139 @@ extern "C" int cu_unrelayout_i8_head(const RadParam* p, int n_p, int operand,
     }
     return RAD_OK;
 }
+
+/* ---- w4a16_asym / w4a8i8_asym (packed u4 codes + packed uint32 [scale_f16 | zero_u16<<16]) ---- */
+namespace {
+
+bool w4_asym_geom(const RadParam* p, int n_p, long long* N, long long* K, long long* ng) {
+    const long long n = rad_param_getdim(p, n_p, "N", 0);
+    const long long k = rad_param_getdim(p, n_p, "K", 0);
+    const long long g = rad_param_getdim(p, n_p, "group", 128);
+    if (n <= 0 || k <= 0 || g != 128 || (k % g) != 0) return false;
+    *N = n;
+    *K = k;
+    *ng = k / g;
+    return true;
+}
+
+bool w4_asym_enc(const RadEncoding* e) {
+    if (!e || !rad_enc_is(e, "affine") || e->n_planes < 3) return false;
+    if (e->transform[0] && std::strncmp(e->transform, "fwht128", RAD_ENC_STR) != 0 &&
+        std::strncmp(e->transform, "givens", RAD_ENC_STR) != 0)
+        return false;
+    const int ci = rad_enc_find(e, "codes");
+    const int si = rad_enc_find(e, "scale");
+    const int zi = rad_enc_find(e, "zero");
+    if (ci < 0 || si < 0 || zi < 0) return false;
+    const RadEncPlane &cp = e->plane[ci], &sp = e->plane[si], &zp = e->plane[zi];
+    if (cp.dtype != RAD_U4 || cp.kind != RAD_PLANE_TILED || cp.block[0] != 1 || cp.block[1] != 1)
+        return false;
+    if (sp.dtype != RAD_F16 || sp.kind != RAD_PLANE_TILED || sp.block[0] != 1 || sp.block[1] != 128)
+        return false;
+    if ((zp.dtype != RAD_U4 && zp.dtype != RAD_U8) || zp.kind != RAD_PLANE_TILED ||
+        zp.block[0] != 1 || zp.block[1] != 128)
+        return false;
+    return true;
+}
+
+}  // namespace
+
+extern "C" int cu_layout_w4_asym(const RadParam* p, int n_p, int operand,
+                                 const RadEncoding* enc, const int* sel, const RadTensor* pl,
+                                 int n_planes, RadLayout* out) {
+    if (!out || !pl) return RAD_E_INVAL;
+    if (operand != 2 && operand != 3) return RAD_E_UNSUPPORTED;
+    long long N = 0, K = 0, ng = 0;
+    if (!w4_asym_geom(p, n_p, &N, &K, &ng)) return RAD_E_SHAPE;
+    if (!w4_asym_enc(enc)) return RAD_E_DTYPE;
+
+    if (operand == 2) {
+        if (n_planes != 1 || std::strcmp(enc->plane[sel[0]].role, "codes") != 0)
+            return RAD_E_SHAPE;
+        if (!plane_dims(pl[0], N, K)) return RAD_E_SHAPE;
+        return RAD_E_UNSUPPORTED; /* keep canonical packed u4 [N, K/2] */
+    }
+
+    if (n_planes != 2) return RAD_E_SHAPE;
+    if (std::strcmp(enc->plane[sel[0]].role, "scale") != 0 ||
+        std::strcmp(enc->plane[sel[1]].role, "zero") != 0)
+        return RAD_E_SHAPE;
+    const uint32_t zdt = enc->plane[sel[1]].dtype;
+    if (enc->plane[sel[0]].dtype != RAD_F16 || (zdt != RAD_U4 && zdt != RAD_U8))
+        return RAD_E_DTYPE;
+    if (!plane_dims(pl[0], N, ng) || !plane_dims(pl[1], N, ng)) return RAD_E_SHAPE;
+
+    std::memset(out, 0, sizeof(*out));
+    out->tag      = "cu.w4asym.sz.u32";
+    out->dtype    = RAD_U32;
+    out->rank     = 2;
+    out->shape[0] = N;
+    out->shape[1] = ng;
+    out->align    = 4;
+    out->bytes    = N * ng * 4;
+    return RAD_OK;
+}
+
+extern "C" int cu_relayout_w4_asym(const RadParam* p, int n_p, int operand,
+                                   const RadEncoding* enc, const int* sel, const RadTensor* pl,
+                                   int n_planes, void* dst, int64_t dst_bytes) {
+    RadLayout L{};
+    const int rc = cu_layout_w4_asym(p, n_p, operand, enc, sel, pl, n_planes, &L);
+    if (rc == RAD_E_UNSUPPORTED) return RAD_E_UNSUPPORTED;
+    if (rc != RAD_OK) return rc;
+    if (!dst || dst_bytes != L.bytes || !pl[0].data || !pl[1].data) return RAD_E_SHAPE;
+
+    const long long N = L.shape[0], ng = L.shape[1];
+    const long long s_rs = pl[0].rank >= 2 ? pl[0].stride[0] : ng;
+    const uint32_t zdt = enc->plane[sel[1]].dtype;
+    const int64_t z_cols = pl[1].rank >= 2 ? pl[1].shape[1] : ng;
+    const int64_t z_rb = rad_enc_row_bytes(zdt, z_cols);
+    const uint16_t* sp = (const uint16_t*)pl[0].data;
+    const uint8_t* zp  = (const uint8_t*)pl[1].data;
+    uint32_t* d = (uint32_t*)dst;
+
+    for (long long r = 0; r < N; ++r) {
+        const uint16_t* srow = sp + r * s_rs;
+        const uint8_t*  zrow = zp + r * z_rb;
+        for (long long g = 0; g < ng; ++g) {
+            const uint16_t sc_bits = srow[g];
+            const uint16_t zv = zdt == RAD_U8 ? (uint16_t)zrow[g]
+                                              : (uint16_t)rad_load_bits(zrow, 4, g);
+            d[r * ng + g] = (uint32_t)sc_bits | ((uint32_t)zv << 16);
+        }
+    }
+    return RAD_OK;
+}
+
+extern "C" int cu_unrelayout_w4_asym(const RadParam* p, int n_p, int operand,
+                                     const RadEncoding* enc, const int* sel, const void* src,
+                                     int64_t src_bytes, const RadTensor* pl, int n_planes) {
+    RadLayout L{};
+    const int rc = cu_layout_w4_asym(p, n_p, operand, enc, sel, pl, n_planes, &L);
+    if (rc == RAD_E_UNSUPPORTED) return RAD_E_UNSUPPORTED;
+    if (rc != RAD_OK) return rc;
+    if (!src || src_bytes != L.bytes || !pl[0].data || !pl[1].data) return RAD_E_SHAPE;
+
+    const long long N = L.shape[0], ng = L.shape[1];
+    const long long s_rs = pl[0].rank >= 2 ? pl[0].stride[0] : ng;
+    const uint32_t zdt = enc->plane[sel[1]].dtype;
+    const int64_t z_cols = pl[1].rank >= 2 ? pl[1].shape[1] : ng;
+    const int64_t z_rb = rad_enc_row_bytes(zdt, z_cols);
+    uint16_t* sp = (uint16_t*)pl[0].data;
+    uint8_t*  zp = (uint8_t*)pl[1].data;
+    const uint32_t* s = (const uint32_t*)src;
+
+    for (long long r = 0; r < N; ++r) {
+        uint16_t* srow = sp + r * s_rs;
+        uint8_t*  zrow = zp + r * z_rb;
+        if (zdt == RAD_U4) std::memset(zrow, 0, (size_t)z_rb);
+        for (long long g = 0; g < ng; ++g) {
+            const uint32_t pk = s[r * ng + g];
+            srow[g] = (uint16_t)(pk & 0xFFFFu);
+            const uint32_t zv = pk >> 16;
+            if (zdt == RAD_U8) zrow[g] = (uint8_t)zv;
+            else               rad_store_code(zrow, RAD_U4, g, (int)zv);
+        }
+    }
+    return RAD_OK;
+}

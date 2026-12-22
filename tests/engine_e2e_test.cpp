@@ -767,17 +767,17 @@ TEST(a_checkpoint_in_a_quantisation_the_import_refuses_says_why) {
     REQUIRE(tiny::write_qwen35(d.path, {}));
     json c = json::parse(tiny::read_text(d / "config.json"));
     c["quantization_config"] = {
-        { "quant_method", "compressed-tensors" }, { "format", "int-quantized" },
-        { "config_groups", { { "group_0", { { "format", "int-quantized" },
-                                            { "weights", { { "num_bits", 8 }, { "type", "int" } } } } } } } };
+        { "quant_method", "compressed-tensors" }, { "format", "marlin-24" },
+        { "config_groups", { { "group_0", { { "format", "marlin-24" },
+                                            { "weights", { { "num_bits", 4 }, { "type", "int" } } } } } } } };
     REQUIRE(tiny::write_text(d / "config.json", c.dump(2)));
     const Ran r = radiance(d.path, {}, {}, 120);
-    if (r.status == 0 || !has(r.log, "int-quantized"))
+    if (r.status == 0 || !has(r.log, "marlin-24"))
         fprintf(stderr, "    exited %d:\n%s\n", r.status, tail(r.log, 20).c_str());
     CHECK(r.status != 0);
     CHECK(r.status != 124);
     CHECK(has(r.log, "quantisation 'compressed-tensors' cannot be imported"));
-    CHECK(has(r.log, "config group 'group_0' is in the format 'int-quantized'"));
+    CHECK(has(r.log, "config group 'group_0' is in the format 'marlin-24'"));
 }
 
 /* The MX form the Raon-1 release ships (mxfp8, an e8m0 exponent per 32 of K): the checkpoint layer

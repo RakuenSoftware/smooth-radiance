@@ -24,15 +24,23 @@ int cu_relayout_i8_head(const RadParam*, int, int, const RadEncoding*, const int
 int cu_unrelayout_i8_head(const RadParam*, int, int, const RadEncoding*, const int*, const void*,
                           int64_t, const RadTensor*, int);
 
-/* --- Quantized GEMM: i8a8h (g256/g128), i8a8, fp8a8, mxfp4a8 (cu_gemm_q.cu, cu_layout.cpp) --- */
+/* --- Quantized GEMM: i8a8h (g256/g128), i8a8, fp8a8/fp8a8f32, mxfp4a8, w4a16/w4a8i8 asym --- */
 int cu_rad_gemm_i8a8h_g256(const RadArgs*, RadStream);
 int cu_rad_gemm_i8a8h_g128(const RadArgs*, RadStream);
 int cu_rad_gemm_fp8a8(const RadArgs*, RadStream);
 int cu_rad_gemm_mxfp4a8(const RadArgs*, RadStream);
+int cu_rad_gemm_w4a16_asym(const RadArgs*, RadStream);
+int cu_rad_gemm_w4a8i8_asym(const RadArgs*, RadStream);
 int cu_layout_iq8r(const RadParam*, int, int, const RadEncoding*, const int*,
                    const RadTensor*, int, RadLayout*);
 int cu_relayout_iq8r(const RadParam*, int, int, const RadEncoding*, const int*,
                      const RadTensor*, int, void*, int64_t);
+int cu_layout_w4_asym(const RadParam*, int, int, const RadEncoding*, const int*,
+                      const RadTensor*, int, RadLayout*);
+int cu_relayout_w4_asym(const RadParam*, int, int, const RadEncoding*, const int*,
+                        const RadTensor*, int, void*, int64_t);
+int cu_unrelayout_w4_asym(const RadParam*, int, int, const RadEncoding*, const int*, const void*,
+                          int64_t, const RadTensor*, int);
 
 /* --- Paged, Dense & SAM Attention (cu_attn_paged.cu) --- */
 int64_t cu_rad_attn_paged_scratch(const RadArgs*);
@@ -51,6 +59,7 @@ int cu_rad_gdn_conv_recurrent_update_had(const RadArgs*, RadStream);
 int64_t cu_rad_gdn_conv_recurrent_scratch(const RadArgs*);
 
 /* --- Hadamard / i8g / FP8 Activation Quantizers (cu_quant_had.cu) --- */
+int cu_rad_quant_act_i8g(const RadArgs*, RadStream);
 int cu_rad_had_quant_act_i8g(const RadArgs*, RadStream);
 int cu_rad_rmsnorm_had_quant_i8g(const RadArgs*, RadStream);
 int cu_rad_gate_had_quant_i8g(const RadArgs*, RadStream);
