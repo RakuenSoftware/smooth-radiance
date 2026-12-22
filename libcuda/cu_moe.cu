@@ -10,7 +10,9 @@
  * Router & expert-plan design adapted from Basalt's CUDA MoE kernels (MIT).
  */
 #include "cu_args.h"
+#include "cu_blackwell_tc.h"
 #include "cu_common.h"
+#include "cu_pdl.h"
 #include "cu_plugin.h"
 
 #include <cuda_runtime.h>
@@ -22,6 +24,379 @@
 namespace {
 
 using namespace cu;
+
+__device__ __forceinline__ void moe_mma_bf16(
+    float& d0, float& d1, float& d2, float& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#else
+    (void)d0; (void)d1; (void)d2; (void)d3; (void)a0; (void)a1; (void)a2; (void)a3; (void)b0; (void)b1;
+#endif
+}
+
+__device__ __forceinline__ void moe_mma_s8(
+    int32_t& d0, int32_t& d1, int32_t& d2, int32_t& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
+                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#else
+    (void)d0; (void)d1; (void)d2; (void)d3; (void)a0; (void)a1; (void)a2; (void)a3; (void)b0; (void)b1;
+#endif
+}
+
+__global__ __launch_bounds__(256) void moe_zero_tail_kernel(
+    const int32_t* __restrict__ expert_off, uint16_t* __restrict__ Y,
+    int T, int N, int n_expert, int64_t y_ld) {
+    const int row_hi = expert_off[n_expert];
+    const int64_t idx = (int64_t)blockIdx.x * 256 + (int64_t)threadIdx.x;
+    const int rows = T - row_hi;
+    if (rows <= 0 || idx >= (int64_t)rows * N) return;
+    const int r = row_hi + (int)(idx / N);
+    const int c = (int)(idx % N);
+    Y[(int64_t)r * y_ld + c] = 0;
+}
+
+/* ================================================================== moe_gemm BF16 TC Prefill (sm_80+)
+ * Grid: ((N+127)/128, n_expert). Loops over 64-token chunks per active expert using m16n8k16.bf16. */
+__global__ __launch_bounds__(256, 2) void moe_gemm_bf16_tc_kernel(
+    const uint16_t* __restrict__ A, const uint16_t* __restrict__ W,
+    const int32_t* __restrict__ sorted_tok, const int32_t* __restrict__ expert_off,
+    uint16_t* __restrict__ Y, int T, int AR, int N, int K, int n_expert, int top_k,
+    int sorted_a, int64_t a_ld, int64_t w_es, int64_t w_rs, int64_t y_ld) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const int e = (int)blockIdx.y;
+    const int row_start = expert_off[e];
+    const int row_end   = expert_off[e + 1];
+    if (row_start >= row_end) return;
+
+    __shared__ __align__(16) uint16_t sA[64][36];
+    __shared__ __align__(16) uint16_t sW[128][36];
+    __shared__ int32_t sTok[64];
+
+    const int tid   = (int)threadIdx.x;
+    const int warp  = tid >> 5;
+    const int lane  = tid & 31;
+    const int gid   = lane >> 2;
+    const int tid_g = lane & 3;
+    const int wy    = warp >> 2;
+    const int wx    = warp & 3;
+    const int n0    = (int)blockIdx.x * 128;
+
+    for (int m0 = row_start; m0 < row_end; m0 += 64) {
+        const int m_lim = (row_end - m0 < 64) ? (row_end - m0) : 64;
+        if (tid < 64) {
+            int tok = -1;
+            if (tid < m_lim) {
+                const int row = m0 + tid;
+                const int flat = (row < T) ? sorted_tok[row] : -1;
+                if (flat >= 0) {
+                    const int t = sorted_a ? row : (flat / top_k);
+                    if (t >= 0 && t < AR) tok = t;
+                }
+            }
+            sTok[tid] = tok;
+        }
+        __syncthreads();
+
+        float acc[2][4][4];
+#pragma unroll
+        for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt)
+#pragma unroll
+                for (int c = 0; c < 4; ++c) acc[mt][nt][c] = 0.0f;
+
+        for (int k0 = 0; k0 < K; k0 += 32) {
+            /* Stage A[64][32] (64*32/256 = 8 elems/thread) and W[128][32] (16 elems/thread). */
+            for (int idx = tid; idx < 64 * 16; idx += 256) {
+                const int r = idx >> 4;
+                const int c2 = (idx & 15) * 2;
+                const int tok = sTok[r];
+                uint16_t v0 = 0, v1 = 0;
+                if (tok >= 0 && k0 + c2 < K) {
+                    const uint16_t* ar = A + (int64_t)tok * a_ld + k0 + c2;
+                    v0 = ar[0];
+                    if (k0 + c2 + 1 < K) v1 = ar[1];
+                }
+                sA[r][c2] = v0; sA[r][c2 + 1] = v1;
+            }
+            for (int idx = tid; idx < 128 * 16; idx += 256) {
+                const int r = idx >> 4;
+                const int c2 = (idx & 15) * 2;
+                const int col = n0 + r;
+                uint16_t v0 = 0, v1 = 0;
+                if (col < N && k0 + c2 < K) {
+                    const uint16_t* wr = W + (int64_t)e * w_es + (int64_t)col * w_rs + k0 + c2;
+                    v0 = wr[0];
+                    if (k0 + c2 + 1 < K) v1 = wr[1];
+                }
+                sW[r][c2] = v0; sW[r][c2 + 1] = v1;
+            }
+            __syncthreads();
+
+#pragma unroll
+            for (int ks = 0; ks < 2; ++ks) {
+                const int kd = ks * 16;
+                uint32_t a0[2], a1[2], a2[2], a3[2];
+#pragma unroll
+                for (int mt = 0; mt < 2; ++mt) {
+                    const int mr0 = wy * 32 + mt * 16 + gid;
+                    const int mr1 = mr0 + 8;
+                    a0[mt] = *reinterpret_cast<const uint32_t*>(&sA[mr0][kd + 2 * tid_g]);
+                    a1[mt] = *reinterpret_cast<const uint32_t*>(&sA[mr1][kd + 2 * tid_g]);
+                    a2[mt] = *reinterpret_cast<const uint32_t*>(&sA[mr0][kd + 8 + 2 * tid_g]);
+                    a3[mt] = *reinterpret_cast<const uint32_t*>(&sA[mr1][kd + 8 + 2 * tid_g]);
+                }
+#pragma unroll
+                for (int nt = 0; nt < 4; ++nt) {
+                    const int nr = wx * 32 + nt * 8 + gid;
+                    const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sW[nr][kd + 2 * tid_g]);
+                    const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sW[nr][kd + 8 + 2 * tid_g]);
+#pragma unroll
+                    for (int mt = 0; mt < 2; ++mt) {
+                        moe_mma_bf16(acc[mt][nt][0], acc[mt][nt][1], acc[mt][nt][2], acc[mt][nt][3],
+                                     a0[mt], a1[mt], a2[mt], a3[mt], b0, b1);
+                    }
+                }
+            }
+            __syncthreads();
+        }
+
+#pragma unroll
+        for (int mt = 0; mt < 2; ++mt) {
+            const int mr0 = wy * 32 + mt * 16 + gid;
+            const int mr1 = mr0 + 8;
+            const bool v0 = (mr0 < m_lim) && (sTok[mr0] >= 0);
+            const bool v1 = (mr1 < m_lim) && (sTok[mr1] >= 0);
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                const int nc0 = n0 + wx * 32 + nt * 8 + 2 * tid_g;
+                const int nc1 = nc0 + 1;
+                if (mr0 < m_lim) {
+                    if (nc0 < N) Y[(int64_t)(m0 + mr0) * y_ld + nc0] = v0 ? f32_to_bf16(acc[mt][nt][0]) : 0;
+                    if (nc1 < N) Y[(int64_t)(m0 + mr0) * y_ld + nc1] = v0 ? f32_to_bf16(acc[mt][nt][1]) : 0;
+                }
+                if (mr1 < m_lim) {
+                    if (nc0 < N) Y[(int64_t)(m0 + mr1) * y_ld + nc0] = v1 ? f32_to_bf16(acc[mt][nt][2]) : 0;
+                    if (nc1 < N) Y[(int64_t)(m0 + mr1) * y_ld + nc1] = v1 ? f32_to_bf16(acc[mt][nt][3]) : 0;
+                }
+            }
+        }
+        __syncthreads();
+    }
+#endif
+}
+
+/* ================================================================== moe_gemm_q i8a8h TC Prefill (sm_80+)
+ * Grid: ((N+127)/128, n_expert). 64x128 tile, BK = 128, mma.sync.m16n8k32.s8. */
+__global__ __launch_bounds__(256, 2) void moe_gemm_i8_tc_kernel(
+    const int8_t* __restrict__ A, const float* __restrict__ AS, int a_grp,
+    const int8_t* __restrict__ W0, const void* __restrict__ WS0, uint32_t ws0_dt,
+    const int8_t* __restrict__ W1, const void* __restrict__ WS1, uint32_t ws1_dt,
+    const int32_t* __restrict__ sorted_tok, const int32_t* __restrict__ expert_off,
+    uint16_t* __restrict__ Y, int T, int AR, int N, int N0, int N1, int K0, int K1,
+    int parts, int w_grp, int n_expert, int top_k, int sorted_a,
+    int64_t a_ld, int64_t as_ld, int64_t w0_es, int64_t w0_rs, int64_t ws0_es, int64_t ws0_rs,
+    int64_t w1_es, int64_t w1_rs, int64_t ws1_es, int64_t ws1_rs, int64_t y_ld) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const int e = (int)blockIdx.y;
+    const int row_start = expert_off[e];
+    const int row_end   = expert_off[e + 1];
+    if (row_start >= row_end) return;
+
+    __shared__ __align__(16) uint32_t sA[64][33];
+    __shared__ __align__(16) uint32_t sW[128][33];
+    __shared__ float sAS[64];
+    __shared__ float sWS[128];
+    __shared__ int32_t sTok[64];
+
+    const int tid   = (int)threadIdx.x;
+    const int warp  = tid >> 5;
+    const int lane  = tid & 31;
+    const int gid   = lane >> 2;
+    const int tid_g = lane & 3;
+    const int wy    = warp >> 2;
+    const int wx    = warp & 3;
+    const int n0    = (int)blockIdx.x * 128;
+
+    const int odd = e & 1;
+    const int ix  = e >> 1;
+    const int ne  = odd ? N1 : N0;
+    const int ke  = odd ? K1 : K0;
+    const int fy  = N / parts;
+    const int fc  = ne / parts;
+    const int8_t*  W   = odd ? W1  : W0;
+    const void*    WS  = odd ? WS1 : WS0;
+    const uint32_t wdt = odd ? ws1_dt : ws0_dt;
+    const int64_t  wes = odd ? w1_es  : w0_es;
+    const int64_t  wrs = odd ? w1_rs  : w0_rs;
+    const int64_t wses = odd ? ws1_es : ws0_es;
+    const int64_t wsrs = odd ? ws1_rs : ws0_rs;
+    const int nstages  = ke >> 7;
+    const int st_per_g = w_grp >> 7;  /* 1 for 128, 2 for 256 */
+
+    const int r_sub = tid >> 3;
+    const int c_16  = (tid & 7) << 4;
+    const int wc    = (tid & 7) << 2;
+
+    auto ld_ws = [&](int wr_idx, int g) -> float {
+        if (!WS) return 1.0f;
+        const int64_t idx = (int64_t)ix * wses + (int64_t)wr_idx * wsrs + g;
+        if (wdt == RAD_F32)  return reinterpret_cast<const float*>(WS)[idx];
+        if (wdt == RAD_BF16) return bf16_to_f32(reinterpret_cast<const uint16_t*>(WS)[idx]);
+        if (wdt == RAD_F16)  return f16_to_f32(reinterpret_cast<const uint16_t*>(WS)[idx]);
+        return 1.0f;
+    };
+
+    for (int m0 = row_start; m0 < row_end; m0 += 64) {
+        const int m_lim = (row_end - m0 < 64) ? (row_end - m0) : 64;
+        if (tid < 64) {
+            int tok = -1;
+            if (tid < m_lim) {
+                const int row = m0 + tid;
+                const int flat = (row < T) ? sorted_tok[row] : -1;
+                if (flat >= 0) {
+                    const int t = sorted_a ? row : (flat / top_k);
+                    if (t >= 0 && t < AR) tok = t;
+                }
+            }
+            sTok[tid] = tok;
+        }
+        __syncthreads();
+
+        float acc[2][4][4];
+        int32_t sub[2][4][4];
+#pragma unroll
+        for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt)
+#pragma unroll
+                for (int c = 0; c < 4; ++c) { acc[mt][nt][c] = 0.0f; sub[mt][nt][c] = 0; }
+
+        for (int s = 0; s < nstages; ++s) {
+            const int k0 = s << 7;
+#pragma unroll
+            for (int r0 = 0; r0 < 64; r0 += 32) {
+                const int r = r0 + r_sub;
+                const int tok = sTok[r];
+                uint4 v = make_uint4(0u, 0u, 0u, 0u);
+                if (tok >= 0) v = *reinterpret_cast<const uint4*>(A + (int64_t)tok * a_ld + k0 + c_16);
+                sA[r][wc + 0] = v.x; sA[r][wc + 1] = v.y; sA[r][wc + 2] = v.z; sA[r][wc + 3] = v.w;
+            }
+#pragma unroll
+            for (int r0 = 0; r0 < 128; r0 += 32) {
+                const int r = r0 + r_sub;
+                const int col = n0 + r;
+                uint4 v = make_uint4(0u, 0u, 0u, 0u);
+                if (col < N) {
+                    const int pp = col / fy;
+                    const int jj = col - pp * fy;
+                    if (jj < fc) {
+                        const int wr_idx = pp * fc + jj;
+                        v = *reinterpret_cast<const uint4*>(W + (int64_t)ix * wes + (int64_t)wr_idx * wrs + k0 + c_16);
+                    }
+                }
+                sW[r][wc + 0] = v.x; sW[r][wc + 1] = v.y; sW[r][wc + 2] = v.z; sW[r][wc + 3] = v.w;
+            }
+            const bool fold_now = (st_per_g == 1) || ((s & 1) == 1);
+            if (fold_now) {
+                const int g = (st_per_g == 1) ? s : (s >> 1);
+                const int g_k0 = g * w_grp;
+                if (tid < 64) {
+                    const int tok = sTok[tid];
+                    sAS[tid] = (tok >= 0 && AS) ? AS[(int64_t)tok * as_ld + g_k0 / a_grp] : 1.0f;
+                } else if (tid < 192) {
+                    const int r = tid - 64;
+                    const int col = n0 + r;
+                    float sb = 0.0f;
+                    if (col < N) {
+                        const int pp = col / fy;
+                        const int jj = col - pp * fy;
+                        if (jj < fc) sb = ld_ws(pp * fc + jj, g);
+                    }
+                    sWS[r] = sb;
+                }
+            }
+            __syncthreads();
+
+#pragma unroll
+            for (int ks = 0; ks < 4; ++ks) {
+                const int kw = ks * 8;
+                uint32_t a0[2], a1[2], a2[2], a3[2];
+#pragma unroll
+                for (int mt = 0; mt < 2; ++mt) {
+                    const int mr0 = wy * 32 + mt * 16 + gid;
+                    const int mr1 = mr0 + 8;
+                    a0[mt] = sA[mr0][kw + tid_g];
+                    a1[mt] = sA[mr1][kw + tid_g];
+                    a2[mt] = sA[mr0][kw + 4 + tid_g];
+                    a3[mt] = sA[mr1][kw + 4 + tid_g];
+                }
+#pragma unroll
+                for (int nt = 0; nt < 4; ++nt) {
+                    const int nr = wx * 32 + nt * 8 + gid;
+                    const uint32_t b0 = sW[nr][kw + tid_g];
+                    const uint32_t b1 = sW[nr][kw + 4 + tid_g];
+#pragma unroll
+                    for (int mt = 0; mt < 2; ++mt) {
+                        moe_mma_s8(sub[mt][nt][0], sub[mt][nt][1], sub[mt][nt][2], sub[mt][nt][3],
+                                   a0[mt], a1[mt], a2[mt], a3[mt], b0, b1);
+                    }
+                }
+            }
+
+            if (fold_now) {
+#pragma unroll
+                for (int mt = 0; mt < 2; ++mt) {
+                    const float sa0 = sAS[wy * 32 + mt * 16 + gid];
+                    const float sa1 = sAS[wy * 32 + mt * 16 + gid + 8];
+#pragma unroll
+                    for (int nt = 0; nt < 4; ++nt) {
+                        const int nc0 = wx * 32 + nt * 8 + 2 * tid_g;
+                        const float sb0 = sWS[nc0];
+                        const float sb1 = sWS[nc0 + 1];
+                        acc[mt][nt][0] += ((float)sub[mt][nt][0] * sa0) * sb0;
+                        acc[mt][nt][1] += ((float)sub[mt][nt][1] * sa0) * sb1;
+                        acc[mt][nt][2] += ((float)sub[mt][nt][2] * sa1) * sb0;
+                        acc[mt][nt][3] += ((float)sub[mt][nt][3] * sa1) * sb1;
+                        sub[mt][nt][0] = sub[mt][nt][1] = sub[mt][nt][2] = sub[mt][nt][3] = 0;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+
+#pragma unroll
+        for (int mt = 0; mt < 2; ++mt) {
+            const int mr0 = wy * 32 + mt * 16 + gid;
+            const int mr1 = mr0 + 8;
+            const bool v0 = (mr0 < m_lim) && (sTok[mr0] >= 0);
+            const bool v1 = (mr1 < m_lim) && (sTok[mr1] >= 0);
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                const int nc0 = n0 + wx * 32 + nt * 8 + 2 * tid_g;
+                const int nc1 = nc0 + 1;
+                if (mr0 < m_lim) {
+                    if (nc0 < N) Y[(int64_t)(m0 + mr0) * y_ld + nc0] = v0 ? f32_to_bf16(acc[mt][nt][0]) : 0;
+                    if (nc1 < N) Y[(int64_t)(m0 + mr0) * y_ld + nc1] = v0 ? f32_to_bf16(acc[mt][nt][1]) : 0;
+                }
+                if (mr1 < m_lim) {
+                    if (nc0 < N) Y[(int64_t)(m0 + mr1) * y_ld + nc0] = v1 ? f32_to_bf16(acc[mt][nt][2]) : 0;
+                    if (nc1 < N) Y[(int64_t)(m0 + mr1) * y_ld + nc1] = v1 ? f32_to_bf16(acc[mt][nt][3]) : 0;
+                }
+            }
+        }
+        __syncthreads();
+    }
+#endif
+}
 
 /* ================================================================== moe_gemm (bf16)
  * One block per (T_row, N_tile16) for decode/medium T: 128 threads = 4 warps, 4 rows/warp,
@@ -414,8 +789,21 @@ extern "C" int cu_rad_moe_gemm_bf16(const RadArgs* a, RadStream stream) {
     int64_t a_ld = 0, y_ld = 0;
     if (!cu_row_pitch(A, K, AR, &a_ld) || !cu_row_pitch(Y, N, T, &y_ld)) return RAD_E_STRIDE;
 
+    cudaStream_t cs = (cudaStream_t)stream;
+    if (T > n_expert * 8 && device_cc() >= 80) {
+        const dim3 grid((unsigned)((N + 127) / 128), (unsigned)n_expert);
+        moe_gemm_bf16_tc_kernel<<<grid, 256, 0, cs>>>(
+            (const uint16_t*)A->data, (const uint16_t*)W->data,
+            (const int32_t*)ST->data, (const int32_t*)OFF->data, (uint16_t*)Y->data,
+            (int)T, (int)AR, (int)N, (int)K, (int)n_expert, (int)top_k, sorted_a,
+            a_ld, W->stride[0], W->stride[1], y_ld);
+        moe_zero_tail_kernel<<<(unsigned)(((int64_t)T * N + 255) / 256), 256, 0, cs>>>(
+            (const int32_t*)OFF->data, (uint16_t*)Y->data, (int)T, (int)N, (int)n_expert, y_ld);
+        return cudaGetLastError() == cudaSuccess ? RAD_OK : RAD_E_DEVICE;
+    }
+
     const dim3 grid((unsigned)((N + 15) / 16), (unsigned)T);
-    moe_gemm_bf16_kernel<<<grid, 128, 0, (cudaStream_t)stream>>>(
+    moe_gemm_bf16_kernel<<<grid, 128, 0, cs>>>(
         (const uint16_t*)A->data, (const uint16_t*)W->data,
         (const int32_t*)ST->data, (const int32_t*)OFF->data, (uint16_t*)Y->data,
         (int)T, (int)AR, (int)N, (int)K, (int)n_expert, (int)top_k, sorted_a,
@@ -493,6 +881,49 @@ static int launch_moe_gemm_q(const RadArgs* a, RadStream stream, int mode) {
 
     const dim3 grid((unsigned)((N + 15) / 16), (unsigned)T);
     cudaStream_t cs = (cudaStream_t)stream;
+
+    const int cc = device_cc();
+    if (mode == 0 && T > n_expert * 8 && cc >= 80 && (w_grp == 128 || w_grp == 256) &&
+        (K0 & 127) == 0 && (K1 & 127) == 0 && (a_grp >= w_grp) && (a_grp % w_grp) == 0 &&
+        (((uintptr_t)A->data | (uintptr_t)W0->data | (uintptr_t)W1->data) & 15u) == 0u &&
+        ((a_ld | w0_es | w0_rs | w1_es | w1_rs) & 15) == 0) {
+        const dim3 tc_grid((unsigned)((N + 127) / 128), (unsigned)n_expert);
+        moe_gemm_i8_tc_kernel<<<tc_grid, 256, 0, cs>>>(
+            (const int8_t*)A->data, AS ? (const float*)AS->data : nullptr, (int)a_grp,
+            (const int8_t*)W0->data, WS0 ? WS0->data : nullptr, WS0 ? WS0->dtype : RAD_F32,
+            (const int8_t*)W1->data, WS1 ? WS1->data : nullptr, WS1 ? WS1->dtype : RAD_F32,
+            (const int32_t*)ST->data, (const int32_t*)OFF->data, (uint16_t*)Y->data,
+            (int)T, (int)AR, (int)N, (int)N0, (int)N1, (int)K0, (int)K1,
+            (int)parts, (int)w_grp, (int)n_expert, (int)top_k, sorted_a,
+            a_ld, as_ld, w0_es, w0_rs, ws0_es, ws0_rs, w1_es, w1_rs, ws1_es, ws1_rs, y_ld);
+        moe_zero_tail_kernel<<<(unsigned)(((int64_t)T * N + 255) / 256), 256, 0, cs>>>(
+            (const int32_t*)OFF->data, (uint16_t*)Y->data, (int)T, (int)N, (int)n_expert, y_ld);
+        return cudaGetLastError() == cudaSuccess ? RAD_OK : RAD_E_DEVICE;
+    }
+#ifdef CU_HAVE_SM120A
+    if (mode == 1 && cc >= 120 &&
+        cu_bw_launch_moe_gemm_fp8a8(
+            cs, (const uint8_t*)A->data, AS ? (const float*)AS->data : nullptr, (int)a_grp,
+            (const uint8_t*)W0->data, WS0 ? WS0->data : nullptr, WS0 ? WS0->dtype : RAD_F32,
+            (const uint8_t*)W1->data, WS1 ? WS1->data : nullptr, WS1 ? WS1->dtype : RAD_F32,
+            (const int32_t*)ST->data, (const int32_t*)OFF->data, (uint16_t*)Y->data,
+            (int)T, (int)AR, (int)N, (int)N0, (int)N1, (int)K0, (int)K1,
+            (int)parts, (int)n_expert, (int)top_k, sorted_a,
+            a_ld, as_ld, w0_es, w0_rs, ws0_es, ws0_rs, w1_es, w1_rs, ws1_es, ws1_rs, y_ld)) {
+        return cudaGetLastError() == cudaSuccess ? RAD_OK : RAD_E_DEVICE;
+    }
+    if (mode == 2 && cc >= 120 &&
+        cu_bw_launch_moe_gemm_mxfp4a8(
+            cs, A->data, A->dtype, AS ? (const float*)AS->data : nullptr, (int)a_grp,
+            (const uint8_t*)W0->data, WS0 ? (const uint8_t*)WS0->data : nullptr,
+            (const uint8_t*)W1->data, WS1 ? (const uint8_t*)WS1->data : nullptr,
+            (const int32_t*)ST->data, (const int32_t*)OFF->data, (uint16_t*)Y->data,
+            (int)T, (int)AR, (int)N, (int)N0, (int)N1, (int)K0, (int)K1,
+            (int)parts, (int)n_expert, (int)top_k, sorted_a,
+            a_ld, as_ld, w0_es, w0_rs, ws0_es, ws0_rs, w1_es, w1_rs, ws1_es, ws1_rs, y_ld)) {
+        return cudaGetLastError() == cudaSuccess ? RAD_OK : RAD_E_DEVICE;
+    }
+#endif
 #define CU_MQ(MD)                                                                                   \
     moe_gemm_q_kernel<MD><<<grid, 128, 0, cs>>>(                                                    \
         A->data, A->dtype, AS ? (const float*)AS->data : nullptr, (int)a_grp,                       \

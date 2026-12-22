@@ -12,11 +12,38 @@
 #error "the MTP coupling requires strict FP64 arithmetic: build without -ffast-math"
 #endif
 
+#ifdef __CUDACC__
+#include <cuda_runtime.h>
+#include "spechub.h"
+namespace {
+struct R4dUnchained { static constexpr bool on = false; };
+struct r4dchain     { static constexpr bool on = false; };
+__device__ __forceinline__ void r4d_chain_wait() {}
+__device__ __forceinline__ void r4d_chain_done() {}
+template <typename Kernel, typename... Args>
+inline int cu_spechub_emit(RadStream stream, Kernel kern, dim3 grid, dim3 block, size_t smem,
+                           Args... args) {
+    kern<<<grid, block, smem, reinterpret_cast<cudaStream_t>(stream)>>>(args...);
+    return cudaGetLastError() == cudaSuccess ? RAD_OK : RAD_E_DEVICE;
+}
+}  /* namespace */
+#define R4D_EMIT(st, k, g, b, sm, ...) cu_spechub_emit((st), (k), (g), (b), (sm), __VA_ARGS__)
+#define SH_SHFL(v, s)     __shfl_sync(0xFFFFFFFFu, (v), (s))
+#define SH_SHFL_XOR(v, d) __shfl_xor_sync(0xFFFFFFFFu, (v), (d))
+#define SH_BALLOT(p)      ((uint64_t)__ballot_sync(0xFFFFFFFFu, (p)))
+#define SH_CTZ32(x)       (__ffs((int)(x)) - 1)
+#define SH_CTZ64(x)       (__ffsll((long long)(x)) - 1)
+#else
 #include <hip/hip_runtime.h>
-
 #include "spechub.h"
 #include "../../libr4d/r4d_chain.h"
 #include "../../libr4d/r4d_emit.h"
+#define SH_SHFL(v, s)     __shfl((v), (s))
+#define SH_SHFL_XOR(v, d) __shfl_xor((v), (d))
+#define SH_BALLOT(p)      __ballot((p))
+#define SH_CTZ32(x)       __builtin_ctz((x))
+#define SH_CTZ64(x)       __builtin_ctzll((x))
+#endif
 
 namespace {
 
@@ -33,8 +60,8 @@ inline bool spechub_chain(const RadArgs* a) {
 __device__ __forceinline__ double propose_shfl_f64(double x, int src) {
     uint64_t u;
     __builtin_memcpy(&u, &x, sizeof(u));
-    const uint32_t lo = __shfl((uint32_t)u, src);
-    const uint32_t hi = __shfl((uint32_t)(u >> 32), src);
+    const uint32_t lo = SH_SHFL((uint32_t)u, src);
+    const uint32_t hi = SH_SHFL((uint32_t)(u >> 32), src);
     const uint64_t out = ((uint64_t)hi << 32) | (uint64_t)lo;
     double r;
     __builtin_memcpy(&r, &out, sizeof(r));
@@ -70,16 +97,16 @@ __global__ __launch_bounds__(32) void propose(
         uint32_t* out_s = state + (int64_t)(round - 1) * st_round + row * st_row;
 
         const uint32_t draw_w = lane < 8 ? draw_p[lane] : 0u;
-        const uint64_t seed = ((uint64_t)__shfl(draw_w, 1) << 32) | (uint64_t)__shfl(draw_w, 0);
-        const uint64_t base = ((uint64_t)__shfl(draw_w, 3) << 32) | (uint64_t)__shfl(draw_w, 2);
-        const int32_t  d_card = (int32_t)__shfl(draw_w, 6);
-        const uint32_t d_mode = __shfl(draw_w, 7);
+        const uint64_t seed = ((uint64_t)SH_SHFL(draw_w, 1) << 32) | (uint64_t)SH_SHFL(draw_w, 0);
+        const uint64_t base = ((uint64_t)SH_SHFL(draw_w, 3) << 32) | (uint64_t)SH_SHFL(draw_w, 2);
+        const int32_t  d_card = (int32_t)SH_SHFL(draw_w, 6);
+        const uint32_t d_mode = SH_SHFL(draw_w, 7);
         const uint32_t m0 = d_mode & 0xFFu;
         const bool card_ok = (d_card == card[row]);
 
         const int32_t id_l = lane < 8 ? idx_p[lane] : -1;
         float val_l = lane < 8 ? val_p[lane] : -INFINITY;
-        int32_t out_x = __shfl(id_l, 0);
+        int32_t out_x = SH_SHFL(id_l, 0);
         int32_t out_status = (m0 == 1u) ? -1 : 0;
         int32_t out_count = 0;
         int32_t packed_id = -1;
@@ -96,18 +123,18 @@ __global__ __launch_bounds__(32) void propose(
             bool dup = false;
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
-                const int32_t oj = __shfl(id_l, j);
-                const int ol = __shfl((int)live, j);
+                const int32_t oj = SH_SHFL(id_l, j);
+                const int ol = SH_SHFL((int)live, j);
                 if (live && j < lane && ol && oj == id_l) dup = true;
             }
-            const bool ok_in = (__ballot(bad_id || dup) == 0u);
-            const uint32_t live_mask = (uint32_t)__ballot(live);
+            const bool ok_in = (SH_BALLOT(bad_id || dup) == 0u);
+            const uint32_t live_mask = (uint32_t)SH_BALLOT(live);
             if (ok_in && live_mask != 0u) {
                 float top = live ? val_l : -INFINITY;
-                top = fmaxf(top, __shfl_xor(top, 1));
-                top = fmaxf(top, __shfl_xor(top, 2));
-                top = fmaxf(top, __shfl_xor(top, 4));
-                top = __shfl(top, 0);
+                top = fmaxf(top, SH_SHFL_XOR(top, 1));
+                top = fmaxf(top, SH_SHFL_XOR(top, 2));
+                top = fmaxf(top, SH_SHFL_XOR(top, 4));
+                top = SH_SHFL(top, 0);
 
                 const double w_l = live ? ::exp((double)val_l - top) : 0.0;
                 double sum = 0.0;
@@ -118,14 +145,14 @@ __global__ __launch_bounds__(32) void propose(
                 }
                 const double q_l = live ? (w_l / sum) : 0.0;
                 const bool keep = live && (q_l > 0.0);
-                const uint32_t keep_mask = (uint32_t)__ballot(keep);
+                const uint32_t keep_mask = (uint32_t)SH_BALLOT(keep);
                 const int cnt = __popc(keep_mask);
                 if (cnt > 0) {
                     out_count = cnt;
                     int pos = 0;
 #pragma unroll
                     for (int j = 0; j < 8; ++j) {
-                        const int32_t ij = __shfl(id_l, j);
+                        const int32_t ij = SH_SHFL(id_l, j);
                         const double  qj = propose_shfl_f64(q_l, j);
                         if ((keep_mask >> j) & 1u) {
                             if (pos == lane) { packed_id = ij; packed_q = qj; }
@@ -152,7 +179,7 @@ __global__ __launch_bounds__(32) void propose(
                                 if (rem < 0.0) { pick = j; picked = true; }
                             }
                         }
-                        out_x = __shfl(packed_id, pick);
+                        out_x = SH_SHFL(packed_id, pick);
                         out_status = 1;
                         if (lane == 0) idx_p[0] = out_x;
                     } else {
@@ -215,7 +242,7 @@ __device__ void couple_live(const int32_t* ids, const float* val, int64_t n, int
                 live = v != -INFINITY;
             }
         }
-        const uint64_t ball = __ballot(live);
+        const uint64_t ball = SH_BALLOT(live);
         const int below = __popcll(ball & ((1ull << lane) - 1ull));
         if (lane == 0) wcnt[wave] = __popcll(ball);
         __syncthreads();
@@ -229,8 +256,8 @@ __device__ void couple_live(const int32_t* ids, const float* val, int64_t n, int
         if (tid == 0) sbase += tot;
     }
     for (int d = 16; d > 0; d >>= 1) {
-        bad |= __shfl_xor(bad, d);
-        mx = fmaxf(mx, __shfl_xor(mx, d));
+        bad |= SH_SHFL_XOR(bad, d);
+        mx = fmaxf(mx, SH_SHFL_XOR(mx, d));
     }
     if (lane == 0) { wbad[wave] = bad; wmax[wave] = mx; }
     __syncthreads();
@@ -310,8 +337,8 @@ __device__ void block_verify(const RadMtpCoupleVerifyCall& c, int64_t row) {
             }
         }
         for (int d = 16; d > 0; d >>= 1) {
-            bad |= __shfl_xor(bad, d);
-            mx = fmaxf(mx, __shfl_xor(mx, d));
+            bad |= SH_SHFL_XOR(bad, d);
+            mx = fmaxf(mx, SH_SHFL_XOR(mx, d));
         }
         if (lane == 0) { wbad[i][wave] = bad; wmax[i][wave] = mx; }
     }
@@ -329,7 +356,7 @@ __device__ void block_verify(const RadMtpCoupleVerifyCall& c, int64_t row) {
         for (int64_t j = tid; j < n; j += kThreads)
             if (rad_mtp_block_live(ids[j], val[j])) rad_mtp_block_acc_add(&a, sst[i], ids[j], val[j], top);
         for (int d = 16; d > 0; d >>= 1)
-            for (int k = 0; k < 10; ++k) a.v[k] = a.v[k] + __shfl_xor(a.v[k], d);
+            for (int k = 0; k < 10; ++k) a.v[k] = a.v[k] + SH_SHFL_XOR(a.v[k], d);
         if (lane == 0)
             for (int k = 0; k < 10; ++k) wacc[i][wave][k] = a.v[k];
     }
@@ -815,11 +842,15 @@ namespace {
 
 template <int N>
 __device__ __forceinline__ uint32_t tv_xor_lane(uint32_t v) {
+#ifdef __CUDACC__
+    return __shfl_xor_sync(0xFFFFFFFFu, v, N);
+#else
     /* lane ^ N's value on DPP (row_xmask; 16 crosses the wave's two rows): every lane must be active */
     if constexpr (N < 16)
         return (uint32_t)__builtin_amdgcn_update_dpp(0, (int)v, 0x160 | N, 0xf, 0xf, true);
     else
         return (uint32_t)__builtin_amdgcn_permlanex16((int)v, (int)v, 0x76543210u, 0xFEDCBA98u, false, false);
+#endif
 }
 template <int N>
 __device__ __forceinline__ uint64_t tv_xor_add(uint64_t v) {
@@ -847,19 +878,44 @@ __device__ __forceinline__ float tv_wave_max(float v) {
 }
 /* Lane 0's value in every lane of the wave (v_readlane): how one lane hands the wave a scalar
  * without LDS. Every lane must be active. */
-__device__ __forceinline__ int32_t tv_lane0(int32_t v) { return __builtin_amdgcn_readlane(v, 0); }
-__device__ __forceinline__ float tv_lane0f(float v) {
-    return __uint_as_float((uint32_t)__builtin_amdgcn_readlane((int)__float_as_uint(v), 0));
+__device__ __forceinline__ int32_t tv_lane0(int32_t v) {
+#ifdef __CUDACC__
+    return __shfl_sync(0xFFFFFFFFu, v, 0);
+#else
+    return __builtin_amdgcn_readlane(v, 0);
+#endif
 }
-/* A wave's inclusive prefix sum over its lanes (row_shr 1, 2, 4, 8 inside each row of sixteen, then
- * the first row's total into the second). Every lane must be active; sums below 2^32. */
+__device__ __forceinline__ float tv_lane0f(float v) {
+#ifdef __CUDACC__
+    return __shfl_sync(0xFFFFFFFFu, v, 0);
+#else
+    return __uint_as_float((uint32_t)__builtin_amdgcn_readlane((int)__float_as_uint(v), 0));
+#endif
+}
+/* A wave's inclusive prefix sum over its lanes. Every lane must be active; sums below 2^32. */
 __device__ __forceinline__ uint32_t tv_wave_prefix(uint32_t x, int lane) {
+#ifdef __CUDACC__
+#pragma unroll
+    for (int d = 1; d < 32; d <<= 1) {
+        const uint32_t u = __shfl_up_sync(0xFFFFFFFFu, x, d);
+        if (lane >= d) x += u;
+    }
+    return x;
+#else
     x += (uint32_t)__builtin_amdgcn_update_dpp(0, (int)x, 0x111, 0xF, 0xF, true);
     x += (uint32_t)__builtin_amdgcn_update_dpp(0, (int)x, 0x112, 0xF, 0xF, true);
     x += (uint32_t)__builtin_amdgcn_update_dpp(0, (int)x, 0x114, 0xF, 0xF, true);
     x += (uint32_t)__builtin_amdgcn_update_dpp(0, (int)x, 0x118, 0xF, 0xF, true);
     const uint32_t lo = (uint32_t)__builtin_amdgcn_readlane((int)x, 15);
     return lane >= 16 ? x + lo : x;
+#endif
+}
+__device__ __forceinline__ uint32_t tv_lane31(uint32_t v) {
+#ifdef __CUDACC__
+    return __shfl_sync(0xFFFFFFFFu, v, 31);
+#else
+    return (uint32_t)__builtin_amdgcn_readlane((int)v, 31);
+#endif
 }
 
 constexpr int kTravRows  = RAD_MTP_TRAV_MAX_ROWS;
@@ -907,7 +963,7 @@ __device__ __forceinline__ bool tv_load(const int32_t* ids, const float* val, in
     }
 #pragma unroll
     for (int i = 0; i < kTravPer; ++i) c->v[i] = -INFINITY;
-    if (!__ballot(on)) return false;
+    if (!SH_BALLOT(on)) return false;
     if (full) {
 #pragma unroll
         for (int i = 0; i < kTravPer; ++i) c->v[i] = val[j + 32u * i];
@@ -936,9 +992,9 @@ __device__ __forceinline__ void trav_request(const TravArgs& c, uint32_t row) {
         const uint32_t u = u0 + (uint32_t)lane;
         bool in = false;
         if (u >= 1 && u < avail) in = c.topo[(uint64_t)(row + u) * c.ld_topo] >= 0;
-        has |= (uint64_t)(uint32_t)__ballot(in) << u0;
+        has |= (uint64_t)(uint32_t)SH_BALLOT(in) << u0;
     }
-    const int n = ~has ? (int)__builtin_ctzll(~has) : 64;
+    const int n = ~has ? (int)SH_CTZ64(~has) : 64;
 
     /* This wave's rows: the node, the row's law. */
     for (int v = wave; v < n; v += kTravWaves) {
@@ -987,8 +1043,8 @@ __device__ __forceinline__ void trav_request(const TravArgs& c, uint32_t row) {
                 const bool under = u < n && upar == (int32_t)(row + (uint32_t)v);
 #pragma unroll
                 for (int k = 0; k < 8; ++k) {
-                    const uint32_t mk = (uint32_t)__ballot(under && utok == sid[k]);
-                    if (mk && chrow[k] < 0 && k < nkv) chrow[k] = u0 + (int)__builtin_ctz(mk);
+                    const uint32_t mk = (uint32_t)SH_BALLOT(under && utok == sid[k]);
+                    if (mk && chrow[k] < 0 && k < nkv) chrow[k] = u0 + (int)SH_CTZ32(mk);
                 }
             }
         }
@@ -1024,7 +1080,7 @@ __device__ __forceinline__ void trav_request(const TravArgs& c, uint32_t row) {
 #pragma unroll
                     for (int i = 0; i < kTravPer; ++i) {
                         const bool live = x.id[i] >= 0 && x.v[i] != -INFINITY;
-                        if (!__ballot(live)) continue;   /* nor does a pass with none (top_k 20: all but one) */
+                        if (!SH_BALLOT(live)) continue;   /* nor does a pass with none (top_k 20: all but one) */
                         const uint64_t m = live ? rad_mtp_trav_mass(x.v[i], top, qb) : 0;
                         sum += m;
                         /* the support's ids sit in a few slots of the plane: a pass none of them is in
@@ -1032,7 +1088,7 @@ __device__ __forceinline__ void trav_request(const TravArgs& c, uint32_t row) {
                         bool eq[8], anyeq = false;
 #pragma unroll
                         for (int k = 0; k < 8; ++k) { eq[k] = x.id[i] == sid[k]; anyeq = anyeq || eq[k]; }
-                        if (__ballot(anyeq)) {
+                        if (SH_BALLOT(anyeq)) {
 #pragma unroll
                             for (int k = 0; k < 8; ++k) pk[k] += eq[k] ? m : 0;
                         }
@@ -1117,19 +1173,18 @@ __device__ __forceinline__ void trav_request(const TravArgs& c, uint32_t row) {
                 bool off = x.id[i] >= 0 && x.v[i] != -INFINITY;
 #pragma unroll
                 for (int k = 0; k < 8; ++k) off = off && x.id[i] != sid[k];
-                if (done || !__ballot(off)) continue;
+                if (done || !SH_BALLOT(off)) continue;
                 const uint64_t m = off ? rad_mtp_trav_mass(x.v[i], top, qb) : 0;
                 /* a mass is at most 2^41: limbs of 24 and 17 bits, whose prefixes over 32 lanes stay
                  * below 2^32 */
                 const uint32_t plo = tv_wave_prefix((uint32_t)m & 0xffffffu, lane);
                 const uint32_t phi = tv_wave_prefix((uint32_t)(m >> 24), lane);
                 const uint64_t incl = ((uint64_t)phi << 24) + plo;
-                const uint64_t all = ((uint64_t)(uint32_t)__builtin_amdgcn_readlane((int)phi, 31) << 24) +
-                                     (uint32_t)__builtin_amdgcn_readlane((int)plo, 31);
+                const uint64_t all = ((uint64_t)tv_lane31(phi) << 24) + tv_lane31(plo);
                 const uint64_t base = before + incl - m;
                 const bool mine = m > 0 && want >= base && want - base < m;
                 if (mine) c.token[rr * c.ld4] = x.id[i];
-                done = __ballot(mine) != 0;
+                done = SH_BALLOT(mine) != 0;
                 before += all;
             }
         }

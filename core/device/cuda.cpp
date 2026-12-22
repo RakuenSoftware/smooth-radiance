@@ -1019,7 +1019,12 @@ bool cuda_tape_close_seg(CudaTapeRec* rec, bool launch_live) {
         return true;
     }
     cudaGraphExec_t exec = nullptr;
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12000
+    const cudaError_t ie =
+        cudaGraphInstantiateWithFlags(&exec, g, cudaGraphInstantiateFlagUseNodePriority);
+#else
     const cudaError_t ie = cudaGraphInstantiate(&exec, g, nullptr, nullptr, 0);
+#endif
     (void)cudaGraphDestroy(g);
     if (ie != cudaSuccess || !exec) {
         (void)cudaGetLastError();
@@ -1027,6 +1032,9 @@ bool cuda_tape_close_seg(CudaTapeRec* rec, bool launch_live) {
         device_set_error("cudaGraphInstantiate: %s", cudaGetErrorString(ie));
         return false;
     }
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 11010
+    (void)cudaGraphUpload(exec, rec->stream);
+#endif
     if (launch_live) {
         const cudaError_t le = cudaGraphLaunch(exec, rec->stream);
         if (le != cudaSuccess) {

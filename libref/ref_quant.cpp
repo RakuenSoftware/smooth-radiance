@@ -573,12 +573,12 @@ int ref_gated_quant_fp8(const RadArgs* a, RadStream) {
     const RadTensor *gu = &a->t[0], *q = &a->t[1], *s = &a->t[2];
     const RadTensor* ob = t_in(a, 3);
     const int64_t n = p_int(a, "n", 0);
-    static const char* kActs[] = { "silu", "sigmoid", "situ" };
-    const int act = p_enum(a, "act", kActs, 3, (int)p_int(a, "mode", 0));
+    static const char* kActs[] = { "silu", "sigmoid", "situ", "gelu_tanh" };
+    const int act = p_enum(a, "act", kActs, 4, (int)p_int(a, "mode", 0));
     const float gcap = p_f32(a, "gate_cap", 0.0f), ucap = p_f32(a, "up_cap", 0.0f);
     const bool ue8m0 = q->dtype != RAD_I8 && p_int(a, "ue8m0", 0) != 0;
     if (n <= 0) return RAD_E_SHAPE;
-    if (act < 0 || act > 2) return RAD_E_INVAL;
+    if (act < 0 || act > 3) return RAD_E_INVAL;
     if (!(gcap >= 0.0f) || !(ucap >= 0.0f) || !std::isfinite(gcap) || !std::isfinite(ucap))
         return RAD_E_INVAL;
     int64_t g = p_int(a, "group", 0);
@@ -599,7 +599,8 @@ int ref_gated_quant_fp8(const RadArgs* a, RadStream) {
             const float up = ldt(gu, gb + (n + i) * gs);
             const float prod = (act == 2)
                 ? act_situ_gate(gt, gcap) * act_situ_up(up, ucap)
-                : ((act == 0 ? gt * act_sigmoid(gt) : act_sigmoid(gt)) * up);
+                : (act == 3 ? act_gelu_tanh(gt) * up
+                            : ((act == 0 ? gt * act_sigmoid(gt) : act_sigmoid(gt)) * up));
             const uint16_t h = f32_to_bf16(prod);
             if (ob) stt(ob, obb + i * obs, bf16_to_f32(h));
             v[(size_t)i] = bf16_to_f32(h);

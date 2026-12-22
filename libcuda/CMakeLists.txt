@@ -28,6 +28,7 @@ set(CU_HOST_SOURCES
   cu_rows.cpp
 )
 set(CU_DEVICE_SOURCES
+  cu_elem.cu
   cu_gemm_bf16.cu
   cu_logits.cu
   cu_gemm_q.cu
@@ -48,18 +49,47 @@ if(EXISTS ${CU_GGML_DIR}/lq_ggml_planes.cpp)
   set(CU_HAVE_GGML_DEF CU_HAVE_GGML=1)
 endif()
 
+set(CU_EXTRA_LIBS ${CMAKE_DL_LIBS})
+set(CU_HAVE_SM120A_DEF "")
+if("120" IN_LIST RAD_CUDA_ARCHITECTURES AND
+   CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.8)
+  add_library(cu_blackwell_tc OBJECT cu_blackwell_tc.cu)
+  set_source_files_properties(cu_blackwell_tc.cu PROPERTIES LANGUAGE CUDA)
+  set_target_properties(cu_blackwell_tc PROPERTIES
+    CUDA_ARCHITECTURES OFF
+    CUDA_RUNTIME_LIBRARY Static
+    CUDA_SEPARABLE_COMPILATION OFF
+    POSITION_INDEPENDENT_CODE ON)
+  target_compile_options(cu_blackwell_tc PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:-gencode=arch=compute_120a,code=sm_120a>
+    $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>
+    $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false>
+    $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-fPIC>)
+  target_compile_definitions(cu_blackwell_tc PRIVATE CU_HAVE_SM120A=1)
+  target_include_directories(cu_blackwell_tc PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_SOURCE_DIR}/kernelcommon)
+  target_include_directories(cu_blackwell_tc SYSTEM PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
+  target_link_libraries(cu_blackwell_tc PRIVATE radiance::abi)
+  list(APPEND CU_EXTRA_LIBS cu_blackwell_tc)
+  set(CU_HAVE_SM120A_DEF CU_HAVE_SM120A=1)
+endif()
+
 rad_add_plugin(libcuda kernels
   SOURCES
     ${CU_HOST_SOURCES}
   CUDA_SOURCES
     ${CU_DEVICE_SOURCES}
   LIBS
-    ${CMAKE_DL_LIBS}
+    ${CU_EXTRA_LIBS}
 )
 
 target_compile_definitions(libcuda PRIVATE
   CU_BUILD_TARGETS="${_cu_targets_str}"
 )
+if(CU_HAVE_SM120A_DEF)
+  target_compile_definitions(libcuda PRIVATE ${CU_HAVE_SM120A_DEF})
+endif()
 target_include_directories(libcuda PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}
   ${CMAKE_SOURCE_DIR}/kernelcommon

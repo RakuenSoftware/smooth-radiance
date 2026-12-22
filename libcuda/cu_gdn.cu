@@ -65,19 +65,35 @@ __device__ __forceinline__ float gdn_silu(float x) {
     return x / (1.0f + expf(-x));
 }
 
+__device__ __forceinline__ void gdn_mma_m16n8k16_bf16(
+    float& d0, float& d1, float& d2, float& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#else
+    (void)d0; (void)d1; (void)d2; (void)d3; (void)a0; (void)a1; (void)a2; (void)a3; (void)b0; (void)b1;
+#endif
+}
+
 /* ================================================================== gdn_kkt_solve
- * One block per (chunk_slot, Hv), 64 threads (2 warps).
+ * One block per (chunk_slot, Hv), 128 threads (4 warps).
  * Computes strict lower-triangular M[i][j] = beta[i] * exp(g[i] - g[j]) * dot(k[i], k[j])
- * and inverts (I + M) via exact forward substitution in shared memory. */
-__global__ __launch_bounds__(64) void gdn_kkt_solve_kernel(
+ * using BF16 Tensor Core MMA (sm_80+) and inverts (I + M) via exact forward substitution. */
+__global__ __launch_bounds__(128) void gdn_kkt_solve_kernel(
     const uint16_t* __restrict__ K, const float* __restrict__ Beta, const float* __restrict__ G,
     uint16_t* __restrict__ A, const int32_t* __restrict__ cu, int N, int Hv, int Hg) {
-    __shared__ uint16_t sK[kGdnChunk][kGdnK];
+    __shared__ __align__(16) uint16_t sK[kGdnChunk][kGdnK + 8];
     __shared__ float sG[kGdnChunk];
     __shared__ float sB[kGdnChunk];
     __shared__ float sA[kGdnChunk][kGdnChunk + 1];
 
-    const int tid = (int)threadIdx.x;
+    const int tid  = (int)threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
     const int cidx = (int)blockIdx.x;
     const int h = (int)blockIdx.y;
     const int hk = h / (Hv / Hg);
@@ -100,17 +116,78 @@ __global__ __launch_bounds__(64) void gdn_kkt_solve_kernel(
     }
     if (seq < 0 || L <= 0) return;
 
-    /* Load K[L, 128], G[L], Beta[L] into shared memory. */
+    /* Coalesced load of K[L, 128], G[L], Beta[L] into shared memory. */
     if (tid < L) {
         const int t = bos + tid;
         sG[tid] = G[(int64_t)t * Hv + h];
         sB[tid] = Beta[(int64_t)t * Hv + h];
-        const uint16_t* kp = K + ((int64_t)t * Hg + hk) * kGdnK;
-        for (int d = 0; d < kGdnK; ++d) sK[tid][d] = kp[d];
+    }
+    for (int idx = tid; idx < kGdnChunk * (kGdnK / 8); idx += 128) {
+        const int r = idx >> 4;
+        const int d8 = (idx & 15) << 3;
+        if (r < L) {
+            const uint16_t* kp = K + ((int64_t)(bos + r) * Hg + hk) * kGdnK + d8;
+            if (((uintptr_t)kp & 15u) == 0u) {
+                *reinterpret_cast<uint4*>(&sK[r][d8]) = *reinterpret_cast<const uint4*>(kp);
+            } else {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) sK[r][d8 + i] = kp[i];
+            }
+        } else {
+            *reinterpret_cast<uint4*>(&sK[r][d8]) = make_uint4(0u, 0u, 0u, 0u);
+        }
     }
     __syncthreads();
 
-    /* Step 1: thread tid computes row tid of M[tid][0..tid-1] (stored temporarily in sA[tid][j]). */
+    /* Step 1: K @ K^T -> strict lower-triangular M[i][j] = beta[i] * exp(g[i] - g[j]) * dot(k[i], k[j]). */
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    {
+        const int gid   = lane >> 2;
+        const int tid_g = lane & 3;
+        const int r0 = warp * 16 + gid;
+        const int r1 = r0 + 8;
+
+        uint32_t a_frag[8][4];
+#pragma unroll
+        for (int kt = 0; kt < 8; ++kt) {
+            const int d0 = kt * 16 + 2 * tid_g;
+            a_frag[kt][0] = *reinterpret_cast<const uint32_t*>(&sK[r0][d0]);
+            a_frag[kt][1] = *reinterpret_cast<const uint32_t*>(&sK[r1][d0]);
+            a_frag[kt][2] = *reinterpret_cast<const uint32_t*>(&sK[r0][d0 + 8]);
+            a_frag[kt][3] = *reinterpret_cast<const uint32_t*>(&sK[r1][d0 + 8]);
+        }
+
+        const float g0 = (r0 < L) ? sG[r0] : 0.0f;
+        const float b0 = (r0 < L) ? sB[r0] : 0.0f;
+        const float g1 = (r1 < L) ? sG[r1] : 0.0f;
+        const float b1 = (r1 < L) ? sB[r1] : 0.0f;
+
+#pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+            float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
+            const int kn = nt * 8 + gid;
+#pragma unroll
+            for (int kt = 0; kt < 8; ++kt) {
+                const int d0 = kt * 16 + 2 * tid_g;
+                const uint32_t kb0 = *reinterpret_cast<const uint32_t*>(&sK[kn][d0]);
+                const uint32_t kb1 = *reinterpret_cast<const uint32_t*>(&sK[kn][d0 + 8]);
+                gdn_mma_m16n8k16_bf16(c0, c1, c2, c3,
+                                      a_frag[kt][0], a_frag[kt][1], a_frag[kt][2], a_frag[kt][3],
+                                      kb0, kb1);
+            }
+            const int j0 = nt * 8 + 2 * tid_g;
+            const int j1 = j0 + 1;
+            if (r0 < L) {
+                sA[r0][j0] = (j0 < r0) ? (b0 * c0 * expf(g0 - sG[j0])) : ((j0 == r0) ? 1.0f : 0.0f);
+                sA[r0][j1] = (j1 < r0) ? (b0 * c1 * expf(g0 - sG[j1])) : ((j1 == r0) ? 1.0f : 0.0f);
+            }
+            if (r1 < L) {
+                sA[r1][j0] = (j0 < r1) ? (b1 * c2 * expf(g1 - sG[j0])) : ((j0 == r1) ? 1.0f : 0.0f);
+                sA[r1][j1] = (j1 < r1) ? (b1 * c3 * expf(g1 - sG[j1])) : ((j1 == r1) ? 1.0f : 0.0f);
+            }
+        }
+    }
+#else
     if (tid < L) {
         const float gi = sG[tid];
         const float bi = sB[tid];
@@ -123,12 +200,10 @@ __global__ __launch_bounds__(64) void gdn_kkt_solve_kernel(
         sA[tid][tid] = 1.0f;
         for (int j = tid + 1; j < kGdnChunk; ++j) sA[tid][j] = 0.0f;
     }
+#endif
     __syncthreads();
 
-    /* Step 2: row-by-row forward substitution for (I + M)^{-1}.
-     * At row i, thread j < i computes A[i][j] = -sum_{l=j..i-1} M[i][l] * A[l][j].
-     * First cache row i of M in registers across all threads via sB/shared or direct read:
-     * sA[i][l] holds M[i][l] for l < i until we overwrite row i after computing all j < i! */
+    /* Step 2: row-by-row forward substitution for (I + M)^{-1}. */
     for (int i = 1; i < L; ++i) {
         float val = (tid == i) ? 1.0f : 0.0f;
         if (tid < i) {
@@ -161,7 +236,7 @@ __global__ __launch_bounds__(128) void gdn_chunk_scan_kernel(
     constexpr int kBV = 32;
     constexpr int kQ  = 32;  /* 128 / 4 */
 
-    __shared__ uint16_t sK[kGdnChunk][kGdnK];
+    __shared__ __align__(16) uint16_t sK[kGdnChunk][kGdnK + 8];
     __shared__ float sVp[kGdnChunk][kBV + 1];
     __shared__ float sG[kGdnChunk];
     __shared__ float sB[kGdnChunk];
@@ -235,7 +310,55 @@ __global__ __launch_bounds__(128) void gdn_chunk_scan_kernel(
         }
         __syncthreads();
 
-        /* 3) P[i][j] = scale * exp(g[i] - g[j]) * dot(Q[i], K[j]) for j <= i. */
+        /* 3) P[i][j] = scale * exp(g[i] - g[j]) * dot(Q[i], K[j]) for j <= i.
+         * On sm_80+, 4 warps compute Q[64,128] @ K[64,128]^T via BF16 Tensor Core MMA (0 extra smem). */
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        {
+            const int warp  = tid >> 5;
+            const int lane  = tid & 31;
+            const int gid   = lane >> 2;
+            const int tid_g = lane & 3;
+            const int r0 = warp * 16 + gid;
+            const int r1 = r0 + 8;
+            const uint16_t* qp0 = (r0 < L) ? (Q + ((int64_t)(bos + r0) * Hg + hk) * kGdnK) : nullptr;
+            const uint16_t* qp1 = (r1 < L) ? (Q + ((int64_t)(bos + r1) * Hg + hk) * kGdnK) : nullptr;
+            uint32_t q_frag[8][4];
+#pragma unroll
+            for (int kt = 0; kt < 8; ++kt) {
+                const int d0 = kt * 16 + 2 * tid_g;
+                q_frag[kt][0] = qp0 ? ((uint32_t)qp0[d0] | ((uint32_t)qp0[d0 + 1] << 16)) : 0u;
+                q_frag[kt][1] = qp1 ? ((uint32_t)qp1[d0] | ((uint32_t)qp1[d0 + 1] << 16)) : 0u;
+                q_frag[kt][2] = qp0 ? ((uint32_t)qp0[d0 + 8] | ((uint32_t)qp0[d0 + 9] << 16)) : 0u;
+                q_frag[kt][3] = qp1 ? ((uint32_t)qp1[d0 + 8] | ((uint32_t)qp1[d0 + 9] << 16)) : 0u;
+            }
+            const float g0 = (r0 < L) ? sG[r0] : 0.0f;
+            const float g1 = (r1 < L) ? sG[r1] : 0.0f;
+#pragma unroll
+            for (int nt = 0; nt < 8; ++nt) {
+                float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
+                const int kn = nt * 8 + gid;
+#pragma unroll
+                for (int kt = 0; kt < 8; ++kt) {
+                    const int d0 = kt * 16 + 2 * tid_g;
+                    const uint32_t kb0 = (kn < L) ? *reinterpret_cast<const uint32_t*>(&sK[kn][d0]) : 0u;
+                    const uint32_t kb1 = (kn < L) ? *reinterpret_cast<const uint32_t*>(&sK[kn][d0 + 8]) : 0u;
+                    gdn_mma_m16n8k16_bf16(c0, c1, c2, c3,
+                                          q_frag[kt][0], q_frag[kt][1], q_frag[kt][2], q_frag[kt][3],
+                                          kb0, kb1);
+                }
+                const int j0 = nt * 8 + 2 * tid_g;
+                const int j1 = j0 + 1;
+                if (r0 < L) {
+                    sP[r0][j0] = (j0 <= r0) ? (scale * expf(g0 - sG[j0]) * c0) : 0.0f;
+                    sP[r0][j1] = (j1 <= r0) ? (scale * expf(g0 - sG[j1]) * c1) : 0.0f;
+                }
+                if (r1 < L) {
+                    sP[r1][j0] = (j0 <= r1) ? (scale * expf(g1 - sG[j0]) * c2) : 0.0f;
+                    sP[r1][j1] = (j1 <= r1) ? (scale * expf(g1 - sG[j1]) * c3) : 0.0f;
+                }
+            }
+        }
+#else
         for (int idx = tid; idx < L * L; idx += 128) {
             const int i = idx / L, j = idx % L;
             if (j <= i) {
@@ -247,6 +370,7 @@ __global__ __launch_bounds__(128) void gdn_chunk_scan_kernel(
                 sP[i][j] = 0.0f;
             }
         }
+#endif
         __syncthreads();
 
         /* 4) O[i, vr] = scale * exp(g[i]) * dot(Q[i], S[vr]) + sum_{j<=i} sP[i][j] * sVp[j][vl]. */
@@ -785,7 +909,7 @@ extern "C" int cu_rad_gdn_kkt_solve(const RadArgs* a, RadStream stream) {
 
     const int nchunk_ub = (int)((T + kGdnChunk - 1) / kGdnChunk) + N;
     const dim3 grid((unsigned)nchunk_ub, (unsigned)Hv);
-    gdn_kkt_solve_kernel<<<grid, 64, 0, (cudaStream_t)stream>>>(
+    gdn_kkt_solve_kernel<<<grid, 128, 0, (cudaStream_t)stream>>>(
         (const uint16_t*)k->data, (const float*)bt->data, (const float*)g->data,
         (uint16_t*)A->data, (const int32_t*)cu->data, N, (int)Hv, (int)Hg);
     return cudaGetLastError() == cudaSuccess ? RAD_OK : RAD_E_DEVICE;

@@ -108,7 +108,28 @@ int cu_shape_moe_gemm_ggml(const RadParam*, int, int, RadOpdDesc*);
 int cu_shape_embed_lookup_ggml(const RadParam*, int, int, RadOpdDesc*);
 #endif
 
+/* --- Hot PDL Elementwise, Norm, RoPE & KV Store (cu_elem.cu) --- */
+int cu_rad_add_rmsnorm(const RadArgs*, RadStream);
+int cu_rad_rmsnorm(const RadArgs*, RadStream);
+int cu_rad_silu_mul(const RadArgs*, RadStream);
+int cu_rad_rope(const RadArgs*, RadStream);
+int cu_rad_kv_store_bf16(const RadArgs*, RadStream);
+int cu_rad_kv_store_i8(const RadArgs*, RadStream);
+int cu_rad_kv_store_fp8(const RadArgs*, RadStream);
+int cu_rad_qk_norm_rope(const RadArgs*, RadStream);
+int cu_rad_norm_add_norm(const RadArgs*, RadStream);
+int cu_rad_act_mul(const RadArgs*, RadStream);
+int cu_rad_add(const RadArgs*, RadStream);
+int cu_rad_mul_weight(const RadArgs*, RadStream);
+
 /* --- Operand shape hooks (cu_shapes.cpp) --- */
+int cu_shape_add_rmsnorm(const RadParam*, int, int, RadOpdDesc*);
+int cu_shape_rmsnorm(const RadParam*, int, int, RadOpdDesc*);
+int cu_shape_silu_mul(const RadParam*, int, int, RadOpdDesc*);
+int cu_shape_rope(const RadParam*, int, int, RadOpdDesc*);
+int cu_shape_kv_store(const RadParam*, int, int, RadOpdDesc*);
+int cu_shape_binary(const RadParam*, int, int, RadOpdDesc*);
+int cu_shape_mul_weight(const RadParam*, int, int, RadOpdDesc*);
 int cu_shape_gemm_bf16(const RadParam*, int, int, RadOpdDesc*);
 int cu_shape_gemm_i8a8h(const RadParam*, int, int, RadOpdDesc*);
 int cu_shape_gemm_nt_bias(const RadParam*, int, int, RadOpdDesc*);

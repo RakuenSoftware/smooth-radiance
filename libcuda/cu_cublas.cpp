@@ -134,6 +134,16 @@ int run_gemm_ex(const void* A, cudaDataType a_dt, int lda,
                 int M, int N, int K, cudaStream_t stream) {
     const CublasTable& t = cublas_tbl();
     if (!t.loaded) return RAD_E_UNSUPPORTED;
+    /* cublasCreate_v2 is forbidden during CUDA stream graph capture; decline cleanly so callers
+     * fall back to native CUDA-graph-safe kernels if cuBLAS was not yet initialized on this card. */
+    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess &&
+        cap_st != cudaStreamCaptureStatusNone) {
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) { (void)cudaGetLastError(); return RAD_E_UNSUPPORTED; }
+        std::lock_guard<std::mutex> lk(g_handles_mu);
+        if (g_handles.find(dev) == g_handles.end()) return RAD_E_UNSUPPORTED;
+    }
     DevHandle* dh = get_dev_handle();
     if (!dh) return RAD_E_DEVICE;
 

@@ -1,0 +1,17 @@
+# gemma4-12b-fp8.recipe -- Gemma 4 12B dense with Google's assistant head: every trunk linear
+# as 128x128 block-scaled E4M3 FP8 (served at fp8a8 on Blackwell sm_120a / RDNA4 / CDNA3),
+# plus int8 output.weight and mtp.output.weight (halving lm_head decode bandwidth and allowing
+# bf16 token_embd.weight to live in host RAM via --embedding-placement host).
+#
+#   rad-convert <gemma-4-12B-it> --draft-model <gemma-4-12B-it-assistant> \
+#       --recipe data/recipes/gemma4-12b-fp8.recipe -o gemma4-12b-fp8.rad
+
+blk.*.attn_qkv.weight      rtn codes=fp8_e4m3 block=128x128 scale=bf16
+blk.*.attn_q.weight        rtn codes=fp8_e4m3 block=128x128 scale=bf16
+blk.*.attn_k.weight        rtn codes=fp8_e4m3 block=128x128 scale=bf16
+blk.*.attn_output.weight   rtn codes=fp8_e4m3 block=128x128 scale=bf16
+blk.*.ffn_gate_up.weight   rtn codes=fp8_e4m3 block=128x128 scale=bf16
+blk.*.ffn_down.weight      rtn codes=fp8_e4m3 block=128x128 scale=bf16
+
+output.weight              rtn codes=i8 group=128 scale=bf16 clamp=sym
+mtp.output.weight          rtn codes=i8 group=128 scale=bf16 clamp=sym

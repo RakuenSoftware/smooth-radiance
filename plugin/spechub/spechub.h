@@ -17,7 +17,7 @@
 #include <cmath>
 #include <cstdint>
 
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(__CUDACC__)
 #define RAD_SPECHUB_HD __host__ __device__
 #else
 #define RAD_SPECHUB_HD

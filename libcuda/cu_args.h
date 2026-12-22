@@ -19,6 +19,14 @@ static inline long long cu_geti_or(const RadArgs* a, const char* k, long long df
     return rad_args_geti_or(a, k, dflt);
 }
 
+static inline double cu_getf(const RadArgs* a, const char* k, double dflt) {
+    return rad_args_getf_or(a, k, dflt);
+}
+
+static inline int cu_contig(const RadTensor* t) {
+    return t && rad_tensor_is_contiguous(t);
+}
+
 static inline const char* cu_gets(const RadArgs* a, const char* k) {
     return rad_args_gets(a, k);
 }
@@ -93,6 +101,14 @@ static inline long long cu_rows_pitch(const RadTensor* t, long long n, long long
     long long trail = 1;
     for (int i = 1; i < (int)t->rank; ++i) trail *= t->shape[i];
     return trail == n ? cu_row_pitch(t) : -1;
+}
+
+static inline int64_t cu_rows_pitch(const RadTensor* t, int64_t n, int64_t* rows) {
+    long long r = 0;
+    const long long ld = cu_rows_pitch(t, (long long)n, &r);
+    if (ld < 0) return -1;
+    *rows = (int64_t)r;
+    return (int64_t)ld;
 }
 
 static inline long long cu_pitch_rows(const RadTensor* t, long long n) {
