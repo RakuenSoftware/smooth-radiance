@@ -240,6 +240,12 @@ jobs:
             cuda-cudart-dev-12-9 \
             libcublas-dev-12-9
 
+          # glibc 2.41 (Debian Trixie) declares sinpi/cospi/sinpif/cospif with noexcept(true) in
+          # bits/mathcalls.h; match that exception specification in CUDA 12.9's crt/math_functions.h.
+          perl -0777 -i -pe \
+            's/(extern\s+__DEVICE_FUNCTIONS_DECL__\s+__device_builtin__\s+(?:double|float)\s+(?:sinpi|cospi|sinpif|cospif)\s*\([^;)]*\))\s*;/$1 noexcept (true);/g' \
+            /usr/local/cuda-12.9/targets/x86_64-linux/include/crt/math_functions.h
+
       - name: Stamp Debian changelog version
         shell: bash
         env:
