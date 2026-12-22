@@ -7,13 +7,26 @@
 #if defined(RAD_HAVE_XPU) && RAD_HAVE_XPU
 
 #include <sycl/sycl.hpp>
+#if __has_include(<level_zero/ze_api.h>) && __has_include(<sycl/ext/oneapi/backend/level_zero.hpp>)
+#  include <level_zero/ze_api.h>
+#  include <sycl/ext/oneapi/backend/level_zero.hpp>
+#  define RAD_XPU_HAVE_L0_HEADERS 1
+#else
+#  define RAD_XPU_HAVE_L0_HEADERS 0
+#endif
+
+#include <dlfcn.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -31,6 +44,8 @@ extern "C" int rad_xpu_blit_copy2d(void* dst, uint64_t dpitch, const void* src, 
                                    uint64_t width, uint64_t height, void* stream);
 extern "C" int rad_xpu_blit_ranges(void* dst, const void* src, uint64_t prefix,
                                    const RadCopyRange* ranges, int n, void* stream);
+extern "C" int rad_xpu_gate_wait(volatile uint32_t* flag, void* stream);
+extern "C" int rad_xpu_blit_copy(void* dst, const void* src, uint64_t bytes, void* stream);
 
 namespace rad {
 namespace {
@@ -48,16 +63,105 @@ struct XpuAllocRec {
     int64_t bytes = 0;
 };
 
+struct XpuMappedFile {
+    int64_t bytes = 0;
+    bool    pinned = false;
+};
+
+struct XpuGateState {
+    std::mutex              mu;
+    std::condition_variable cv;
+    bool                    open = false;
+};
+
+struct XpuGate {
+    std::shared_ptr<XpuGateState> state;
+    RadStream                     stream = nullptr;
+};
+
 struct XpuState {
     std::vector<sycl::device>       devs;
     std::unique_ptr<sycl::context>  ctx;
     std::string                     runtime_ver;
     std::mutex                      alloc_mu;
     std::unordered_map<void*, XpuAllocRec> allocs;
+    std::mutex                      mapfile_mu;
+    std::unordered_map<void*, XpuMappedFile> mapfiles;
+    std::mutex                      gate_mu;
+    std::unordered_map<RadStream, int> stream_gates;
     std::unique_ptr<std::atomic<int64_t>[]> dev_used;
     size_t                                  dev_used_n = 0;
     bool                            initialized = false;
 };
+
+/* ================================================================== Level Zero VMM
+ * Adapted from vllm-project/vllm-xpu-kernels csrc/xpu/vmm.cpp (Apache-2.0).
+ * Dynamically resolves Level Zero VMM symbols via dlopen("libze_loader.so.1") so there is no
+ * hard link dependency on libze_loader and OpenCL-only systems fall back cleanly. */
+#if RAD_XPU_HAVE_L0_HEADERS
+struct ZeVmmFns {
+    void* lib = nullptr;
+    ze_result_t (*query_page_size)(ze_context_handle_t, ze_device_handle_t, size_t, size_t*) = nullptr;
+    ze_result_t (*reserve)(ze_context_handle_t, const void*, size_t, void**) = nullptr;
+    ze_result_t (*free_va)(ze_context_handle_t, const void*, size_t) = nullptr;
+    ze_result_t (*phys_create)(ze_context_handle_t, ze_device_handle_t,
+                               const ze_physical_mem_desc_t*, ze_physical_mem_handle_t*) = nullptr;
+    ze_result_t (*phys_destroy)(ze_context_handle_t, ze_physical_mem_handle_t) = nullptr;
+    ze_result_t (*map)(ze_context_handle_t, const void*, size_t, ze_physical_mem_handle_t,
+                       size_t, ze_memory_access_attribute_t) = nullptr;
+    ze_result_t (*unmap)(ze_context_handle_t, const void*, size_t) = nullptr;
+    ze_result_t (*set_access)(ze_context_handle_t, const void*, size_t,
+                              ze_memory_access_attribute_t) = nullptr;
+    bool ok = false;
+};
+
+const ZeVmmFns& ze_vmm_fns() {
+    static const ZeVmmFns f = [] {
+        ZeVmmFns x;
+        auto load_sym = [&](const char* name) -> void* {
+            if (x.lib) {
+                if (void* p = dlsym(x.lib, name)) return p;
+            }
+            return dlsym(RTLD_DEFAULT, name);
+        };
+        x.lib = dlopen("libze_loader.so.1", RTLD_LAZY | RTLD_LOCAL);
+        x.query_page_size = reinterpret_cast<decltype(x.query_page_size)>(load_sym("zeVirtualMemQueryPageSize"));
+        x.reserve         = reinterpret_cast<decltype(x.reserve)>(load_sym("zeVirtualMemReserve"));
+        x.free_va         = reinterpret_cast<decltype(x.free_va)>(load_sym("zeVirtualMemFree"));
+        x.phys_create     = reinterpret_cast<decltype(x.phys_create)>(load_sym("zePhysicalMemCreate"));
+        x.phys_destroy    = reinterpret_cast<decltype(x.phys_destroy)>(load_sym("zePhysicalMemDestroy"));
+        x.map             = reinterpret_cast<decltype(x.map)>(load_sym("zeVirtualMemMap"));
+        x.unmap           = reinterpret_cast<decltype(x.unmap)>(load_sym("zeVirtualMemUnmap"));
+        x.set_access      = reinterpret_cast<decltype(x.set_access)>(load_sym("zeVirtualMemSetAccessAttribute"));
+        x.ok = x.query_page_size && x.reserve && x.free_va && x.phys_create &&
+               x.phys_destroy && x.map && x.unmap && x.set_access;
+        return x;
+    }();
+    return f;
+}
+
+struct XpuVmmMapping {
+    ze_physical_mem_handle_t handle = nullptr;
+    ze_context_handle_t      ctx    = nullptr;
+    int64_t                  bytes  = 0;
+    int                      device = 0;
+};
+
+std::mutex                          g_xpu_vmm_mu;
+std::map<uintptr_t, XpuVmmMapping>  g_xpu_vmm_maps;
+
+bool is_xpu_vmm_ptr(const void* p) {
+    if (!p) return false;
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
+    std::lock_guard<std::mutex> lk(g_xpu_vmm_mu);
+    auto it = g_xpu_vmm_maps.upper_bound(addr);
+    if (it == g_xpu_vmm_maps.begin()) return false;
+    --it;
+    return addr >= it->first && addr < it->first + (uintptr_t)it->second.bytes;
+}
+#else
+bool is_xpu_vmm_ptr(const void*) { return false; }
+#endif
 
 XpuState& xpu_state() {
     static XpuState* s = new XpuState();
@@ -324,6 +428,31 @@ void* x_alloc(int64_t bytes, int kind) {
 void x_free(void* p, int kind) {
     if (!p) return;
     XpuState& st = xpu_state();
+    /* Check rad_dev_map_file() entries first so RAD_MEM_HOST_MAPPED frees unmap/release cleanly. */
+    if (kind == RAD_MEM_HOST_MAPPED) {
+        XpuMappedFile mf{};
+        bool is_mf = false;
+        {
+            std::lock_guard<std::mutex> lk(st.mapfile_mu);
+            auto it = st.mapfiles.find(p);
+            if (it != st.mapfiles.end()) {
+                mf = it->second;
+                st.mapfiles.erase(it);
+                is_mf = true;
+            }
+        }
+        if (is_mf) {
+#if defined(SYCL_EXT_ONEAPI_PREPARE_FOR_DEVICE_COPY)
+            if (mf.pinned) {
+                try {
+                    sycl::ext::oneapi::experimental::release_from_device_copy(p, *st.ctx);
+                } catch (...) {}
+            }
+#endif
+            ::munmap(p, (size_t)mf.bytes);
+            return;
+        }
+    }
     XpuAllocRec rec{ kind, 0, 0 };
     bool found = false;
     {
@@ -345,6 +474,34 @@ void x_free(void* p, int kind) {
     } else {
         std::free(p);
     }
+}
+
+void* x_map_file(int fd, int64_t foff, int64_t bytes) {
+    if (fd < 0 || foff < 0 || bytes <= 0) {
+        device_set_error("xpu_map_file: invalid arguments (fd=%d foff=%lld bytes=%lld)",
+                         fd, (long long)foff, (long long)bytes);
+        return nullptr;
+    }
+    void* p = ::mmap(nullptr, (size_t)bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)foff);
+    if (p == MAP_FAILED) {
+        device_set_error("xpu_map_file: mmap(%lld bytes) failed", (long long)bytes);
+        return nullptr;
+    }
+    XpuState& st = xpu_state();
+    bool pinned = false;
+#if defined(SYCL_EXT_ONEAPI_PREPARE_FOR_DEVICE_COPY)
+    try {
+        sycl::ext::oneapi::experimental::prepare_for_device_copy(p, (size_t)bytes, *st.ctx);
+        pinned = true;
+    } catch (...) {
+        pinned = false;
+    }
+#endif
+    {
+        std::lock_guard<std::mutex> lk(st.mapfile_mu);
+        st.mapfiles[p] = XpuMappedFile{ bytes, pinned };
+    }
+    return p;
 }
 
 void* x_host_ptr(void* p) {
@@ -393,6 +550,16 @@ int x_stream_sync(RadStream s) {
         device_set_error("xpu_stream_sync: null stream");
         return RAD_E_INVAL;
     }
+    {
+        XpuState& st = xpu_state();
+        std::lock_guard<std::mutex> lk(st.gate_mu);
+        auto it = st.stream_gates.find(s);
+        if (it != st.stream_gates.end() && it->second > 0) {
+            device_set_error("rad_stream_sync: stream has a closed gate; open it with "
+                             "rad_gate_open first");
+            return RAD_E_STATE;
+        }
+    }
     auto* q = reinterpret_cast<sycl::queue*>(s);
     try {
         q->wait_and_throw();
@@ -401,6 +568,60 @@ int x_stream_sync(RadStream s) {
         device_set_error("xpu_stream_sync: %s", e.what());
         return RAD_E_DEVICE;
     }
+}
+
+int x_stream_gate(RadStream s, void** gate) {
+    if (!s || !gate) return RAD_E_INVAL;
+    *gate = nullptr;
+    auto* q = reinterpret_cast<sycl::queue*>(s);
+    auto gs = std::make_shared<XpuGateState>();
+    auto* g = new (std::nothrow) XpuGate{ gs, s };
+    if (!g) return RAD_E_NOMEM;
+    try {
+        /* Hold subsequent commands on this in-order SYCL queue behind a host_task instead of a
+         * GPU spin-loop kernel, avoiding Linux i915/xe hangcheck resets on integrated GPUs. */
+        q->submit([gs](sycl::handler& h) {
+            h.host_task([gs]() {
+                std::unique_lock<std::mutex> lk(gs->mu);
+                gs->cv.wait(lk, [&] { return gs->open; });
+            });
+        });
+    } catch (const std::exception& e) {
+        delete g;
+        device_set_error("xpu_stream_gate: %s", e.what());
+        return RAD_E_DEVICE;
+    }
+    {
+        XpuState& st = xpu_state();
+        std::lock_guard<std::mutex> lk(st.gate_mu);
+        st.stream_gates[s] += 1;
+    }
+    *gate = g;
+    return RAD_OK;
+}
+
+int x_gate_open(void* gate) {
+    if (!gate) return RAD_E_INVAL;
+    auto* g = reinterpret_cast<XpuGate*>(gate);
+    XpuState& st = xpu_state();
+    {
+        std::lock_guard<std::mutex> lk(st.gate_mu);
+        auto it = st.stream_gates.find(g->stream);
+        if (it != st.stream_gates.end() && it->second > 0) {
+            if (--it->second == 0) st.stream_gates.erase(it);
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lk(g->state->mu);
+        g->state->open = true;
+    }
+    g->state->cv.notify_all();
+    delete g;
+    return RAD_OK;
+}
+
+int64_t x_gate_room(RadStream s) {
+    return s ? 256 : 0;
 }
 
 int x_event_create(RadEvent* out, unsigned flags) {
@@ -546,6 +767,13 @@ int x_memcpy_async(void* dst, const void* src, int64_t bytes, RadStream s) {
     }
     auto* q = reinterpret_cast<sycl::queue*>(s);
     try {
+        /* When both ends are USM host memory and a stream gate may be closed, run an async GPU
+         * copy kernel so UR/L0 does not execute a synchronous host memcpy ahead of the gate. */
+        const auto dk = sycl::get_pointer_type(dst, *xpu_state().ctx);
+        const auto sk = sycl::get_pointer_type(src, *xpu_state().ctx);
+        if (dk == sycl::usm::alloc::host && sk == sycl::usm::alloc::host) {
+            if (rad_xpu_blit_copy(dst, src, (uint64_t)bytes, s) == 0) return RAD_OK;
+        }
         q->memcpy(dst, src, (size_t)bytes);
         return RAD_OK;
     } catch (const std::exception& e) {
@@ -562,11 +790,12 @@ int x_memcpy_2d_async(void* dst, int64_t dpitch, const void* src, int64_t spitch
     if (dpitch == width && spitch == width)
         return x_memcpy_async(dst, src, width * height, s);
     auto* q = reinterpret_cast<sycl::queue*>(s);
-    /* If either pointer is ordinary (non-USM) host memory, copy row by row via q->memcpy;
-     * if both are USM (device or host), launch one strided SYCL 2D copy kernel. */
-    const auto dk = sycl::get_pointer_type(dst, *xpu_state().ctx);
-    const auto sk = sycl::get_pointer_type(src, *xpu_state().ctx);
-    if (dk == sycl::usm::alloc::unknown || sk == sycl::usm::alloc::unknown) {
+    /* Both USM allocations and Level Zero VMM mappings are device-accessible. */
+    const bool d_gpu = (sycl::get_pointer_type(dst, *xpu_state().ctx) != sycl::usm::alloc::unknown) ||
+                       is_xpu_vmm_ptr(dst);
+    const bool s_gpu = (sycl::get_pointer_type(src, *xpu_state().ctx) != sycl::usm::alloc::unknown) ||
+                       is_xpu_vmm_ptr(src);
+    if (!d_gpu || !s_gpu) {
         try {
             auto* dp = reinterpret_cast<uint8_t*>(dst);
             const auto* sp = reinterpret_cast<const uint8_t*>(src);
@@ -597,7 +826,10 @@ int x_memset_async(void* dst, int value, int64_t bytes, RadStream s) {
         device_set_error("xpu_memset_async: null dst");
         return RAD_E_INVAL;
     }
-    if (sycl::get_pointer_type(dst, *xpu_state().ctx) == sycl::usm::alloc::unknown) {
+    const bool dev_ok =
+        (sycl::get_pointer_type(dst, *xpu_state().ctx) != sycl::usm::alloc::unknown) ||
+        is_xpu_vmm_ptr(dst);
+    if (!dev_ok) {
         device_set_error("xpu_memset_async: dst pointer is not device-accessible USM memory");
         return RAD_E_UNSUPPORTED;
     }
@@ -774,6 +1006,206 @@ int x_dma_lane(int device, char* out, int cap) {
     return RAD_OK;
 }
 
+/* ------------------------------------------------------------------ elastic memory (Level Zero VMM)
+ * Ported from vllm-project/vllm-xpu-kernels csrc/xpu/vmm.cpp (Apache-2.0). */
+#if RAD_XPU_HAVE_L0_HEADERS
+static bool x_l0_handles(int dev, ze_context_handle_t* out_ctx, ze_device_handle_t* out_dev) {
+    XpuState& st = xpu_state();
+    if (!st.ctx || dev < 0 || dev >= (int)st.devs.size()) return false;
+    if (st.devs[(size_t)dev].get_backend() != sycl::backend::ext_oneapi_level_zero) return false;
+    try {
+        if (out_ctx) *out_ctx = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(*st.ctx);
+        if (out_dev) *out_dev = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(st.devs[(size_t)dev]);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+int64_t x_vmem_granularity(void) {
+    const ZeVmmFns& v = ze_vmm_fns();
+    if (!v.ok) return 0;
+    ze_context_handle_t ctx = nullptr;
+    ze_device_handle_t dev = nullptr;
+    if (!x_l0_handles(cur_dev(), &ctx, &dev)) return 0;
+    size_t g = 0;
+    /* Query the page size for a 2 MiB region so chunked KV/paging allocations match L0 alignment. */
+    if (v.query_page_size(ctx, dev, 2u * 1024u * 1024u, &g) != ZE_RESULT_SUCCESS || g == 0) {
+        if (v.query_page_size(ctx, dev, 1u, &g) != ZE_RESULT_SUCCESS || g == 0) return 0;
+    }
+    return (int64_t)g;
+}
+
+void* x_vmem_reserve(int64_t bytes, int64_t align) {
+    (void)align;
+    const ZeVmmFns& v = ze_vmm_fns();
+    if (!v.ok || bytes <= 0) return nullptr;
+    ze_context_handle_t ctx = nullptr;
+    if (!x_l0_handles(cur_dev(), &ctx, nullptr)) return nullptr;
+    void* ptr = nullptr;
+    const ze_result_t r = v.reserve(ctx, nullptr, (size_t)bytes, &ptr);
+    if (r != ZE_RESULT_SUCCESS || !ptr) {
+        device_set_error("zeVirtualMemReserve(%lld): 0x%x", (long long)bytes, (unsigned)r);
+        return nullptr;
+    }
+    return ptr;
+}
+
+void x_vmem_release(void* base, int64_t bytes) {
+    const ZeVmmFns& v = ze_vmm_fns();
+    if (!v.ok || !base || bytes <= 0) return;
+    ze_context_handle_t ctx = nullptr;
+    if (!x_l0_handles(cur_dev(), &ctx, nullptr)) return;
+    const ze_result_t r = v.free_va(ctx, base, (size_t)bytes);
+    if (r != ZE_RESULT_SUCCESS)
+        RAD_WARN("device: zeVirtualMemFree(%p, %lld): 0x%x", base, (long long)bytes, (unsigned)r);
+}
+
+static int x_vmem_map_one(void* addr, int64_t bytes, int dev) {
+    const ZeVmmFns& v = ze_vmm_fns();
+    if (!v.ok || !addr || bytes <= 0) return RAD_E_INVAL;
+    ze_context_handle_t ctx = nullptr;
+    ze_device_handle_t zdev = nullptr;
+    if (!x_l0_handles(dev, &ctx, &zdev)) return RAD_E_UNSUPPORTED;
+    ze_physical_mem_desc_t desc{};
+    desc.stype = ZE_STRUCTURE_TYPE_PHYSICAL_MEM_DESC;
+    desc.pNext = nullptr;
+    desc.flags = 0;
+    desc.size  = (size_t)bytes;
+    ze_physical_mem_handle_t h = nullptr;
+    ze_result_t r = v.phys_create(ctx, zdev, &desc, &h);
+    if (r != ZE_RESULT_SUCCESS || !h) {
+        device_set_error("zePhysicalMemCreate(%lld): 0x%x", (long long)bytes, (unsigned)r);
+        return r == ZE_RESULT_ERROR_OUT_OF_DEVICE_MEMORY ? RAD_E_NOMEM : RAD_E_DEVICE;
+    }
+    r = v.map(ctx, addr, (size_t)bytes, h, 0, ZE_MEMORY_ACCESS_ATTRIBUTE_READWRITE);
+    if (r != ZE_RESULT_SUCCESS) {
+        v.phys_destroy(ctx, h);
+        device_set_error("zeVirtualMemMap(%p, %lld): 0x%x", addr, (long long)bytes, (unsigned)r);
+        return r == ZE_RESULT_ERROR_OUT_OF_DEVICE_MEMORY ? RAD_E_NOMEM : RAD_E_DEVICE;
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_xpu_vmm_mu);
+        g_xpu_vmm_maps[reinterpret_cast<uintptr_t>(addr)] = XpuVmmMapping{ h, ctx, bytes, dev };
+    }
+    xpu_state().dev_used[(size_t)dev].fetch_add(bytes, std::memory_order_relaxed);
+    return RAD_OK;
+}
+
+int x_vmem_protect(void* addr, int64_t bytes) {
+    const ZeVmmFns& v = ze_vmm_fns();
+    if (!v.ok || !addr || bytes <= 0) return RAD_E_INVAL;
+    ze_context_handle_t ctx = nullptr;
+    if (!x_l0_handles(cur_dev(), &ctx, nullptr)) return RAD_E_UNSUPPORTED;
+    const ze_result_t r = v.set_access(ctx, addr, (size_t)bytes, ZE_MEMORY_ACCESS_ATTRIBUTE_READWRITE);
+    if (r != ZE_RESULT_SUCCESS) {
+        device_set_error("zeVirtualMemSetAccessAttribute(%p, %lld): 0x%x",
+                         addr, (long long)bytes, (unsigned)r);
+        return RAD_E_DEVICE;
+    }
+    return RAD_OK;
+}
+
+int x_vmem_decommit(void* addr, int64_t bytes);
+
+int x_vmem_commit(void* addr, int64_t bytes) {
+    const int dev = cur_dev();
+    const int rc = x_vmem_map_one(addr, bytes, dev);
+    if (rc < 0) return rc;
+    const int pr = x_vmem_protect(addr, bytes);
+    if (pr < 0) {
+        (void)x_vmem_decommit(addr, bytes);
+        return pr;
+    }
+    return 1;
+}
+
+int x_vmem_decommit(void* addr, int64_t bytes) {
+    const ZeVmmFns& v = ze_vmm_fns();
+    if (!v.ok || !addr || bytes <= 0) return RAD_E_INVAL;
+    const uintptr_t lo = reinterpret_cast<uintptr_t>(addr);
+    const uintptr_t hi = lo + (uintptr_t)bytes;
+    std::vector<std::pair<uintptr_t, XpuVmmMapping>> drop;
+    {
+        std::lock_guard<std::mutex> lk(g_xpu_vmm_mu);
+        for (auto it = g_xpu_vmm_maps.lower_bound(lo); it != g_xpu_vmm_maps.end() && it->first < hi;) {
+            drop.emplace_back(it->first, it->second);
+            it = g_xpu_vmm_maps.erase(it);
+        }
+    }
+    int first_err = RAD_OK;
+    for (const auto& kv : drop) {
+        const ze_result_t ur = v.unmap(kv.second.ctx, reinterpret_cast<const void*>(kv.first),
+                                       (size_t)kv.second.bytes);
+        const ze_result_t rr = v.phys_destroy(kv.second.ctx, kv.second.handle);
+        xpu_state().dev_used[(size_t)kv.second.device].fetch_sub(
+            kv.second.bytes, std::memory_order_relaxed);
+        if (ur != ZE_RESULT_SUCCESS && first_err == RAD_OK) {
+            device_set_error("zeVirtualMemUnmap(%p, %lld): 0x%x",
+                             (void*)kv.first, (long long)kv.second.bytes, (unsigned)ur);
+            first_err = RAD_E_DEVICE;
+        }
+        if (rr != ZE_RESULT_SUCCESS && first_err == RAD_OK) {
+            device_set_error("zePhysicalMemDestroy: 0x%x", (unsigned)rr);
+            first_err = RAD_E_DEVICE;
+        }
+    }
+    return first_err;
+}
+
+int x_vmem_swap(void* a, void* b, int64_t bytes) {
+    const ZeVmmFns& v = ze_vmm_fns();
+    if (!v.ok || !a || !b || bytes <= 0) return RAD_E_INVAL;
+    if (a == b) return RAD_OK;
+    const uintptr_t ua = reinterpret_cast<uintptr_t>(a);
+    const uintptr_t ub = reinterpret_cast<uintptr_t>(b);
+    XpuVmmMapping ma{}, mb{};
+    {
+        std::lock_guard<std::mutex> lk(g_xpu_vmm_mu);
+        auto ita = g_xpu_vmm_maps.find(ua);
+        auto itb = g_xpu_vmm_maps.find(ub);
+        if (ita == g_xpu_vmm_maps.end() || itb == g_xpu_vmm_maps.end() ||
+            ita->second.bytes != bytes || itb->second.bytes != bytes)
+            return RAD_E_UNSUPPORTED;
+        ma = ita->second;
+        mb = itb->second;
+    }
+    if (v.unmap(ma.ctx, a, (size_t)bytes) != ZE_RESULT_SUCCESS ||
+        v.unmap(mb.ctx, b, (size_t)bytes) != ZE_RESULT_SUCCESS)
+        return RAD_E_DEVICE;
+    if (v.map(ma.ctx, a, (size_t)bytes, mb.handle, 0, ZE_MEMORY_ACCESS_ATTRIBUTE_READWRITE) != ZE_RESULT_SUCCESS ||
+        v.map(mb.ctx, b, (size_t)bytes, ma.handle, 0, ZE_MEMORY_ACCESS_ATTRIBUTE_READWRITE) != ZE_RESULT_SUCCESS)
+        return RAD_E_DEVICE;
+    {
+        std::lock_guard<std::mutex> lk(g_xpu_vmm_mu);
+        g_xpu_vmm_maps[ua] = mb;
+        g_xpu_vmm_maps[ub] = ma;
+    }
+    RAD_TRY(x_vmem_protect(a, bytes));
+    RAD_TRY(x_vmem_protect(b, bytes));
+    return RAD_OK;
+}
+
+int x_vmem_commit_units(void* addr, int64_t bytes, int64_t unit) {
+    if (!addr || bytes <= 0 || unit <= 0 || (bytes % unit) != 0) return RAD_E_INVAL;
+    const int dev = cur_dev();
+    int64_t done = 0;
+    for (; done < bytes; done += unit) {
+        const int rc = x_vmem_map_one(static_cast<char*>(addr) + done, unit, dev);
+        if (rc < 0) {
+            if (done > 0) (void)x_vmem_decommit(addr, done);
+            return rc;
+        }
+    }
+    const int pr = x_vmem_protect(addr, bytes);
+    if (pr < 0) {
+        (void)x_vmem_decommit(addr, bytes);
+        return pr;
+    }
+    return 1;
+}
+#endif
+
 const DeviceBackend g_xpu = {
     "xpu",
     x_count, x_set, x_props, x_enable_peer,
@@ -785,10 +1217,15 @@ const DeviceBackend g_xpu = {
     x_memcpy_async, x_memcpy_2d_async, x_memset_async, x_memcpy_ranges_async,
     x_memcpy_list_async,
     x_link_hold, x_link_gate,
-    /* Recorded passes (tapes): null in Phase 1 (explicitly supported by device.h). */
+    /* Recorded passes (tapes): null. */
     nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-    /* Elastic VMem: null in Phase 1 (static startup pool sizing). */
+#if RAD_XPU_HAVE_L0_HEADERS
+    /* Elastic VMem (Level Zero VMM, adapted from vllm-xpu-kernels). */
+    x_vmem_granularity, x_vmem_reserve, x_vmem_release, x_vmem_commit, x_vmem_decommit,
+    x_vmem_protect,
+#else
     nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+#endif
     x_vram_used,
     nullptr, nullptr,   /* code_mark, code_runs: plugins validate arch via target_covers */
     x_integrated,
@@ -798,16 +1235,21 @@ const DeviceBackend g_xpu = {
     x_dma_lane,
     /* Expert prefetch (xp_*): null. */
     nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-    /* Gates, event_dma, map_file, stuck_ms, vmem_*, peer_launch/cards_claim, stream_counts: null. */
-    nullptr, nullptr, nullptr,
-    nullptr,
-    nullptr,
-    nullptr,
+    /* Stream gates (for rad-kbench timing & device_test). */
+    x_stream_gate, x_gate_open, x_gate_room,
+    nullptr,                     /* event_dma */
+    x_map_file,                  /* map_file (mmap + prepare_for_device_copy) */
+    nullptr,                     /* stuck_ms */
+#if RAD_XPU_HAVE_L0_HEADERS
+    nullptr, x_vmem_swap,        /* vmem_commit_host, vmem_swap */
+    x_vmem_commit_units,
+#else
     nullptr, nullptr,
     nullptr,
-    nullptr,
-    nullptr, nullptr,
-    nullptr, nullptr,
+#endif
+    nullptr,                     /* vmem_trim */
+    nullptr, nullptr,            /* peer_launch, cards_claim */
+    nullptr, nullptr,            /* stream_counts, stream_trim */
     x_memcpy_2d_cvt_async,
     x_memcpy_list_event,
     nullptr,

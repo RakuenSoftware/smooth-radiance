@@ -297,6 +297,19 @@ if(RAD_XPU_FOUND)
   else()
     message(STATUS "radiance: Intel oneMKL SYCL BLAS not found -- libxpu will use built-in SYCL GEMM kernels")
   endif()
+
+  # Optional Intel oneDNN (SYCL interop primitive-cached matmul, adapted from vllm-xpu-kernels).
+  set(RAD_XPU_ONEDNN_FOUND OFF)
+  find_path(RAD_ONEDNN_INCLUDE oneapi/dnnl/dnnl_sycl.hpp
+            HINTS ENV DNNLROOT /opt/intel/oneapi/dnnl/latest
+            PATH_SUFFIXES include)
+  find_library(RAD_ONEDNN_LIB dnnl
+               HINTS ENV DNNLROOT /opt/intel/oneapi/dnnl/latest
+               PATH_SUFFIXES lib lib/intel64)
+  if(RAD_ONEDNN_INCLUDE AND RAD_ONEDNN_LIB)
+    set(RAD_XPU_ONEDNN_FOUND ON)
+    message(STATUS "radiance: Intel oneDNN SYCL found (${RAD_ONEDNN_LIB})")
+  endif()
   message(STATUS "radiance: Intel XPU (SYCL) backend ON, targets ${RAD_XPU_TARGETS} (${RAD_GPU_TARGETS})")
 endif()
 

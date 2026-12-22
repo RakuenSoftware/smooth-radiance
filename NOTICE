@@ -597,6 +597,20 @@ Apache License 2.0): DPP16 16x16x16 matrix emulation, paged and dense attention,
 gated delta net, P2P/host-mailbox collectives, IQR-V4 and quantized GEMMs, MoE,
 and rotate-and-quantise fusions.
 
+vllm-xpu-kernels
+----------------
+
+Selected Intel XPU runtime, Level Zero VMM, and SYCL kernel designs (core/device/xpu.cpp,
+libxpu/xpu_vllm_infra.h, libxpu/xpu_elem.cpp, libxpu/xpu_attn.cpp,
+libxpu/xpu_quant_moe_gdn.cpp, libxpu/xpu_gemm.cpp) are ported or adapted from
+vllm-project/vllm-xpu-kernels (https://github.com/vllm-project/vllm-xpu-kernels,
+Apache License 2.0): Level Zero VMM elastic memory management, handler-free SYCL
+nd_launch dispatch, PackedBytes<N> uint32_t FP8/INT8 stores, multi-row RMSNorm and
+register-cached fused add+RMSNorm, LLC-aware flattened vectorized RoPE and zero-shuffle
+interleaved QK-norm+RoPE, 128-bit Split-KV merge_attn_states, parallel GPU MoE scatter
+and SIMD16 vectorized MoeGather, 2x32-bit sub-group argmax router_topk, GDN causal
+conv1d rolling window update, and optional oneDNN SYCL primitive-cached matmul.
+
 smooth-radiance
 ---------------
 

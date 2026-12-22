@@ -4,6 +4,7 @@
 #include "rad_sample.h"
 #include "xpu_common.h"
 #include "xpu_plugin.h"
+#include "xpu_vllm_infra.h"
 
 #include <cmath>
 #include <cstdint>
@@ -39,40 +40,27 @@ extern "C" int xpu_rad_sample_argmax(const RadArgs* a, RadStream stream) {
     auto* op = reinterpret_cast<int32_t*>(O->data);
     constexpr int kWg = 256;
     try {
-        q->submit([&](sycl::handler& h) {
-            sycl::local_accessor<float, 1> sVal(sycl::range<1>(kWg), h);
-            sycl::local_accessor<int32_t, 1> sIdx(sycl::range<1>(kWg), h);
-            h.parallel_for(sycl::nd_range<1>((size_t)M * kWg, kWg), [=](sycl::nd_item<1> it) {
-                const int m = (int)it.get_group_linear_id();
-                const int tid = (int)it.get_local_linear_id();
-                const float* row = lp + (int64_t)m * l_ld;
-                float best_v = -INFINITY;
-                int32_t best_i = (int32_t)V;
-                for (int i = tid; i < (int)V; i += kWg) {
-                    const float v = row[i];
-                    if (sycl::isnan(v)) continue;
-                    if (best_i >= (int32_t)V || v > best_v || (v == best_v && i < best_i)) {
-                        best_v = v;
-                        best_i = i;
-                    }
+        sycl_submit_1d(*q, (size_t)M * kWg, kWg, [=](sycl::nd_item<1> it) {
+            const int m = (int)it.get_group_linear_id();
+            const int tid = (int)it.get_local_linear_id();
+            const float* row = lp + (int64_t)m * l_ld;
+            float best_v = -INFINITY;
+            int32_t best_i = (int32_t)V;
+            for (int i = tid; i < (int)V; i += kWg) {
+                const float v = row[i];
+                if (sycl::isnan(v)) continue;
+                if (best_i >= (int32_t)V || v > best_v || (v == best_v && i < best_i)) {
+                    best_v = v;
+                    best_i = i;
                 }
-                sVal[tid] = best_v;
-                sIdx[tid] = best_i;
-                sycl::group_barrier(it.get_group());
-                for (int s = kWg >> 1; s > 0; s >>= 1) {
-                    if (tid < s) {
-                        const float rv = sVal[tid + s];
-                        const int32_t ri = sIdx[tid + s];
-                        if (ri < (int32_t)V &&
-                            (sIdx[tid] >= (int32_t)V || rv > sVal[tid] || (rv == sVal[tid] && ri < sIdx[tid]))) {
-                            sVal[tid] = rv;
-                            sIdx[tid] = ri;
-                        }
-                    }
-                    sycl::group_barrier(it.get_group());
-                }
-                if (tid == 0) op[m] = sIdx[0] < (int32_t)V ? sIdx[0] : -1;
-            });
+            }
+            const auto grp = it.get_group();
+            /* 2x32-bit group reduction (vllm moe_topk_funcs.h) — zero SLM, zero 64-bit SG hang. */
+            const int any_valid = sycl::reduce_over_group(grp, best_i < (int32_t)V ? 1 : 0, sycl::maximum<int>());
+            const float win_v = sycl::reduce_over_group(grp, best_i < (int32_t)V ? best_v : -INFINITY, sycl::maximum<float>());
+            const int32_t cand_i = (best_i < (int32_t)V && best_v == win_v) ? best_i : (int32_t)V;
+            const int32_t win_i = sycl::reduce_over_group(grp, cand_i, sycl::minimum<int32_t>());
+            if (tid == 0) op[m] = (any_valid && win_i < (int32_t)V) ? win_i : -1;
         });
         return RAD_OK;
     } catch (...) {
@@ -93,7 +81,7 @@ extern "C" int xpu_rad_sample_temp(const RadArgs* a, RadStream stream) {
     auto* lp = reinterpret_cast<float*>(L->data);
     const auto* pp = reinterpret_cast<const RadSampleParams*>(P->data);
     try {
-        q->parallel_for(sycl::range<2>((size_t)M, (size_t)V), [=](sycl::id<2> id) {
+        sycl_submit(*q, sycl::range<2>((size_t)M, (size_t)V), [=](sycl::id<2> id) {
             const int m = (int)id[0];
             const int v = (int)id[1];
             const float t = pp[m].temp;
@@ -130,88 +118,72 @@ extern "C" int xpu_rad_sample_topk(const RadArgs* a, RadStream stream) {
     auto* prp = PAIRS ? reinterpret_cast<uint32_t*>(PAIRS->data) : nullptr;
     constexpr int kWg = 128;
     try {
-        q->submit([&](sycl::handler& h) {
-            sycl::local_accessor<float, 1> sVal(sycl::range<1>(kWg), h);
-            sycl::local_accessor<int32_t, 1> sIdx(sycl::range<1>(kWg), h);
-            h.parallel_for(sycl::nd_range<1>((size_t)M * kWg, kWg), [=](sycl::nd_item<1> it) {
-                const int m = (int)it.get_group_linear_id();
-                const int tid = (int)it.get_local_linear_id();
-                const float* row = lp + (int64_t)m * l_ld;
-                int32_t* ci_row = cip + (int64_t)m * ci_ld;
-                float* cv_row = cvp + (int64_t)m * cv_ld;
-                uint32_t* pr_row = prp ? (prp + (int64_t)m * pr_ld) : nullptr;
+        sycl_submit_1d(*q, (size_t)M * kWg, kWg, [=](sycl::nd_item<1> it) {
+            const int m = (int)it.get_group_linear_id();
+            const int tid = (int)it.get_local_linear_id();
+            const auto grp = it.get_group();
+            const float* row = lp + (int64_t)m * l_ld;
+            int32_t* ci_row = cip + (int64_t)m * ci_ld;
+            float* cv_row = cvp + (int64_t)m * cv_ld;
+            uint32_t* pr_row = prp ? (prp + (int64_t)m * pr_ld) : nullptr;
 
-                int k_keep = pp[m].top_k;
-                if (k_keep <= 0 || k_keep > (int)nc) k_keep = (int)nc;
-                if (pp[m].flags & RAD_SP_GREEDY) k_keep = 0;
-                const int k_eff = k_keep < (int)V ? k_keep : (int)V;
+            int k_keep = pp[m].top_k;
+            if (k_keep <= 0 || k_keep > (int)nc) k_keep = (int)nc;
+            if (pp[m].flags & RAD_SP_GREEDY) k_keep = 0;
+            const int k_eff = k_keep < (int)V ? k_keep : (int)V;
 
-                float prev_v = INFINITY;
-                int32_t prev_i = -1;
-                const uint32_t neg_inf_bits = 0xff800000u;
-                for (int slot = 0; slot < (int)nc; ++slot) {
-                    if (slot >= k_eff) {
-                        if (tid == 0) {
-                            ci_row[slot] = -1;
-                            cv_row[slot] = -INFINITY;
-                            if (pr_row) {
-                                pr_row[2 * slot] = 0xffffffffu;
-                                pr_row[2 * slot + 1] = neg_inf_bits;
-                            }
-                        }
-                        continue;
-                    }
-                    float best_v = -INFINITY;
-                    int32_t best_i = (int32_t)V;
-                    for (int i = tid; i < (int)V; i += kWg) {
-                        const float v = row[i];
-                        if (sycl::isnan(v)) continue;
-                        if (slot > 0) {
-                            if (v > prev_v || (v == prev_v && i <= prev_i)) continue;
-                        }
-                        if (best_i >= (int32_t)V || v > best_v || (v == best_v && i < best_i)) {
-                            best_v = v;
-                            best_i = i;
-                        }
-                    }
-                    sVal[tid] = best_v;
-                    sIdx[tid] = best_i;
-                    sycl::group_barrier(it.get_group());
-                    for (int s = kWg >> 1; s > 0; s >>= 1) {
-                        if (tid < s) {
-                            const float rv = sVal[tid + s];
-                            const int32_t ri = sIdx[tid + s];
-                            if (ri < (int32_t)V &&
-                                (sIdx[tid] >= (int32_t)V || rv > sVal[tid] ||
-                                 (rv == sVal[tid] && ri < sIdx[tid]))) {
-                                sVal[tid] = rv;
-                                sIdx[tid] = ri;
-                            }
-                        }
-                        sycl::group_barrier(it.get_group());
-                    }
-                    prev_v = sVal[0];
-                    prev_i = sIdx[0];
+            float prev_v = INFINITY;
+            int32_t prev_i = -1;
+            const uint32_t neg_inf_bits = 0xff800000u;
+            for (int slot = 0; slot < (int)nc; ++slot) {
+                if (slot >= k_eff) {
                     if (tid == 0) {
-                        if (prev_i < (int32_t)V) {
-                            ci_row[slot] = prev_i;
-                            cv_row[slot] = prev_v;
-                            if (pr_row) {
-                                pr_row[2 * slot] = (uint32_t)(prev_i + (int32_t)vocab_off);
-                                pr_row[2 * slot + 1] = __builtin_bit_cast(uint32_t, prev_v);
-                            }
-                        } else {
-                            ci_row[slot] = -1;
-                            cv_row[slot] = -INFINITY;
-                            if (pr_row) {
-                                pr_row[2 * slot] = 0xffffffffu;
-                                pr_row[2 * slot + 1] = neg_inf_bits;
-                            }
+                        ci_row[slot] = -1;
+                        cv_row[slot] = -INFINITY;
+                        if (pr_row) {
+                            pr_row[2 * slot] = 0xffffffffu;
+                            pr_row[2 * slot + 1] = neg_inf_bits;
                         }
                     }
-                    sycl::group_barrier(it.get_group());
+                    continue;
                 }
-            });
+                float best_v = -INFINITY;
+                int32_t best_i = (int32_t)V;
+                for (int i = tid; i < (int)V; i += kWg) {
+                    const float v = row[i];
+                    if (sycl::isnan(v)) continue;
+                    if (slot > 0) {
+                        if (v > prev_v || (v == prev_v && i <= prev_i)) continue;
+                    }
+                    if (best_i >= (int32_t)V || v > best_v || (v == best_v && i < best_i)) {
+                        best_v = v;
+                        best_i = i;
+                    }
+                }
+                const int any_valid = sycl::reduce_over_group(grp, best_i < (int32_t)V ? 1 : 0, sycl::maximum<int>());
+                const float win_v = sycl::reduce_over_group(grp, best_i < (int32_t)V ? best_v : -INFINITY, sycl::maximum<float>());
+                const int32_t cand_i = (best_i < (int32_t)V && best_v == win_v) ? best_i : (int32_t)V;
+                const int32_t win_i = sycl::reduce_over_group(grp, cand_i, sycl::minimum<int32_t>());
+                prev_v = win_v;
+                prev_i = any_valid ? win_i : (int32_t)V;
+                if (tid == 0) {
+                    if (prev_i < (int32_t)V) {
+                        ci_row[slot] = prev_i;
+                        cv_row[slot] = prev_v;
+                        if (pr_row) {
+                            pr_row[2 * slot] = (uint32_t)(prev_i + (int32_t)vocab_off);
+                            pr_row[2 * slot + 1] = __builtin_bit_cast(uint32_t, prev_v);
+                        }
+                    } else {
+                        ci_row[slot] = -1;
+                        cv_row[slot] = -INFINITY;
+                        if (pr_row) {
+                            pr_row[2 * slot] = 0xffffffffu;
+                            pr_row[2 * slot + 1] = neg_inf_bits;
+                        }
+                    }
+                }
+            }
         });
         return RAD_OK;
     } catch (...) {

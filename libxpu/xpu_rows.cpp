@@ -121,7 +121,17 @@ static const RadConstraint cXpuMoeScatter[] = {
 static const RadConstraint cXpuMoeGather[] = {
     C_IN("dtype", "bf16"), C_GE("M", 1), C_GE("n", 1), C_GE("top_k", 1), C_LE("top_k", 64),
 };
+static const RadConstraint cXpuRouterTopk[] = {
+    C_IN("dtype", "bf16 f16 f32"), C_GE("M", 1), C_GE("n_expert", 1), C_LE("n_expert", 1024),
+    C_GE("top_k", 1), C_LE("top_k", 32),
+};
 
+static const RadConstraint cXpuGdnConvUpdate[] = {
+    C_GE("q_len", 1), C_GE("head_k", 1), C_GE("head_v", 1), C_GE("conv_width", 1), C_LE("conv_width", 17),
+};
+static const RadConstraint cXpuGdnGatedRmsnorm[] = {
+    C_GE("M", 1), C_GE("channels", 1), C_IN("act", "silu sigmoid"),
+};
 static const RadConstraint cXpuGdnKkt[] = { C_EQ("head_k", 128), C_EQ("chunk", 64) };
 static const RadConstraint cXpuGdnScan[] = {
     C_EQ("head_k", 128), C_EQ("head_v", 128), C_EQ("chunk", 64),
@@ -343,13 +353,22 @@ static const RadKernelInfo kKernels[] = {
                    "Intel XPU SYCL MoE MXFP4 grouped GEMM", "mxfp4a8, group=32", "fp4 -> bf16",
                    XPU_PRIO, cXpuMoeQMxfp4, xpu_rad_moe_gemm_q_mxfp4),
     ROW_DEV_NOTUNE("xpu_moe_scatter", "moe_scatter", "moe",
-                   "Intel XPU SYCL MoE stable counting-sort scatter", "n_expert <= 512", "i32",
+                   "Intel XPU SYCL parallel MoE stable counting-sort scatter", "n_expert <= 512", "i32",
                    XPU_PRIO, cXpuMoeScatter, xpu_rad_moe_scatter),
     ROW_DEV_NOTUNE("xpu_moe_gather", "moe_gather", "moe",
-                   "Intel XPU SYCL MoE deterministic weighted gather", "bf16, top_k <= 64", "bf16",
+                   "Intel XPU SYCL SIMD16 vectorized MoE weighted gather", "bf16, top_k <= 64", "bf16",
                    XPU_PRIO, cXpuMoeGather, xpu_rad_moe_gather),
+    ROW_DEV_NOTUNE("xpu_router_topk", "router_topk", "moe",
+                   "Intel XPU SYCL softmax + 2x32-bit sub-group top-k router", "n_expert <= 1024, top_k <= 32", "bf16/f16/f32 -> i32, w",
+                   XPU_PRIO, cXpuRouterTopk, xpu_rad_router_topk),
 
     /* --- GDN --- */
+    ROW_DEV_NOTUNE("xpu_gdn_conv_update", "gdn_conv_update", "gdn",
+                   "Intel XPU SYCL GDN rolling-window causal depthwise conv1d + SiLU", "conv_width <= 17", "bf16/f32",
+                   XPU_PRIO, cXpuGdnConvUpdate, xpu_rad_gdn_conv_update),
+    ROW_DEV_NOTUNE("xpu_gdn_gated_rmsnorm", "gdn_gated_rmsnorm", "gdn",
+                   "Intel XPU SYCL GDN gated RMSNorm", "act in {silu, sigmoid}", "bf16/f32",
+                   XPU_PRIO, cXpuGdnGatedRmsnorm, xpu_rad_gdn_gated_rmsnorm),
     ROW_DEV_NOTUNE("xpu_gdn_kkt_solve", "gdn_kkt_solve", "gdn",
                    "Intel XPU SYCL GDN chunkwise KKT triangular inversion", "head_k=128, chunk=64", "bf16/f32 -> bf16",
                    XPU_PRIO, cXpuGdnKkt, xpu_rad_gdn_kkt_solve),
