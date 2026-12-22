@@ -36,6 +36,11 @@ Copyright: 2026 Rakuen Software
            2026 dunkman (Basalt-Ampere sm_80/sm_86 kernel designs)
 License: Apache-2.0 and MIT
 
+Files: libgfx1030/*
+Copyright: 2026 Deadcode and the radiance contributors
+           2026 opengfx1030 contributors (https://github.com/opengfx1030/radiance)
+License: Apache-2.0
+
 Files: core/place/exchange_rotate.h
        core/device/split_gpu_guard.h
        core/device/kfd_guard.h

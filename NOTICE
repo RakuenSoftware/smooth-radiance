@@ -588,6 +588,15 @@ Responses store, ADP2 context placement, CSF32 scale selection, K8V4 floating-po
 format, context machine cost model, unified context pool, DFlash Q8 codebook, DSpark
 Markov head, and decode graph patch sites.
 
+opengfx1030/radiance
+--------------------
+
+The full-coverage RDNA2 (gfx103x / gfx10-3-generic) kernel library (libgfx1030/)
+is ported from opengfx1030/radiance (https://github.com/opengfx1030/radiance,
+Apache License 2.0): DPP16 16x16x16 matrix emulation, paged and dense attention,
+gated delta net, P2P/host-mailbox collectives, IQR-V4 and quantized GEMMs, MoE,
+and rotate-and-quantise fusions.
+
 smooth-radiance
 ---------------
 

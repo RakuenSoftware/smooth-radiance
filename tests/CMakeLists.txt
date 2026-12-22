@@ -1238,7 +1238,7 @@ set_tests_properties(ops_doc PROPERTIES
 # libr3d and libhalo are only loaded beside the others where a build has gfx11 targets (the image
 # builds all five). tests/kernel_schema_sync.sh diffs every one this build produced at once.
 set(RAD_SCHEMA_SYNC_PLUGINS)
-foreach(p libref libavx libgeneric libr4d libr3d libhalo libr2d libcdna libv20 glm spechub)
+foreach(p libref libavx libgeneric libr4d libr3d libhalo libgfx1030 libr2d libcdna libv20 glm spechub)
   if(TARGET ${p})
     list(APPEND RAD_SCHEMA_SYNC_PLUGINS ${RAD_PLUGIN_OUT}/kernels/${p}.so)
   endif()
@@ -1257,7 +1257,7 @@ set_tests_properties(kernel_schema_sync PROPERTIES
 add_executable(kernel_table_selftest kernel_table_selftest.cpp)
 target_link_libraries(kernel_table_selftest PRIVATE radiance::abi ${CMAKE_DL_LIBS})
 set_target_properties(kernel_table_selftest PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
-foreach(p libref libavx libgeneric libr4d libr3d libhalo libr2d libcdna libv20 glm spechub)
+foreach(p libref libavx libgeneric libr4d libr3d libhalo libgfx1030 libr2d libcdna libv20 glm spechub)
   if(TARGET ${p})
     add_dependencies(kernel_table_selftest ${p})
   endif()
@@ -1333,7 +1333,7 @@ if(RAD_HIP_FOUND AND RAD_HIP_RUNTIME)
   set(RAD_OOT_ENV "ROCM_PATH=${RAD_OOT_ROCM}" "HIP_PATH=${RAD_OOT_ROCM}"
                   "PATH=${RAD_OOT_ROCM}/bin:${RAD_OOT_ROCM}/lib/llvm/bin:$ENV{PATH}")
 endif()
-if(RAD_HIP_FOUND AND (TARGET libr4d OR TARGET libr3d OR TARGET libr2d OR TARGET libhalo OR TARGET libv20 OR TARGET libcdna))
+if(RAD_HIP_FOUND AND (TARGET libr4d OR TARGET libr3d OR TARGET libgfx1030 OR TARGET libr2d OR TARGET libhalo OR TARGET libv20 OR TARGET libcdna))
   string(REPLACE ";" "\\;" RAD_OOT_ALL_ARCH "${RAD_GPU_TARGETS}")
   set(RAD_OOT_COMPILER "${CMAKE_HIP_COMPILER}")
   set(RAD_OOT_TARGETS "${RAD_OOT_ALL_ARCH}")
@@ -1362,7 +1362,7 @@ set_tests_properties(oot_plugins PROPERTIES
 # depth sweep's cases differ in their operand shapes and all run. OpenMP waits passively: the host
 # libraries' teams would otherwise spin between launches and starve what ctest -j runs beside them.
 set(RAD_KBENCH_LABELS "kbench")
-if(RAD_HIP_FOUND AND (TARGET libr4d OR TARGET libr3d OR TARGET libhalo OR TARGET libr2d OR TARGET libv20 OR TARGET libcdna))
+if(RAD_HIP_FOUND AND (TARGET libr4d OR TARGET libr3d OR TARGET libhalo OR TARGET libgfx1030 OR TARGET libr2d OR TARGET libv20 OR TARGET libcdna))
   set(RAD_KBENCH_LABELS "kbench;gpu")
 endif()
 set(RAD_KBENCH_ROWS ${CMAKE_SOURCE_DIR}/data/kbench_rows)

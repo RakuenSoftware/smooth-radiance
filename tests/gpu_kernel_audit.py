@@ -22,7 +22,7 @@ import re
 import sys
 
 KERNEL_DIRS = (
-    "libr4d", "libr3d", "libhalo", "libr2d", "libcdna", "libv20",
+    "libr4d", "libr3d", "libhalo", "libgfx1030", "libr2d", "libcdna", "libv20",
     "libgeneric", "kernelcommon", "plugin",
 )
 

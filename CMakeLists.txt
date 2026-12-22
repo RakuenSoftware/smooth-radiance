@@ -498,6 +498,13 @@ endif()
 if(RAD_HIP_FOUND AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/libhalo/CMakeLists.txt)
   add_subdirectory(libhalo)
 endif()
+# libgfx1030: full-coverage RDNA2 (gfx103x, `gfx10-3-generic`) kernel library ported from
+# opengfx1030/radiance (DPP16 16x16x16 emulation, paged/dense attention, GDN, MoE, P2P/host AR,
+# IQR-V4, quantise fusions). Sorts alphabetically ahead of libr2d so it takes priority on RDNA2
+# while sharing libgeneric for hardware-neutral ops.
+if(RAD_HIP_FOUND AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/libgfx1030/CMakeLists.txt)
+  add_subdirectory(libgfx1030)
+endif()
 # libr2d: the RDNA2 (gfx103x, `gfx10-3-generic`) kernel library, built only when RAD_GPU_TARGETS
 # names an RDNA2 target. RDNA2 has no matrix cores, so its rows are wave32 VALU kernels; every
 # hardware-neutral op is libgeneric's, which the loader ranks right behind this library.

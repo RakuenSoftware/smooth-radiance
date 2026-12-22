@@ -1,5 +1,5 @@
 # Build bare-metal smooth-radiance Debian Trixie packages (.deb) with HIP
-# device kernels (gfx1100 + gfx11-generic + gfx906), generate Sigstore build-provenance
+# device kernels (gfx1100 + gfx11-generic + gfx10-3-generic + gfx906), generate Sigstore build-provenance
 # attestations, and publish GitHub Releases for smoothapt ingestion into
 # public/smoothllm.
 name: release
@@ -14,9 +14,9 @@ on:
   workflow_dispatch:
     inputs:
       gpu_targets:
-        description: "Semicolon-separated AMDGPU targets (default: gfx1100;gfx11-generic;gfx906)"
+        description: "Semicolon-separated AMDGPU targets (default: gfx1100;gfx11-generic;gfx10-3-generic;gfx906)"
         required: false
-        default: "gfx1100;gfx11-generic;gfx906"
+        default: "gfx1100;gfx11-generic;gfx10-3-generic;gfx906"
         type: string
       cuda_archs:
         description: "Semicolon-separated NVIDIA CUDA SM architectures (default: 60;61;75;80;86;89;120)"
@@ -126,14 +126,14 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .ccache
-          key: ccache-trixie-${{ inputs.gpu_targets || 'gfx1100;gfx11-generic;gfx906' }}-${{ github.sha }}
+          key: ccache-trixie-${{ inputs.gpu_targets || 'gfx1100;gfx11-generic;gfx10-3-generic;gfx906' }}-${{ github.sha }}
           restore-keys: |
-            ccache-trixie-${{ inputs.gpu_targets || 'gfx1100;gfx11-generic;gfx906' }}-
+            ccache-trixie-${{ inputs.gpu_targets || 'gfx1100;gfx11-generic;gfx10-3-generic;gfx906' }}-
 
       - name: Build smooth-radiance .deb
         shell: bash
         env:
-          GPU_TARGETS: ${{ inputs.gpu_targets || 'gfx1100;gfx11-generic;gfx906' }}
+          GPU_TARGETS: ${{ inputs.gpu_targets || 'gfx1100;gfx11-generic;gfx10-3-generic;gfx906' }}
           CCACHE_DIR: ${{ github.workspace }}/.ccache
           CCACHE_MAXSIZE: 4G
           CCACHE_COMPRESS: "true"
@@ -159,6 +159,8 @@ jobs:
             "/opt/radiance/bin/rad-convert" \
             "/usr/bin/radiance" \
             "/opt/radiance/share/radiance/kernels/libr3d.so" \
+            "/opt/radiance/share/radiance/kernels/libgfx1030.so" \
+            "/opt/radiance/share/radiance/kernels/libr2d.so" \
             "/opt/radiance/share/radiance/kernels/libv20.so" \
             "/opt/radiance/share/radiance/kernels/libavx.so"; do
             if ! grep -Fq "$required" <<< "$contents"; then

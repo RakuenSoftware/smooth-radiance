@@ -6,8 +6,8 @@
 # package(s) in ./dist (or --out DIR).
 #
 # Usage:
-#   scripts/build-deb.sh                                   # Release .deb for all RDNA3 (gfx1100 + gfx11-generic) + MI50 (gfx906)
-#   scripts/build-deb.sh --targets 'gfx1100;gfx11-generic;gfx906' # All RDNA3/3.5 + MI50
+#   scripts/build-deb.sh                                   # Release .deb for RDNA3 + RDNA2 (gfx10-3-generic) + MI50 (gfx906)
+#   scripts/build-deb.sh --targets 'gfx1100;gfx11-generic;gfx10-3-generic;gfx906' # All RDNA3/3.5 + RDNA2 + MI50
 #   scripts/build-deb.sh --targets auto                    # detect attached AMD GPUs
 #   scripts/build-deb.sh --cuda                            # NVIDIA CUDA .deb (sm_60;61;75;80;86;89;120)
 #   scripts/build-deb.sh --cuda --cuda-archs '120'         # NVIDIA Blackwell-only CUDA .deb
@@ -26,7 +26,7 @@ set -e
 REPO_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$REPO_ROOT"
 
-TARGETS="gfx1100;gfx11-generic;gfx906"
+TARGETS="gfx1100;gfx11-generic;gfx10-3-generic;gfx906"
 WITH_HIP="ON"
 WITH_CUDA="OFF"
 CUDA_ARCHS="60;61;75;80;86;89;120"
@@ -63,6 +63,7 @@ while [ $# -gt 0 ]; do
                 smoothllm-gfx1100)        TARGETS="gfx1100"; WITH_HIP="ON"; WITH_CUDA="OFF" ;;
                 smoothllm-gfx1100-gfx906) TARGETS="gfx1100;gfx906"; WITH_HIP="ON"; WITH_CUDA="OFF" ;;
                 smoothllm-rdna3-gfx906)   TARGETS="gfx1100;gfx11-generic;gfx906"; WITH_HIP="ON"; WITH_CUDA="OFF" ;;
+                smoothllm-amd-all)        TARGETS="gfx1100;gfx11-generic;gfx10-3-generic;gfx906"; WITH_HIP="ON"; WITH_CUDA="OFF" ;;
                 smoothllm-cuda)           CUDA_ARCHS="60;61;75;80;86;89;120"; WITH_CUDA="ON"; WITH_HIP="OFF" ;;
                 smoothllm-cuda-blackwell) CUDA_ARCHS="120"; WITH_CUDA="ON"; WITH_HIP="OFF" ;;
                 *) echo "build-deb.sh: unknown preset '$1'" >&2; exit 2 ;;
