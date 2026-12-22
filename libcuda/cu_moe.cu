@@ -903,7 +903,7 @@ static int launch_moe_gemm_q(const RadArgs* a, RadStream stream, int mode) {
         return cudaGetLastError() == cudaSuccess ? RAD_OK : RAD_E_DEVICE;
     }
 #ifdef CU_HAVE_SM120A
-    if (mode == 1 && cc >= 120 &&
+    if (mode == 1 && cc == 120 &&
         cu_bw_launch_moe_gemm_fp8a8(
             cs, (const uint8_t*)A->data, AS ? (const float*)AS->data : nullptr, (int)a_grp,
             (const uint8_t*)W0->data, WS0 ? WS0->data : nullptr, WS0 ? WS0->dtype : RAD_F32,
@@ -914,7 +914,7 @@ static int launch_moe_gemm_q(const RadArgs* a, RadStream stream, int mode) {
             a_ld, as_ld, w0_es, w0_rs, ws0_es, ws0_rs, w1_es, w1_rs, ws1_es, ws1_rs, y_ld)) {
         return cudaGetLastError() == cudaSuccess ? RAD_OK : RAD_E_DEVICE;
     }
-    if (mode == 2 && cc >= 120 &&
+    if (mode == 2 && cc == 120 &&
         cu_bw_launch_moe_gemm_mxfp4a8(
             cs, A->data, A->dtype, AS ? (const float*)AS->data : nullptr, (int)a_grp,
             (const uint8_t*)W0->data, WS0 ? (const uint8_t*)WS0->data : nullptr,

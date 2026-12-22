@@ -18,7 +18,7 @@
 #include <vector>
 
 #ifndef CU_BUILD_TARGETS
-#  define CU_BUILD_TARGETS "sm_60 sm_61 sm_75 sm_80 sm_86 sm_89 sm_120"
+#  define CU_BUILD_TARGETS "sm_60 sm_61 sm_75 sm_80 sm_86 sm_89 sm_90 sm_120"
 #endif
 
 static constexpr int CU_PRIO = 100;

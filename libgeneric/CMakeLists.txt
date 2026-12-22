@@ -11,7 +11,16 @@ if(NOT COMMAND rad_add_plugin)
   rad_plugin_defaults()
 endif()
 
+option(RAD_GENERIC_ALL_AMD_FAMILIES
+  "Compile libgeneric for every AMD GPU generic family (gfx9/9-4/10-1/10-3/11/12-generic) so any ROCm card works without a dedicated chip plugin"
+  OFF)
+
 rad_plugin_gpu_targets(GEN_GPU_TARGETS "^gfx" "^sm_")
+if(RAD_HIP_FOUND AND RAD_GENERIC_ALL_AMD_FAMILIES AND GEN_GPU_TARGETS)
+  list(APPEND GEN_GPU_TARGETS
+    gfx9-generic gfx9-4-generic gfx10-1-generic gfx10-3-generic gfx11-generic gfx12-generic)
+  list(REMOVE_DUPLICATES GEN_GPU_TARGETS)
+endif()
 if("gfx11-generic" IN_LIST GEN_GPU_TARGETS)
   list(FILTER GEN_GPU_TARGETS EXCLUDE REGEX "^gfx115[0-9]$")
 endif()
@@ -88,6 +97,7 @@ set(GEN_SRC
   ${CMAKE_CURRENT_SOURCE_DIR}/gen_router.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/gen_upscaler_cold.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/gen_vision_cold.hip
+  ${CMAKE_CURRENT_SOURCE_DIR}/gen_universal_llm.hip
 )
 
 set(GEN_GGML_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../libquant)

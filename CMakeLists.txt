@@ -145,15 +145,15 @@ if(RAD_CUDA_FOUND AND NOT RAD_CUDA_ARCHITECTURES)
   endif()
   if(NOT RAD_CUDA_ARCHITECTURES)
     if(RAD_WITH_CUDA STREQUAL "ON")
-      # Headless / cross-compile CUDA build: Pascal + Turing + Ampere + Ada + Blackwell by default.
+      # Headless / cross-compile CUDA build: Pascal + Turing + Ampere + Ada + Hopper + Blackwell.
       # Toolkits that drop older SMs (e.g. CUDA 13.x dropping sm_6x) are filtered automatically below.
-      set(RAD_CUDA_ARCHITECTURES "60;61;75;80;86;89;120" CACHE STRING "CUDA SM architectures" FORCE)
+      set(RAD_CUDA_ARCHITECTURES "60;61;75;80;86;89;90;120" CACHE STRING "CUDA SM architectures" FORCE)
     else()
       set(RAD_CUDA_FOUND OFF)
       message(WARNING
         "radiance: nvcc was found but no NVIDIA GPU could be enumerated, so this build has no CUDA "
         "device kernels. To cross-compile them anyway, pass -DRAD_WITH_CUDA=ON "
-        "-DRAD_CUDA_ARCHITECTURES='60;61;75;80;86;89;120'.")
+        "-DRAD_CUDA_ARCHITECTURES='60;61;75;80;86;89;90;120'.")
     endif()
   endif()
 endif()

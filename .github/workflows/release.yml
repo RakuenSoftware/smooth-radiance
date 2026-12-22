@@ -19,9 +19,9 @@ on:
         default: "gfx1100;gfx11-generic;gfx10-3-generic;gfx906"
         type: string
       cuda_archs:
-        description: "Semicolon-separated NVIDIA CUDA SM architectures (default: 60;61;75;80;86;89;120)"
+        description: "Semicolon-separated NVIDIA CUDA SM architectures (default: 60;61;75;80;86;89;90;120)"
         required: false
-        default: "60;61;75;80;86;89;120"
+        default: "60;61;75;80;86;89;90;120"
         type: string
 
 permissions:
@@ -76,6 +76,7 @@ jobs:
             gawk \
             git \
             gnupg \
+            gpgv \
             libavcodec-dev \
             libavformat-dev \
             libavutil-dev \
@@ -212,6 +213,7 @@ jobs:
             gawk \
             git \
             gnupg \
+            gpgv \
             libavcodec-dev \
             libavformat-dev \
             libavutil-dev \
@@ -221,18 +223,28 @@ jobs:
             ninja-build \
             pkg-config
 
-          # Use NVIDIA's signed Debian 13 (Trixie) CUDA 13.5 repository (SHA-256 key accepted by
-          # Trixie's sqv). CMakeLists.txt automatically filters RAD_CUDA_ARCHITECTURES against
-          # nvcc --list-gpu-arch (building sm_75..sm_120 here; CUDA 12.8/12.9 builds include sm_60/61).
-          curl -fsSL https://developer.download.nvidia.com/compute/cuda/repos/debian13/x86_64/cuda-keyring_1.1-1_all.deb \
+          # Use NVIDIA's signed CUDA 12.9 repository (supports GCC 14 on Debian Trixie AND compiles
+          # Pascal sm_60/61 through Hopper sm_90 and Blackwell sm_120/sm_120a + PTX in one .deb).
+          # Debian Trixie's sqv rejects the 2022 SHA-1 self-binding signature on NVIDIA's debian12
+          # RSA-4096 key (EB693B3035CD5710E231E123A4B469963BF863CC), so pin its fingerprint and
+          # verify the SHA-256 InRelease signature with gpgv.
+          curl -fsSL https://developer.download.nvidia.com/compute/cuda/repos/debian12/x86_64/cuda-keyring_1.1-1_all.deb \
             -o /tmp/cuda-keyring.deb
           dpkg -i /tmp/cuda-keyring.deb
           rm -f /tmp/cuda-keyring.deb
-          apt-get update
+          gpg --show-keys --with-colons --with-fingerprint /usr/share/keyrings/cuda-archive-keyring.gpg \
+            | grep -q '^fpr:::::::::EB693B3035CD5710E231E123A4B469963BF863CC:$'
+          apt-get -o APT::Key::GPGVCommand=/usr/bin/gpgv update
           apt-get install -y --no-install-recommends \
-            cuda-nvcc-13-5 \
-            cuda-cudart-dev-13-5 \
-            libcublas-dev-13-5
+            cuda-nvcc-12-9 \
+            cuda-cudart-dev-12-9 \
+            libcublas-dev-12-9
+
+          # glibc 2.41 (Debian Trixie) declares sinpi/cospi/sinpif/cospif with noexcept(true) in
+          # bits/mathcalls.h; match that exception specification in CUDA 12.9's crt/math_functions.h.
+          perl -0777 -i -pe \
+            's/(extern\s+__DEVICE_FUNCTIONS_DECL__\s+__device_builtin__\s+(?:double|float)\s+(?:sinpi|cospi|sinpif|cospif)\s*\([^;)]*\))\s*;/$1 noexcept (true);/g' \
+            /usr/local/cuda-12.9/targets/x86_64-linux/include/crt/math_functions.h
 
       - name: Stamp Debian changelog version
         shell: bash
@@ -253,14 +265,14 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .ccache
-          key: ccache-trixie-cuda-${{ inputs.cuda_archs || '60;61;75;80;86;89;120' }}-${{ github.sha }}
+          key: ccache-trixie-cuda129-${{ inputs.cuda_archs || '60;61;75;80;86;89;90;120' }}-${{ github.sha }}
           restore-keys: |
-            ccache-trixie-cuda-${{ inputs.cuda_archs || '60;61;75;80;86;89;120' }}-
+            ccache-trixie-cuda129-${{ inputs.cuda_archs || '60;61;75;80;86;89;90;120' }}-
 
       - name: Build smooth-radiance-cuda .deb
         shell: bash
         env:
-          CUDA_ARCHS: ${{ inputs.cuda_archs || '60;61;75;80;86;89;120' }}
+          CUDA_ARCHS: ${{ inputs.cuda_archs || '60;61;75;80;86;89;90;120' }}
           CCACHE_DIR: ${{ github.workspace }}/.ccache
           CCACHE_MAXSIZE: 4G
           CCACHE_COMPRESS: "true"
@@ -271,7 +283,7 @@ jobs:
           ./scripts/build-deb.sh \
             --cuda \
             --cuda-archs "${CUDA_ARCHS}" \
-            --cuda-path /usr/local/cuda \
+            --cuda-path /usr/local/cuda-12.9 \
             -o dist
           ccache -s || true
 

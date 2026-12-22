@@ -69,6 +69,14 @@ bool target_covers(const std::string& declared, const char* arch) {
                 arch_len >= 5 &&
                 (std::memcmp(arch, "gfx94", 5) == 0 || std::memcmp(arch, "gfx95", 5) == 0))
                 return true;
+            /* NVIDIA CUDA fatbins embed virtual PTX (compute_XX), which the driver JIT-compiles
+             * forward to any newer or unlisted sm_YY (e.g. sm_70, sm_87, sm_100, sm_121, sm_130+). */
+            if (arch_len > 3 && std::memcmp(arch, "sm_", 3) == 0 &&
+                n > 3 && declared.compare(i, 3, "sm_") == 0) {
+                const int dev_cc = std::atoi(arch + 3);
+                const int decl_cc = std::atoi(declared.c_str() + i + 3);
+                if (dev_cc > 0 && decl_cc > 0 && decl_cc <= dev_cc) return true;
+            }
         }
         i = e + 1;
     }

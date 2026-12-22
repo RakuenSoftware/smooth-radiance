@@ -14,6 +14,74 @@
 #endif
 
 static constexpr int GEN_PRIO_ONLY = 100;
+static constexpr int GEN_PRIO_FALLBACK = 10;
+
+static const RadConstraint cUnivGemmBf16[] = {
+    C_IN("dtype", "bf16"), C_GE("M", 1), C_GE("N", 1), C_GE("K", 1),
+};
+static const RadConstraint cUnivGemmF16[] = {
+    C_IN("dtype", "f16"), C_GE("M", 1), C_GE("N", 1), C_GE("K", 1),
+};
+static const RadConstraint cUnivLogitsBf16[] = {
+    C_IN("dtype", "bf16"), C_GE("n_embd", 1), C_GE("n_vocab", 1),
+};
+static const RadConstraint cUnivGemmQI8[] = {
+    C_IN("dtype", "i8a8h i8a8"), C_GE("group", 32), C_GE("M", 1), C_GE("N", 1), C_GE("K", 32),
+};
+static const RadConstraint cUnivGemmQFp8[] = {
+    C_IN("dtype", "fp8a8 fp8a8f32"), C_GE("group", 32), C_GE("M", 1), C_GE("N", 1), C_GE("K", 32),
+};
+static const RadConstraint cUnivGemmQMxfp4[] = {
+    C_IN("dtype", "mxfp4a8"), C_EQ("group", 32), C_DIV("K", 32), C_GE("M", 1), C_GE("N", 1),
+};
+static const RadConstraint cUnivGemmQW4a16[] = {
+    C_IN("dtype", "w4a16_asym"), C_EQ("group", 128), C_DIV("K", 128), C_GE("M", 1), C_GE("N", 1),
+};
+static const RadConstraint cUnivGemmQW4a8i8[] = {
+    C_IN("dtype", "w4a8i8_asym"), C_EQ("group", 128), C_DIV("K", 128), C_GE("M", 1), C_GE("N", 1),
+};
+static const RadConstraint cUnivAttnPagedBf16[] = {
+    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"), C_GE("head_dim", 1), C_LE("head_dim", 512),
+    C_GE("gqa", 1), C_GE("block_size", 1), C_GE("q_len", 1), C_GE("window", 0),
+};
+static const RadConstraint cUnivAttnPagedI8[] = {
+    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"), C_GE("head_dim", 1), C_LE("head_dim", 512),
+    C_GE("gqa", 1), C_GE("block_size", 1), C_GE("q_len", 1), C_GE("window", 0),
+};
+static const RadConstraint cUnivAttnPagedFp8[] = {
+    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "fp8_e4m3"), C_GE("head_dim", 1), C_LE("head_dim", 512),
+    C_GE("gqa", 1), C_GE("block_size", 1), C_GE("q_len", 1), C_GE("window", 0),
+};
+static const RadConstraint cUnivMoeBf16[] = {
+    C_IN("dtype", "bf16"), C_GE("M", 1), C_GE("N", 1), C_GE("K", 1), C_GE("n_expert", 1), C_GE("top_k", 1),
+};
+static const RadConstraint cUnivMoeQI8[] = {
+    C_IN("dtype", "i8a8h i8a8"), C_GE("group", 32), C_GE("M", 1), C_GE("N", 1), C_GE("K", 32),
+    C_GE("n_expert", 1), C_GE("top_k", 1),
+};
+static const RadConstraint cUnivMoeQFp8[] = {
+    C_IN("dtype", "fp8a8 fp8a8f32"), C_GE("group", 32), C_GE("M", 1), C_GE("N", 1), C_GE("K", 32),
+    C_GE("n_expert", 1), C_GE("top_k", 1),
+};
+static const RadConstraint cUnivMoeQMxfp4[] = {
+    C_IN("dtype", "mxfp4a8"), C_EQ("group", 32), C_DIV("K", 32), C_GE("M", 1), C_GE("N", 1),
+    C_GE("n_expert", 1), C_GE("top_k", 1),
+};
+static const RadConstraint cUnivQuantFp8[] = {
+    C_IN("dtype", "bf16"), C_GE("n", 1), C_GE("group", 1),
+};
+static const RadConstraint cUnivGdnKkt[] = {
+    C_EQ("head_k", 128), C_EQ("chunk", 64),
+};
+static const RadConstraint cUnivGdnScan[] = {
+    C_EQ("head_k", 128), C_EQ("head_v", 128), C_EQ("chunk", 64),
+};
+static const RadConstraint cUnivGdnRec[] = {
+    C_EQ("head_k", 128), C_EQ("head_v", 128), C_IN("state_form", "per_candidate"),
+};
+static const RadConstraint cUnivGdnRecAnchor[] = {
+    C_EQ("head_k", 128), C_EQ("head_v", 128), C_IN("state_form", "anchor"),
+};
 
 static const RadConstraint cSampleVoc[]      = { C_GE("n_vocab", 1) };
 static const RadConstraint cSampleCand[]     = { C_GE("n_cand", 1), C_LE("n_cand", 4096) };
@@ -2438,6 +2506,120 @@ ROW_DEV_NOTUNE("join_add_scale_bf16", "join_add_scale", "norm",
 #define GEN_GGML_ROWS
 #include "gen_ggml.inc"
 #undef GEN_GGML_ROWS
+
+/* Universal fallback LLM rows (lowest priority inside libgeneric; libgeneric itself ranks below
+ * every chip-specific kernel plugin). Allows any AMD or NVIDIA GPU without a dedicated chip
+ * kernel for an op to run complete BF16/F16/FP8/INT8/MXFP4/AWQ/GPTQ/MoE/GDN models on GPU. */
+ROW_DEV_NOTUNE("gen_univ_gemm_nt_bf16", "gemm_nt", "gemm",
+    "portable 64x64 LDS-tiled bf16 GEMM fallback for any AMD or NVIDIA GPU",
+    "any M, N and K; pitched A, W and Y",
+    "bf16 in and out, exact f32 accumulate",
+    GEN_PRIO_FALLBACK, cUnivGemmBf16, gen_rad_gemm_nt_bf16, nullptr, nullptr, nullptr, gen_shape_gemm_nt),
+ROW_DEV_NOTUNE("gen_univ_gemm_nt_f16", "gemm_nt", "gemm",
+    "portable 64x64 LDS-tiled f16 GEMM fallback for any AMD or NVIDIA GPU",
+    "any M, N and K; pitched A, W and Y",
+    "f16 in and out, exact f32 accumulate",
+    GEN_PRIO_FALLBACK, cUnivGemmF16, gen_rad_gemm_nt_bf16, nullptr, nullptr, nullptr, gen_shape_gemm_nt),
+ROW_DEV_NOTUNE("gen_univ_logits_gemm_bf16", "logits_gemm", "vocab",
+    "portable 64x64 LDS-tiled bf16 lm_head logits projection fallback",
+    "any M, n_embd and n_vocab",
+    "bf16 in, f32 logits out",
+    GEN_PRIO_FALLBACK, cUnivLogitsBf16, gen_rad_logits_gemm_bf16),
+ROW_DEV_NOTUNE("gen_univ_gemm_q_i8a8", "gemm_nt_q", "gemm",
+    "portable 32-lane sub-warp quantized int8 (i8a8h/i8a8) GEMM fallback",
+    "any M, N and K divisible by group",
+    "i8 codes, f32 a_scale, f32/bf16/f16 b_scale, bf16 out",
+    GEN_PRIO_FALLBACK, cUnivGemmQI8, gen_rad_gemm_nt_q_i8a8),
+ROW_DEV_NOTUNE("gen_univ_gemm_q_fp8a8", "gemm_nt_q", "gemm",
+    "portable 32-lane sub-warp FP8 E4M3 (fp8a8/fp8a8f32) GEMM fallback",
+    "any M, N and K divisible by group; per-row or 2D tiled weight scales",
+    "E4M3 codes, f32 a_scale, f32/bf16/f16 b_scale, bf16 out",
+    GEN_PRIO_FALLBACK, cUnivGemmQFp8, gen_rad_gemm_nt_q_fp8a8),
+ROW_DEV_NOTUNE("gen_univ_gemm_q_mxfp4a8", "gemm_nt_q", "gemm",
+    "portable 32-lane sub-warp OCP MXFP4 (mxfp4a8) GEMM fallback",
+    "any M, N and K divisible by 32; supports optional ParoQuant pb1/pb2 splits",
+    "E4M3 or bf16 A, packed E2M1 B, UE8M0 scales, bf16 out",
+    GEN_PRIO_FALLBACK, cUnivGemmQMxfp4, gen_rad_gemm_nt_q_mxfp4a8),
+ROW_DEV_NOTUNE("gen_univ_gemm_q_w4a16_asym", "gemm_nt_q", "gemm",
+    "portable 32-lane sub-warp 4-bit unsigned asymmetric (AWQ/GPTQ w4a16_asym) GEMM fallback",
+    "any M, N and K divisible by 128; supports optional pb1/pb2 splits",
+    "bf16 or f16 A, packed u4 B, packed u32 scale+zero BS, bf16 out",
+    GEN_PRIO_FALLBACK, cUnivGemmQW4a16, gen_rad_gemm_nt_q_w4a16),
+ROW_DEV_NOTUNE("gen_univ_gemm_q_w4a8i8_asym", "gemm_nt_q", "gemm",
+    "portable 32-lane sub-warp 4-bit asymmetric x int8 (w4a8i8_asym) GEMM fallback",
+    "any M, N and K divisible by 128; supports optional pb1/pb2 splits",
+    "i8 A, f32 a_scale, packed u4 B, packed u32 scale+zero BS, bf16 out",
+    GEN_PRIO_FALLBACK, cUnivGemmQW4a8i8, gen_rad_gemm_nt_q_w4a8i8),
+ROW_DEV_NOTUNE("gen_univ_attn_paged_bf16", "attn_paged", "attn",
+    "portable paged attention fallback over bf16 KV cache for any head_dim <= 512",
+    "any head_dim <= 512, gqa >= 1, block_size >= 1, causal/non-causal, sliding window, varlen",
+    "bf16 Q/KV/O, f32 online softmax",
+    GEN_PRIO_FALLBACK, cUnivAttnPagedBf16, gen_rad_attn_paged),
+ROW_DEV_NOTUNE("gen_univ_attn_paged_i8", "attn_paged", "attn",
+    "portable paged attention fallback over int8 KV cache for any head_dim <= 512",
+    "any head_dim <= 512, gqa >= 1, block_size >= 1, causal/non-causal, sliding window, varlen",
+    "bf16 Q/O, int8 KV with per-token f16 scales, f32 online softmax",
+    GEN_PRIO_FALLBACK, cUnivAttnPagedI8, gen_rad_attn_paged),
+ROW_DEV_NOTUNE("gen_univ_attn_paged_fp8", "attn_paged", "attn",
+    "portable paged attention fallback over E4M3 FP8 KV cache for any head_dim <= 512",
+    "any head_dim <= 512, gqa >= 1, block_size >= 1, causal/non-causal, sliding window, varlen",
+    "bf16 Q/O, E4M3 KV with optional descales, f32 online softmax",
+    GEN_PRIO_FALLBACK, cUnivAttnPagedFp8, gen_rad_attn_paged),
+ROW_DEV_NOTUNE("gen_univ_moe_gemm_bf16", "moe_gemm", "moe",
+    "portable 32-lane sub-warp bf16 grouped MoE GEMM fallback",
+    "any M, N, K, n_expert, top_k; a_order token or sorted",
+    "bf16 A/W/Y, f32 accumulate",
+    GEN_PRIO_FALLBACK, cUnivMoeBf16, gen_rad_moe_gemm_bf16),
+ROW_DEV_NOTUNE("gen_univ_moe_gemm_q_i8a8", "moe_gemm_q", "moe",
+    "portable 32-lane sub-warp int8 grouped MoE GEMM fallback",
+    "any M, N, K, n_expert, top_k, parity-split W0/W1",
+    "i8 codes, f32/bf16/f16 scales, bf16 out",
+    GEN_PRIO_FALLBACK, cUnivMoeQI8, gen_rad_moe_gemm_q_i8a8),
+ROW_DEV_NOTUNE("gen_univ_moe_gemm_q_fp8a8", "moe_gemm_q", "moe",
+    "portable 32-lane sub-warp FP8 E4M3 grouped MoE GEMM fallback",
+    "any M, N, K, n_expert, top_k, parity-split W0/W1",
+    "E4M3 codes, f32/bf16/f16 scales, bf16 out",
+    GEN_PRIO_FALLBACK, cUnivMoeQFp8, gen_rad_moe_gemm_q_fp8a8),
+ROW_DEV_NOTUNE("gen_univ_moe_gemm_q_mxfp4a8", "moe_gemm_q", "moe",
+    "portable 32-lane sub-warp OCP MXFP4 grouped MoE GEMM fallback",
+    "any M, N, K divisible by 32, n_expert, top_k, parity-split W0/W1",
+    "E4M3/bf16 A, packed E2M1 W, UE8M0 scales, bf16 out",
+    GEN_PRIO_FALLBACK, cUnivMoeQMxfp4, gen_rad_moe_gemm_q_mxfp4a8),
+ROW_DEV_NOTUNE("gen_univ_quant_act_fp8", "quant_act_fp8", "quant",
+    "portable per-group OCP E4M3 activation quantizer fallback (supports ue8m0)",
+    "any M, n, group",
+    "bf16 in, E4M3 codes + f32 scales out",
+    GEN_PRIO_FALLBACK, cUnivQuantFp8, gen_rad_quant_act_fp8),
+ROW_DEV_NOTUNE("gen_univ_rmsnorm_quant_fp8", "rmsnorm_quant_fp8", "quant",
+    "portable fused RMSNorm + E4M3 activation quantizer fallback",
+    "any M, n, group; optional residual and bf16 output",
+    "bf16 in, f32/bf16 weight, E4M3 codes + f32 scales out",
+    GEN_PRIO_FALLBACK, cUnivQuantFp8, gen_rad_rmsnorm_quant_fp8),
+ROW_DEV_NOTUNE("gen_univ_gated_quant_fp8", "gated_quant_fp8", "quant",
+    "portable fused gated product (silu/sigmoid/situ) + E4M3 quantizer fallback",
+    "any M, n, group; supports gate_cap/up_cap and ue8m0",
+    "bf16 [M, 2n] in, E4M3 codes + f32 scales out",
+    GEN_PRIO_FALLBACK, cUnivQuantFp8, gen_rad_gated_quant_fp8),
+ROW_DEV_NOTUNE("gen_univ_gdn_kkt_solve", "gdn_kkt_solve", "gdn",
+    "portable FP32 GDN KKT forward-substitution solver fallback",
+    "head_k=128, chunk=64, varlen",
+    "bf16 K/A, f32 beta/g",
+    GEN_PRIO_FALLBACK, cUnivGdnKkt, gen_rad_gdn_kkt_solve),
+ROW_DEV_NOTUNE("gen_univ_gdn_chunk_scan", "gdn_chunk_scan", "gdn",
+    "portable FP32 GDN chunked state scan fallback",
+    "head_k=128, head_v=128, chunk=64, f32/f16 state",
+    "bf16 Q/K/V/A/O, f32/f16 state",
+    GEN_PRIO_FALLBACK, cUnivGdnScan, gen_rad_gdn_chunk_scan),
+ROW_DEV_NOTUNE("gen_univ_gdn_recurrent_update", "gdn_recurrent_update", "gdn",
+    "portable FP32 GDN decode recurrence fallback (per_candidate)",
+    "head_k=128, head_v=128, f32/f16 state, optional E4M3 output quant",
+    "bf16 Q/K/V/O, f32/f16 state",
+    GEN_PRIO_FALLBACK, cUnivGdnRec, gen_rad_gdn_recurrent_update),
+ROW_DEV_NOTUNE("gen_univ_gdn_recurrent_update_anchor", "gdn_recurrent_update", "gdn",
+    "portable FP32 GDN decode recurrence fallback (anchor replay)",
+    "head_k=128, head_v=128, f32/f16 state, optional E4M3 output quant",
+    "bf16 Q/K/V/O, f32/f16 state",
+    GEN_PRIO_FALLBACK, cUnivGdnRecAnchor, gen_rad_gdn_recurrent_update),
 };
 #undef ROW_DEV_NOTUNE
 #undef ROW_DEV

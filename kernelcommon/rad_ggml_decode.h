@@ -239,7 +239,7 @@ RAD_GG_HD int32_t rad_ggml_sdot4(int32_t a, int32_t b, int32_t c) {
     defined(__gfx12_generic__)
     return __builtin_amdgcn_sudot4(true, a, true, b, c, false);
 #elif defined(__gfx906__) || defined(__gfx908__) || defined(__gfx90a__) || defined(__gfx942__) || \
-      defined(__gfx950__) || defined(__gfx9_generic__) || defined(__gfx9_4_generic__) || \
+      defined(__gfx950__) || defined(__gfx9_4_generic__) || \
       defined(__gfx1012__) || defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || \
       defined(__gfx1034__) || defined(__gfx1035__) || defined(__gfx1036__) || \
       defined(__gfx10_3_generic__)
