@@ -1,12 +1,26 @@
 // SPDX-License-Identifier: Apache-2.0
-/* libxpu/xpu_quant_moe_gdn.cpp -- FP8/I8/Hadamard activation quantizers, MoE GEMM/scatter/gather,
- * and Gated DeltaNet (GDN kkt_solve, chunk_scan, recurrent_update) on Intel XPU SYCL. */
+/* libxpu/xpu_quant_moe_gdn.cpp -- High-throughput FP8/I8/Hadamard quantizers, MoE GEMM,
+ * parallel GPU MoE scatter/gather/router_topk, and Gated DeltaNet (gdn_conv_update,
+ * gdn_gated_rmsnorm, gdn_kkt_solve, gdn_chunk_scan, gdn_recurrent_update) on Intel XPU SYCL.
+ *
+ * Adapted from vllm-project/vllm-xpu-kernels (Apache-2.0):
+ *   - PackedBytes<N> uint32_t FP8/I8 stores + hardware reductions (csrc/quantization/utils.h)
+ *   - Parallel GPU expert histogram/rank scatter (csrc/moe/remap_hidden_states.cpp)
+ *   - SIMD16 vectorized MoeGather with branchless all_valid path (csrc/moe/moe_gather.cpp)
+ *   - 2x32-bit sub-group argmax router_topk avoiding Xe 64-bit SG hang (csrc/moe/moe_topk_funcs.h)
+ *   - Causal conv1d rolling speculative window update (csrc/xpu/gdn_attn/causal_conv1d.hpp)
+ * Modified for smooth-radiance: pure C++20/SYCL, exact ABI-52 contracts, zero PyTorch dependency. */
 #include "xpu_common.h"
 #include "xpu_plugin.h"
+#include "xpu_vllm_infra.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <mutex>
+#include <vector>
 
 namespace {
 
@@ -20,6 +34,10 @@ constexpr int kRecVb   = 512;
 constexpr int kRecGb   = 640;
 constexpr int kRecRec  = 16;
 constexpr int kRecMark = 10368;
+constexpr int kConvHistMax = 16;
+
+inline bool is_aligned16(const void* p) { return (reinterpret_cast<uintptr_t>(p) & 15u) == 0u; }
+inline bool is_aligned8(const void* p)  { return (reinterpret_cast<uintptr_t>(p) & 7u) == 0u; }
 
 inline float fp8_scale_from_amax(float amax, int ue8m0) {
     float sc = amax > 0.0f ? (amax * (1.0f / 448.0f)) : 1.0f;
@@ -62,12 +80,74 @@ inline void fwht128_slm(float* sBuf, int tid, sycl::group<1> grp) {
     sycl::group_barrier(grp);
 }
 
+/* Reusable tiny device scratch buffer for MoE scatter/gather inverse maps and protect LUT. */
+struct MoeScratch {
+    std::mutex mu;
+    int32_t*   inv_map = nullptr;
+    size_t     inv_cap = 0;
+    int32_t*   place_buf = nullptr;
+    size_t     place_cap = 0;
+
+    int32_t* ensure_inv(sycl::queue& q, size_t n) {
+        std::lock_guard<std::mutex> lk(mu);
+        try {
+            if (n > inv_cap) {
+                if (inv_map) sycl::free(inv_map, q);
+                inv_map = sycl::malloc_device<int32_t>(n, q);
+                inv_cap = inv_map ? n : 0;
+            }
+            return inv_map;
+        } catch (...) {
+            return nullptr;
+        }
+    }
+
+    int32_t* ensure_place(sycl::queue& q, size_t n) {
+        std::lock_guard<std::mutex> lk(mu);
+        try {
+            if (n > place_cap) {
+                if (place_buf) sycl::free(place_buf, q);
+                place_buf = sycl::malloc_device<int32_t>(n, q);
+                place_cap = place_buf ? n : 0;
+            }
+            return place_buf;
+        } catch (...) {
+            return nullptr;
+        }
+    }
+};
+
+MoeScratch& moe_scratch() {
+    static MoeScratch* s = new MoeScratch();
+    return *s;
+}
+
+static bool parse_protect_places(const char* s, int64_t n, std::vector<int32_t>& place) {
+    std::vector<int64_t> prot;
+    for (const char* c = s ? s : ""; *c;) {
+        char* end = nullptr;
+        const long long v = std::strtoll(c, &end, 10);
+        if (end == c || v < 0 || v >= n || (!prot.empty() && v <= prot.back())) return false;
+        prot.push_back(v);
+        c = end;
+        if (*c == ',') ++c;
+        else if (*c) return false;
+    }
+    place.assign((size_t)n, 0);
+    int32_t next = 0;
+    for (int64_t e = 0; e < n; ++e)
+        if (!std::binary_search(prot.begin(), prot.end(), e)) place[(size_t)e] = next++;
+    for (size_t j = 0; j < prot.size(); ++j) place[(size_t)prot[j]] = next++;
+    return true;
+}
+
 enum XpuMoeQ : int {
     XMQ_I8    = 0,
     XMQ_FP8   = 1,
     XMQ_MXFP4 = 2,
 };
 
+/* Vectorized subgroup-reduced MoE quantized GEMM (zero SLM barriers in K-loop). */
 template <int MODE>
 int launch_moe_gemm_q(const RadArgs* a, RadStream stream) {
     auto* q = stream_queue(stream);
@@ -118,116 +198,100 @@ int launch_moe_gemm_q(const RadArgs* a, RadStream stream) {
     const auto* offp = reinterpret_cast<const int32_t*>(OFF->data);
     auto* yp = reinterpret_cast<uint16_t*>(Y->data);
 
-    constexpr int kGrp = 16;
+    constexpr int kSg = 16;
     constexpr int kOutPerWg = 8;
-    constexpr int kWg = kGrp * kOutPerWg;
+    constexpr int kWg = kSg * kOutPerWg;
     const int64_t total_out = T * N;
     const size_t nwg = (size_t)((total_out + kOutPerWg - 1) / kOutPerWg);
     try {
-        q->submit([&](sycl::handler& h) {
-            sycl::local_accessor<float, 1> smem(sycl::range<1>(kWg), h);
-            h.parallel_for(sycl::nd_range<1>(nwg * kWg, kWg), [=](sycl::nd_item<1> it) {
-                const int wg = (int)it.get_group_linear_id();
-                const int lid = (int)it.get_local_linear_id();
-                const int r_in_wg = lid / kGrp;
-                const int lane = lid - r_in_wg * kGrp;
-                const int64_t idx = (int64_t)wg * kOutPerWg + r_in_wg;
-                float acc = 0.0f;
-                int row = 0, n = 0;
-                bool valid = false;
-                if (idx < total_out) {
-                    row = (int)(idx / N);
-                    n = (int)(idx - (int64_t)row * N);
-                    const int stv = stp[row];
-                    if (stv >= 0) {
-                        int lo = 0, hi = (int)n_expert;
-                        while (lo + 1 < hi) {
-                            const int mid = (lo + hi) >> 1;
-                            if (offp[mid] <= row) lo = mid;
-                            else hi = mid;
-                        }
-                        if (row >= offp[lo] && row < offp[lo + 1]) {
-                            const int odd = lo & 1;
-                            const int e_half = lo >> 1;
-                            const int64_t Ne = odd ? N1 : N0;
-                            const int64_t Ke = odd ? K1 : K0;
-                            const int a_row = sorted_a ? row : (stv / (int)top_k);
-                            if (n < Ne && a_row >= 0 && a_row < (int)AR) {
-                                valid = true;
-                                const void* wp = odd ? w1p : w0p;
-                                const void* wsp = odd ? ws1p : ws0p;
-                                const int64_t wes = odd ? w1_es : w0_es;
-                                const int64_t wrs = odd ? w1_rs : w0_rs;
-                                const int64_t wses = odd ? ws1_es : ws0_es;
-                                const int64_t wsrs = odd ? ws1_rs : ws0_rs;
-                                const int ng = (int)(Ke / w_grp);
-                                const int64_t w_off = (int64_t)e_half * wes + (int64_t)n * wrs;
-                                const int64_t ws_off = (int64_t)e_half * wses + (int64_t)n * wsrs;
-                                if constexpr (MODE == XMQ_I8) {
-                                    const auto* ar = reinterpret_cast<const int8_t*>(ap) + (int64_t)a_row * a_ld;
-                                    const auto* br = reinterpret_cast<const int8_t*>(wp) + w_off;
-                                    for (int g = 0; g < ng; ++g) {
-                                        const int k0 = g * (int)w_grp;
-                                        int32_t isum = 0;
-                                        for (int i = lane; i < (int)w_grp; i += kGrp)
-                                            isum += (int32_t)ar[k0 + i] * (int32_t)br[k0 + i];
-                                        const float sca = asp ? asp[(int64_t)a_row * as_ld + (k0 / (int)a_grp)] : 1.0f;
-                                        const float scb = wsp ? ld_scale_any(wsp, ws_off + g, ws_dt) : 1.0f;
-                                        acc += (float)isum * (sca * scb);
-                                    }
-                                } else if constexpr (MODE == XMQ_FP8) {
-                                    const auto* br = reinterpret_cast<const uint8_t*>(wp) + w_off;
-                                    for (int g = 0; g < ng; ++g) {
-                                        const int k0 = g * (int)w_grp;
-                                        float fsum = 0.0f;
-                                        if (a_dt == RAD_BF16) {
-                                            const auto* ar = reinterpret_cast<const uint16_t*>(ap) + (int64_t)a_row * a_ld;
-                                            for (int i = lane; i < (int)w_grp; i += kGrp)
-                                                fsum += bf2f(ar[k0 + i]) * e4m3_to_f(br[k0 + i]);
-                                        } else {
-                                            const auto* ar = reinterpret_cast<const uint8_t*>(ap) + (int64_t)a_row * a_ld;
-                                            for (int i = lane; i < (int)w_grp; i += kGrp)
-                                                fsum += e4m3_to_f(ar[k0 + i]) * e4m3_to_f(br[k0 + i]);
-                                        }
-                                        const float sca = asp ? asp[(int64_t)a_row * as_ld + (k0 / (int)a_grp)] : 1.0f;
-                                        const float scb = wsp ? ld_scale_any(wsp, ws_off + g, ws_dt) : 1.0f;
-                                        acc += fsum * (sca * scb);
-                                    }
+        sycl_submit_1d(*q, nwg * kWg, kWg, [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(kSg)]] {
+            auto sg = it.get_sub_group();
+            const int r_in_wg = (int)sg.get_group_linear_id();
+            const int lane = (int)sg.get_local_linear_id();
+            const int64_t idx = (int64_t)it.get_group_linear_id() * kOutPerWg + r_in_wg;
+            if (idx >= total_out) return;
+            const int row = (int)(idx / N);
+            const int n = (int)(idx - (int64_t)row * N);
+            const int stv = stp[row];
+            float acc = 0.0f;
+            if (stv >= 0) {
+                int lo = 0, hi = (int)n_expert;
+                while (lo + 1 < hi) {
+                    const int mid = (lo + hi) >> 1;
+                    if (offp[mid] <= row) lo = mid;
+                    else hi = mid;
+                }
+                if (row >= offp[lo] && row < offp[lo + 1]) {
+                    const int odd = lo & 1;
+                    const int e_half = lo >> 1;
+                    const int64_t Ne = odd ? N1 : N0;
+                    const int64_t Ke = odd ? K1 : K0;
+                    const int a_row = sorted_a ? row : (stv / (int)top_k);
+                    if (n < Ne && a_row >= 0 && a_row < (int)AR) {
+                        const void* wp = odd ? w1p : w0p;
+                        const void* wsp = odd ? ws1p : ws0p;
+                        const int64_t wes = odd ? w1_es : w0_es;
+                        const int64_t wrs = odd ? w1_rs : w0_rs;
+                        const int64_t wses = odd ? ws1_es : ws0_es;
+                        const int64_t wsrs = odd ? ws1_rs : ws0_rs;
+                        const int ng = (int)(Ke / w_grp);
+                        const int64_t w_off = (int64_t)e_half * wes + (int64_t)n * wrs;
+                        const int64_t ws_off = (int64_t)e_half * wses + (int64_t)n * wsrs;
+                        if constexpr (MODE == XMQ_I8) {
+                            const auto* ar = reinterpret_cast<const int8_t*>(ap) + (int64_t)a_row * a_ld;
+                            const auto* br = reinterpret_cast<const int8_t*>(wp) + w_off;
+                            for (int g = 0; g < ng; ++g) {
+                                const int k0 = g * (int)w_grp;
+                                int32_t isum = 0;
+                                for (int i = lane; i < (int)w_grp; i += kSg)
+                                    isum += (int32_t)ar[k0 + i] * (int32_t)br[k0 + i];
+                                const float sca = asp ? asp[(int64_t)a_row * as_ld + (k0 / (int)a_grp)] : 1.0f;
+                                const float scb = wsp ? ld_scale_any(wsp, ws_off + g, ws_dt) : 1.0f;
+                                acc += (float)isum * (sca * scb);
+                            }
+                        } else if constexpr (MODE == XMQ_FP8) {
+                            const auto* br = reinterpret_cast<const uint8_t*>(wp) + w_off;
+                            for (int g = 0; g < ng; ++g) {
+                                const int k0 = g * (int)w_grp;
+                                float fsum = 0.0f;
+                                if (a_dt == RAD_BF16) {
+                                    const auto* ar = reinterpret_cast<const uint16_t*>(ap) + (int64_t)a_row * a_ld;
+                                    for (int i = lane; i < (int)w_grp; i += kSg)
+                                        fsum += bf2f(ar[k0 + i]) * e4m3_to_f(br[k0 + i]);
                                 } else {
                                     const auto* ar = reinterpret_cast<const uint8_t*>(ap) + (int64_t)a_row * a_ld;
-                                    const auto* br = reinterpret_cast<const uint8_t*>(wp) + w_off;
-                                    for (int g = 0; g < ng; ++g) {
-                                        const int k0 = g * (int)w_grp;
-                                        float fsum = 0.0f;
-                                        for (int i = lane; i < (int)w_grp; i += kGrp) {
-                                            const int k = k0 + i;
-                                            const uint8_t pk = br[k >> 1];
-                                            const uint8_t nib = (k & 1) ? (pk >> 4) : (pk & 0xfu);
-                                            const float av = (a_dt == RAD_BF16)
-                                                                 ? bf2f(reinterpret_cast<const uint16_t*>(ap)[(int64_t)a_row * a_ld + k])
-                                                                 : e4m3_to_f(ar[k]);
-                                            fsum += av * fp4_to_f(nib);
-                                        }
-                                        const float sca = asp ? asp[(int64_t)a_row * as_ld + (k0 / (int)a_grp)] : 1.0f;
-                                        const float scb = wsp ? ld_scale_any(wsp, ws_off + g, ws_dt) : 1.0f;
-                                        acc += fsum * (sca * scb);
-                                    }
+                                    for (int i = lane; i < (int)w_grp; i += kSg)
+                                        fsum += e4m3_to_f(ar[k0 + i]) * e4m3_to_f(br[k0 + i]);
                                 }
+                                const float sca = asp ? asp[(int64_t)a_row * as_ld + (k0 / (int)a_grp)] : 1.0f;
+                                const float scb = wsp ? ld_scale_any(wsp, ws_off + g, ws_dt) : 1.0f;
+                                acc += fsum * (sca * scb);
+                            }
+                        } else {
+                            const auto* ar = reinterpret_cast<const uint8_t*>(ap) + (int64_t)a_row * a_ld;
+                            const auto* br = reinterpret_cast<const uint8_t*>(wp) + w_off;
+                            for (int g = 0; g < ng; ++g) {
+                                const int k0 = g * (int)w_grp;
+                                float fsum = 0.0f;
+                                for (int i = lane; i < (int)w_grp; i += kSg) {
+                                    const int k = k0 + i;
+                                    const uint8_t pk = br[k >> 1];
+                                    const uint8_t nib = (k & 1) ? (pk >> 4) : (pk & 0xfu);
+                                    const float av = (a_dt == RAD_BF16)
+                                                         ? bf2f(reinterpret_cast<const uint16_t*>(ap)[(int64_t)a_row * a_ld + k])
+                                                         : e4m3_to_f(ar[k]);
+                                    fsum += av * fp4_to_f(nib);
+                                }
+                                const float sca = asp ? asp[(int64_t)a_row * as_ld + (k0 / (int)a_grp)] : 1.0f;
+                                const float scb = wsp ? ld_scale_any(wsp, ws_off + g, ws_dt) : 1.0f;
+                                acc += fsum * (sca * scb);
                             }
                         }
                     }
                 }
-                smem[lid] = acc;
-                sycl::group_barrier(it.get_group());
-                if (lane == 0 && idx < total_out) {
-                    float sum = 0.0f;
-                    if (valid) {
-                        const int base = r_in_wg * kGrp;
-                        for (int i = 0; i < kGrp; ++i) sum += smem[base + i];
-                    }
-                    yp[(int64_t)row * y_ld + n] = f2bf(sum);
-                }
-            });
+            }
+            const float sum = sycl::reduce_over_group(sg, acc, sycl::plus<float>());
+            if (lane == 0) yp[(int64_t)row * y_ld + n] = f2bf(sum);
         });
         return RAD_OK;
     } catch (...) {
@@ -237,7 +301,9 @@ int launch_moe_gemm_q(const RadArgs* a, RadStream stream) {
 
 }  // namespace
 
-/* ================================================================== FP8 quantizers */
+/* ================================================================== FP8 quantizers
+ * Vectorized 16B loads + PackedBytes<8> uint32_t FP8 stores + hardware sub-group/group
+ * reductions (adapted from vllm-xpu-kernels csrc/quantization/utils.h & fp8_quant.cpp). */
 extern "C" int xpu_rad_quant_act_fp8(const RadArgs* a, RadStream stream) {
     auto* q = stream_queue(stream);
     const RadTensor *X = opt(a, 0), *Q = opt(a, 1), *S = opt(a, 2);
@@ -257,37 +323,72 @@ extern "C" int xpu_rad_quant_act_fp8(const RadArgs* a, RadStream stream) {
     const auto* xp = reinterpret_cast<const uint16_t*>(X->data);
     auto* qp = reinterpret_cast<uint8_t*>(Q->data);
     auto* sp = reinterpret_cast<float*>(S->data);
-    constexpr int kWg = 64;
-    const size_t nwg = (size_t)M * (size_t)nkb;
     try {
-        q->submit([&](sycl::handler& h) {
-            sycl::local_accessor<float, 1> sMax(sycl::range<1>(kWg), h);
-            h.parallel_for(sycl::nd_range<1>(nwg * kWg, kWg), [=](sycl::nd_item<1> it) {
-                const int bidx = (int)it.get_group_linear_id();
-                const int tid = (int)it.get_local_linear_id();
-                const int m = bidx / (int)nkb;
-                const int kb = bidx - m * (int)nkb;
-                const int k0 = kb * (int)G;
-                const int len = (k0 + (int)G <= (int)n) ? (int)G : ((int)n - k0);
+        /* Fast path: G==128 (or multiple of 8), 16B BF16 load + PackedBytes<8> store, 1 SG16/group! */
+        if (G == 128 && (n % 128 == 0) && (x_ld % 8 == 0) && (q_ld % 8 == 0) &&
+            is_aligned16(xp) && is_aligned8(qp)) {
+            constexpr int kSg = 16;
+            constexpr int kGrpsPerWg = 8;
+            constexpr int kWg = kSg * kGrpsPerWg;
+            const int64_t total_g = M * nkb;
+            const size_t nwg = (size_t)((total_g + kGrpsPerWg - 1) / kGrpsPerWg);
+            sycl_submit_1d(*q, nwg * kWg, kWg,
+                           [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(kSg)]] {
+                auto sg = it.get_sub_group();
+                const int lane = (int)sg.get_local_linear_id();
+                const int64_t gidx = (int64_t)it.get_group_linear_id() * kGrpsPerWg +
+                                     (int)sg.get_group_linear_id();
+                if (gidx >= total_g) return;
+                const int m = (int)(gidx / nkb);
+                const int kb = (int)(gidx - (int64_t)m * nkb);
+                const int c0 = kb * 128 + lane * 8;
+                const vec_n_t<uint16_t, 8> vx =
+                    *reinterpret_cast<const vec_n_t<uint16_t, 8>*>(xp + (int64_t)m * x_ld + c0);
+                float vals[8];
                 float mx = 0.0f;
-                for (int i = tid; i < len; i += kWg) {
-                    const float v = sycl::fabs(bf2f(xp[(int64_t)m * x_ld + k0 + i]));
-                    if (v > mx) mx = v;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    vals[j] = bf2f(vx.val[j]);
+                    const float av = sycl::fabs(vals[j]);
+                    if (av > mx) mx = av;
                 }
-                sMax[tid] = mx;
-                sycl::group_barrier(it.get_group());
-                for (int s = kWg >> 1; s > 0; s >>= 1) {
-                    if (tid < s && sMax[tid + s] > sMax[tid]) sMax[tid] = sMax[tid + s];
-                    sycl::group_barrier(it.get_group());
-                }
-                const float sc = fp8_scale_from_amax(sMax[0], ue8m0);
+                mx = sycl::reduce_over_group(sg, mx, sycl::maximum<float>());
+                const float sc = fp8_scale_from_amax(mx, ue8m0);
                 const float inv = 1.0f / sc;
-                if (tid == 0) sp[(int64_t)m * s_ld + kb] = sc;
-                for (int i = tid; i < len; i += kWg) {
-                    const float v = bf2f(xp[(int64_t)m * x_ld + k0 + i]) * inv;
-                    qp[(int64_t)m * q_ld + k0 + i] = f_to_e4m3(sycl::fmin(sycl::fmax(v, -448.0f), 448.0f));
+                if (lane == 0) sp[(int64_t)m * s_ld + kb] = sc;
+                PackedBytes<8> pk;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const float v = vals[j] * inv;
+                    pk.set(j, f_to_e4m3(sycl::fmin(sycl::fmax(v, -448.0f), 448.0f)));
                 }
+                pk.store(qp + (int64_t)m * q_ld + c0);
             });
+            return RAD_OK;
+        }
+
+        constexpr int kWg = 64;
+        const size_t nwg = (size_t)M * (size_t)nkb;
+        sycl_submit_1d(*q, nwg * kWg, kWg, [=](sycl::nd_item<1> it) {
+            const int bidx = (int)it.get_group_linear_id();
+            const int tid = (int)it.get_local_linear_id();
+            const int m = bidx / (int)nkb;
+            const int kb = bidx - m * (int)nkb;
+            const int k0 = kb * (int)G;
+            const int len = (k0 + (int)G <= (int)n) ? (int)G : ((int)n - k0);
+            float mx = 0.0f;
+            for (int i = tid; i < len; i += kWg) {
+                const float v = sycl::fabs(bf2f(xp[(int64_t)m * x_ld + k0 + i]));
+                if (v > mx) mx = v;
+            }
+            mx = sycl::reduce_over_group(it.get_group(), mx, sycl::maximum<float>());
+            const float sc = fp8_scale_from_amax(mx, ue8m0);
+            const float inv = 1.0f / sc;
+            if (tid == 0) sp[(int64_t)m * s_ld + kb] = sc;
+            for (int i = tid; i < len; i += kWg) {
+                const float v = bf2f(xp[(int64_t)m * x_ld + k0 + i]) * inv;
+                qp[(int64_t)m * q_ld + k0 + i] = f_to_e4m3(sycl::fmin(sycl::fmax(v, -448.0f), 448.0f));
+            }
         });
         return RAD_OK;
     } catch (...) {
@@ -327,67 +428,129 @@ extern "C" int xpu_rad_rmsnorm_quant_fp8(const RadArgs* a, RadStream stream) {
     auto* qp = reinterpret_cast<uint8_t*>(Q->data);
     auto* sp = reinterpret_cast<float*>(S->data);
     auto* obp = OB ? reinterpret_cast<uint16_t*>(OB->data) : nullptr;
-    constexpr int kWg = 256;
     try {
-        q->submit([&](sycl::handler& h) {
-            sycl::local_accessor<float, 1> sRed(sycl::range<1>(kWg), h);
-            h.parallel_for(sycl::nd_range<1>((size_t)M * kWg, kWg), [=](sycl::nd_item<1> it) {
+        /* Fast path: G==128, n%128==0, 1 SG16 owns each 128-element group (16x8B),
+         * single WG reduces RMS over row, then each SG quantizes its groups in registers
+         * with PackedBytes<8> stores (zero per-group WG barriers!). */
+        if (G == 128 && (n % 128 == 0) && (x_ld % 8 == 0) && (q_ld % 8 == 0) &&
+            (!resp || (r_ld % 8 == 0 && is_aligned16(resp))) &&
+            (!obp || (ob_ld % 8 == 0 && is_aligned16(obp))) &&
+            is_aligned16(xp) && is_aligned8(qp)) {
+            constexpr int kSg = 16;
+            const int wg = std::min(dev_caps(*q).max_wg_size, std::max(kSg, std::min(256, (int)nkb * kSg)));
+            const int nsg = wg / kSg;
+            sycl_submit_1d(*q, (size_t)M * (size_t)wg, (size_t)wg,
+                           [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(kSg)]] {
+                auto sg = it.get_sub_group();
                 const int m = (int)it.get_group_linear_id();
-                const int tid = (int)it.get_local_linear_id();
+                const int sg_id = (int)sg.get_group_linear_id();
+                const int lane = (int)sg.get_local_linear_id();
                 float ss = 0.0f;
-                for (int i = tid; i < (int)n; i += kWg) {
-                    float v = bf2f(xp[(int64_t)m * x_ld + i]);
+                for (int kb = sg_id; kb < (int)nkb; kb += nsg) {
+                    const int c0 = kb * 128 + lane * 8;
+                    vec_n_t<uint16_t, 8> vx =
+                        *reinterpret_cast<const vec_n_t<uint16_t, 8>*>(xp + (int64_t)m * x_ld + c0);
                     if (resp) {
-                        const uint16_t sb = f2bf(v + bf2f(resp[(int64_t)m * r_ld + i]));
-                        resp[(int64_t)m * r_ld + i] = sb;
-                        v = bf2f(sb);
+                        const vec_n_t<uint16_t, 8> vr =
+                            *reinterpret_cast<const vec_n_t<uint16_t, 8>*>(resp + (int64_t)m * r_ld + c0);
+#pragma unroll
+                        for (int j = 0; j < 8; ++j) {
+                            const uint16_t sb = f2bf(bf2f(vx.val[j]) + bf2f(vr.val[j]));
+                            vx.val[j] = sb;
+                            const float fv = bf2f(sb);
+                            ss += fv * fv;
+                        }
+                        *reinterpret_cast<vec_n_t<uint16_t, 8>*>(resp + (int64_t)m * r_ld + c0) = vx;
+                    } else {
+#pragma unroll
+                        for (int j = 0; j < 8; ++j) {
+                            const float fv = bf2f(vx.val[j]);
+                            ss += fv * fv;
+                        }
                     }
-                    ss += v * v;
                 }
-                sRed[tid] = ss;
-                sycl::group_barrier(it.get_group());
-                for (int s = kWg >> 1; s > 0; s >>= 1) {
-                    if (tid < s) sRed[tid] += sRed[tid + s];
-                    sycl::group_barrier(it.get_group());
-                }
-                const float rsc = sycl::rsqrt(sRed[0] / (float)n + eps);
-                sycl::group_barrier(it.get_group());
-                for (int kb = 0; kb < (int)nkb; ++kb) {
-                    const int k0 = kb * (int)G;
-                    const int len = (k0 + (int)G <= (int)n) ? (int)G : ((int)n - k0);
+                ss = sycl::reduce_over_group(it.get_group(), ss, sycl::plus<float>());
+                const float rsc = sycl::rsqrt(ss / (float)n + eps);
+                for (int kb = sg_id; kb < (int)nkb; kb += nsg) {
+                    const int c0 = kb * 128 + lane * 8;
+                    const vec_n_t<uint16_t, 8> src =
+                        *reinterpret_cast<const vec_n_t<uint16_t, 8>*>(
+                            (resp ? (resp + (int64_t)m * r_ld) : (xp + (int64_t)m * x_ld)) + c0);
+                    vec_n_t<uint16_t, 8> yb;
+                    float yv[8];
                     float mx = 0.0f;
-                    for (int i = tid; i < len; i += kWg) {
-                        const int c = k0 + i;
-                        const float srcv = resp ? bf2f(resp[(int64_t)m * r_ld + c])
-                                                : bf2f(xp[(int64_t)m * x_ld + c]);
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        const int c = c0 + j;
                         const float g = (wf32 ? reinterpret_cast<const float*>(wp)[c]
                                               : bf2f(reinterpret_cast<const uint16_t*>(wp)[c])) + wadd;
-                        const uint16_t yb = f2bf((srcv * rsc) * g);
-                        if (obp) obp[(int64_t)m * ob_ld + c] = yb;
-                        const float yv = bf2f(yb);
-                        if (sycl::fabs(yv) > mx) mx = sycl::fabs(yv);
+                        yb.val[j] = f2bf((bf2f(src.val[j]) * rsc) * g);
+                        yv[j] = bf2f(yb.val[j]);
+                        const float av = sycl::fabs(yv[j]);
+                        if (av > mx) mx = av;
                     }
-                    sRed[tid] = mx;
-                    sycl::group_barrier(it.get_group());
-                    for (int s = kWg >> 1; s > 0; s >>= 1) {
-                        if (tid < s && sRed[tid + s] > sRed[tid]) sRed[tid] = sRed[tid + s];
-                        sycl::group_barrier(it.get_group());
-                    }
-                    const float sc = fp8_scale_from_amax(sRed[0], ue8m0);
+                    if (obp) *reinterpret_cast<vec_n_t<uint16_t, 8>*>(obp + (int64_t)m * ob_ld + c0) = yb;
+                    mx = sycl::reduce_over_group(sg, mx, sycl::maximum<float>());
+                    const float sc = fp8_scale_from_amax(mx, ue8m0);
                     const float inv = 1.0f / sc;
-                    if (tid == 0) sp[(int64_t)m * s_ld + kb] = sc;
-                    for (int i = tid; i < len; i += kWg) {
-                        const int c = k0 + i;
-                        const float srcv = resp ? bf2f(resp[(int64_t)m * r_ld + c])
-                                                : bf2f(xp[(int64_t)m * x_ld + c]);
-                        const float g = (wf32 ? reinterpret_cast<const float*>(wp)[c]
-                                              : bf2f(reinterpret_cast<const uint16_t*>(wp)[c])) + wadd;
-                        const float yv = bf2f(f2bf((srcv * rsc) * g)) * inv;
-                        qp[(int64_t)m * q_ld + c] = f_to_e4m3(sycl::fmin(sycl::fmax(yv, -448.0f), 448.0f));
+                    if (lane == 0) sp[(int64_t)m * s_ld + kb] = sc;
+                    PackedBytes<8> pk;
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        const float v = yv[j] * inv;
+                        pk.set(j, f_to_e4m3(sycl::fmin(sycl::fmax(v, -448.0f), 448.0f)));
                     }
-                    sycl::group_barrier(it.get_group());
+                    pk.store(qp + (int64_t)m * q_ld + c0);
                 }
             });
+            return RAD_OK;
+        }
+
+        constexpr int kWg = 256;
+        sycl_submit_1d(*q, (size_t)M * kWg, kWg, [=](sycl::nd_item<1> it) {
+            const int m = (int)it.get_group_linear_id();
+            const int tid = (int)it.get_local_linear_id();
+            float ss = 0.0f;
+            for (int i = tid; i < (int)n; i += kWg) {
+                float v = bf2f(xp[(int64_t)m * x_ld + i]);
+                if (resp) {
+                    const uint16_t sb = f2bf(v + bf2f(resp[(int64_t)m * r_ld + i]));
+                    resp[(int64_t)m * r_ld + i] = sb;
+                    v = bf2f(sb);
+                }
+                ss += v * v;
+            }
+            ss = sycl::reduce_over_group(it.get_group(), ss, sycl::plus<float>());
+            const float rsc = sycl::rsqrt(ss / (float)n + eps);
+            for (int kb = 0; kb < (int)nkb; ++kb) {
+                const int k0 = kb * (int)G;
+                const int len = (k0 + (int)G <= (int)n) ? (int)G : ((int)n - k0);
+                float mx = 0.0f;
+                for (int i = tid; i < len; i += kWg) {
+                    const int c = k0 + i;
+                    const float srcv = resp ? bf2f(resp[(int64_t)m * r_ld + c])
+                                            : bf2f(xp[(int64_t)m * x_ld + c]);
+                    const float g = (wf32 ? reinterpret_cast<const float*>(wp)[c]
+                                          : bf2f(reinterpret_cast<const uint16_t*>(wp)[c])) + wadd;
+                    const uint16_t yb = f2bf((srcv * rsc) * g);
+                    if (obp) obp[(int64_t)m * ob_ld + c] = yb;
+                    const float yv = sycl::fabs(bf2f(yb));
+                    if (yv > mx) mx = yv;
+                }
+                mx = sycl::reduce_over_group(it.get_group(), mx, sycl::maximum<float>());
+                const float sc = fp8_scale_from_amax(mx, ue8m0);
+                const float inv = 1.0f / sc;
+                if (tid == 0) sp[(int64_t)m * s_ld + kb] = sc;
+                for (int i = tid; i < len; i += kWg) {
+                    const int c = k0 + i;
+                    const float srcv = resp ? bf2f(resp[(int64_t)m * r_ld + c])
+                                            : bf2f(xp[(int64_t)m * x_ld + c]);
+                    const float g = (wf32 ? reinterpret_cast<const float*>(wp)[c]
+                                          : bf2f(reinterpret_cast<const uint16_t*>(wp)[c])) + wadd;
+                    const float yv = bf2f(f2bf((srcv * rsc) * g)) * inv;
+                    qp[(int64_t)m * q_ld + c] = f_to_e4m3(sycl::fmin(sycl::fmax(yv, -448.0f), 448.0f));
+                }
+            }
         });
         return RAD_OK;
     } catch (...) {
@@ -429,49 +592,98 @@ extern "C" int xpu_rad_gated_quant_fp8(const RadArgs* a, RadStream stream) {
     auto* yp = Y ? reinterpret_cast<uint16_t*>(Y->data) : nullptr;
     auto* qp = reinterpret_cast<uint8_t*>(Q->data);
     auto* sp = reinterpret_cast<float*>(S->data);
-    constexpr int kWg = 64;
-    const size_t nwg = (size_t)M * (size_t)nkb;
     try {
-        q->submit([&](sycl::handler& h) {
-            sycl::local_accessor<float, 1> sMax(sycl::range<1>(kWg), h);
-            h.parallel_for(sycl::nd_range<1>(nwg * kWg, kWg), [=](sycl::nd_item<1> it) {
-                const int bidx = (int)it.get_group_linear_id();
-                const int tid = (int)it.get_local_linear_id();
-                const int m = bidx / (int)nkb;
-                const int kb = bidx - m * (int)nkb;
-                const int k0 = kb * (int)G;
-                const int len = (k0 + (int)G <= (int)n) ? (int)G : ((int)n - k0);
-                auto eval_gu = [&](int c) -> float {
-                    float g = bf2f(gup[(int64_t)m * gu_ld + c]);
-                    float u = bf2f(gup[(int64_t)m * gu_ld + n + c]);
+        /* Fast path: G==128, single-pass register-cached gated_quant_fp8 with PackedBytes<8>! */
+        if (G == 128 && (n % 128 == 0) && (gu_ld % 8 == 0) && (q_ld % 8 == 0) &&
+            (!yp || (y_ld % 8 == 0 && is_aligned16(yp))) && is_aligned16(gup) && is_aligned8(qp)) {
+            constexpr int kSg = 16;
+            constexpr int kGrpsPerWg = 8;
+            constexpr int kWg = kSg * kGrpsPerWg;
+            const int64_t total_g = M * nkb;
+            const size_t nwg = (size_t)((total_g + kGrpsPerWg - 1) / kGrpsPerWg);
+            sycl_submit_1d(*q, nwg * kWg, kWg,
+                           [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(kSg)]] {
+                auto sg = it.get_sub_group();
+                const int lane = (int)sg.get_local_linear_id();
+                const int64_t gidx = (int64_t)it.get_group_linear_id() * kGrpsPerWg +
+                                     (int)sg.get_group_linear_id();
+                if (gidx >= total_g) return;
+                const int m = (int)(gidx / nkb);
+                const int kb = (int)(gidx - (int64_t)m * nkb);
+                const int c0 = kb * 128 + lane * 8;
+                const vec_n_t<uint16_t, 8> vg =
+                    *reinterpret_cast<const vec_n_t<uint16_t, 8>*>(gup + (int64_t)m * gu_ld + c0);
+                const vec_n_t<uint16_t, 8> vu =
+                    *reinterpret_cast<const vec_n_t<uint16_t, 8>*>(gup + (int64_t)m * gu_ld + n + c0);
+                vec_n_t<uint16_t, 8> vy;
+                float vals[8];
+                float mx = 0.0f;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    float g = bf2f(vg.val[j]);
+                    float u = bf2f(vu.val[j]);
                     if (gcap > 0.0f) g = sycl::fmin(g, gcap);
                     if (ucap > 0.0f) u = sycl::fmin(sycl::fmax(u, -ucap), ucap);
                     float ga = 0.0f;
                     if (mode == 0) ga = act_silu(g);
                     else if (mode == 1) ga = act_sigmoid(g);
                     else ga = act_silu(g) * (u + 1.0f);
-                    return (mode == 2) ? bf2f(f2bf(ga)) : bf2f(f2bf(bf2f(f2bf(ga)) * u));
-                };
-                float mx = 0.0f;
-                for (int i = tid; i < len; i += kWg) {
-                    const float v = eval_gu(k0 + i);
-                    if (yp) yp[(int64_t)m * y_ld + k0 + i] = f2bf(v);
-                    if (sycl::fabs(v) > mx) mx = sycl::fabs(v);
+                    const uint16_t hb = (mode == 2) ? f2bf(ga) : f2bf(bf2f(f2bf(ga)) * u);
+                    vy.val[j] = hb;
+                    vals[j] = bf2f(hb);
+                    const float av = sycl::fabs(vals[j]);
+                    if (av > mx) mx = av;
                 }
-                sMax[tid] = mx;
-                sycl::group_barrier(it.get_group());
-                for (int s = kWg >> 1; s > 0; s >>= 1) {
-                    if (tid < s && sMax[tid + s] > sMax[tid]) sMax[tid] = sMax[tid + s];
-                    sycl::group_barrier(it.get_group());
-                }
-                const float sc = fp8_scale_from_amax(sMax[0], ue8m0);
+                if (yp) *reinterpret_cast<vec_n_t<uint16_t, 8>*>(yp + (int64_t)m * y_ld + c0) = vy;
+                mx = sycl::reduce_over_group(sg, mx, sycl::maximum<float>());
+                const float sc = fp8_scale_from_amax(mx, ue8m0);
                 const float inv = 1.0f / sc;
-                if (tid == 0) sp[(int64_t)m * s_ld + kb] = sc;
-                for (int i = tid; i < len; i += kWg) {
-                    const float v = eval_gu(k0 + i) * inv;
-                    qp[(int64_t)m * q_ld + k0 + i] = f_to_e4m3(sycl::fmin(sycl::fmax(v, -448.0f), 448.0f));
+                if (lane == 0) sp[(int64_t)m * s_ld + kb] = sc;
+                PackedBytes<8> pk;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const float v = vals[j] * inv;
+                    pk.set(j, f_to_e4m3(sycl::fmin(sycl::fmax(v, -448.0f), 448.0f)));
                 }
+                pk.store(qp + (int64_t)m * q_ld + c0);
             });
+            return RAD_OK;
+        }
+
+        constexpr int kWg = 64;
+        const size_t nwg = (size_t)M * (size_t)nkb;
+        sycl_submit_1d(*q, nwg * kWg, kWg, [=](sycl::nd_item<1> it) {
+            const int bidx = (int)it.get_group_linear_id();
+            const int tid = (int)it.get_local_linear_id();
+            const int m = bidx / (int)nkb;
+            const int kb = bidx - m * (int)nkb;
+            const int k0 = kb * (int)G;
+            const int len = (k0 + (int)G <= (int)n) ? (int)G : ((int)n - k0);
+            auto eval_gu = [&](int c) -> float {
+                float g = bf2f(gup[(int64_t)m * gu_ld + c]);
+                float u = bf2f(gup[(int64_t)m * gu_ld + n + c]);
+                if (gcap > 0.0f) g = sycl::fmin(g, gcap);
+                if (ucap > 0.0f) u = sycl::fmin(sycl::fmax(u, -ucap), ucap);
+                float ga = 0.0f;
+                if (mode == 0) ga = act_silu(g);
+                else if (mode == 1) ga = act_sigmoid(g);
+                else ga = act_silu(g) * (u + 1.0f);
+                return (mode == 2) ? bf2f(f2bf(ga)) : bf2f(f2bf(bf2f(f2bf(ga)) * u));
+            };
+            float mx = 0.0f;
+            for (int i = tid; i < len; i += kWg) {
+                const float v = eval_gu(k0 + i);
+                if (yp) yp[(int64_t)m * y_ld + k0 + i] = f2bf(v);
+                if (sycl::fabs(v) > mx) mx = sycl::fabs(v);
+            }
+            mx = sycl::reduce_over_group(it.get_group(), mx, sycl::maximum<float>());
+            const float sc = fp8_scale_from_amax(mx, ue8m0);
+            const float inv = 1.0f / sc;
+            if (tid == 0) sp[(int64_t)m * s_ld + kb] = sc;
+            for (int i = tid; i < len; i += kWg) {
+                const float v = eval_gu(k0 + i) * inv;
+                qp[(int64_t)m * q_ld + k0 + i] = f_to_e4m3(sycl::fmin(sycl::fmax(v, -448.0f), 448.0f));
+            }
         });
         return RAD_OK;
     } catch (...) {
@@ -498,36 +710,68 @@ extern "C" int xpu_rad_quant_act_i8g(const RadArgs* a, RadStream stream) {
     const auto* xp = reinterpret_cast<const uint16_t*>(X->data);
     auto* qp = reinterpret_cast<int8_t*>(Q->data);
     auto* sp = reinterpret_cast<float*>(S->data);
-    constexpr int kWg = 64;
-    const size_t nwg = (size_t)M * (size_t)ng;
     try {
-        q->submit([&](sycl::handler& h) {
-            sycl::local_accessor<float, 1> sMax(sycl::range<1>(kWg), h);
-            h.parallel_for(sycl::nd_range<1>(nwg * kWg, kWg), [=](sycl::nd_item<1> it) {
-                const int bidx = (int)it.get_group_linear_id();
-                const int tid = (int)it.get_local_linear_id();
-                const int m = bidx / (int)ng;
-                const int g = bidx - m * (int)ng;
-                const int k0 = g * (int)G;
+        if (G == 128 && (x_ld % 8 == 0) && (q_ld % 8 == 0) && is_aligned16(xp) && is_aligned8(qp)) {
+            constexpr int kSg = 16;
+            constexpr int kGrpsPerWg = 8;
+            constexpr int kWg = kSg * kGrpsPerWg;
+            const int64_t total_g = M * ng;
+            const size_t nwg = (size_t)((total_g + kGrpsPerWg - 1) / kGrpsPerWg);
+            sycl_submit_1d(*q, nwg * kWg, kWg,
+                           [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(kSg)]] {
+                auto sg = it.get_sub_group();
+                const int lane = (int)sg.get_local_linear_id();
+                const int64_t gidx = (int64_t)it.get_group_linear_id() * kGrpsPerWg +
+                                     (int)sg.get_group_linear_id();
+                if (gidx >= total_g) return;
+                const int m = (int)(gidx / ng);
+                const int g = (int)(gidx - (int64_t)m * ng);
+                const int c0 = g * 128 + lane * 8;
+                const vec_n_t<uint16_t, 8> vx =
+                    *reinterpret_cast<const vec_n_t<uint16_t, 8>*>(xp + (int64_t)m * x_ld + c0);
+                float vals[8];
                 float mx = 0.0f;
-                for (int i = tid; i < (int)G; i += kWg) {
-                    const float v = sycl::fabs(bf2f(xp[(int64_t)m * x_ld + k0 + i]));
-                    if (v > mx) mx = v;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    vals[j] = bf2f(vx.val[j]);
+                    const float av = sycl::fabs(vals[j]);
+                    if (av > mx) mx = av;
                 }
-                sMax[tid] = mx;
-                sycl::group_barrier(it.get_group());
-                for (int s = kWg >> 1; s > 0; s >>= 1) {
-                    if (tid < s && sMax[tid + s] > sMax[tid]) sMax[tid] = sMax[tid + s];
-                    sycl::group_barrier(it.get_group());
+                mx = sycl::reduce_over_group(sg, mx, sycl::maximum<float>());
+                const float sc = mx > 0.0f ? (mx / 127.0f) : 1.0f;
+                const float inv = mx > 0.0f ? (1.0f / sc) : 0.0f;
+                if (lane == 0) sp[(int64_t)m * s_ld + g] = sc;
+                PackedBytes<8> pk;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const float qv = sycl::rint(vals[j] * inv);
+                    pk.set(j, (uint8_t)(int8_t)(int)sycl::fmin(sycl::fmax(qv, -127.0f), 127.0f));
                 }
-                const float sc = sMax[0] > 0.0f ? (sMax[0] / 127.0f) : 1.0f;
-                const float inv = sMax[0] > 0.0f ? (1.0f / sc) : 0.0f;
-                if (tid == 0) sp[(int64_t)m * s_ld + g] = sc;
-                for (int i = tid; i < (int)G; i += kWg) {
-                    const float qv = sycl::rint(bf2f(xp[(int64_t)m * x_ld + k0 + i]) * inv);
-                    qp[(int64_t)m * q_ld + k0 + i] = (int8_t)(int)sycl::fmin(sycl::fmax(qv, -127.0f), 127.0f);
-                }
+                pk.store(qp + (int64_t)m * q_ld + c0);
             });
+            return RAD_OK;
+        }
+        constexpr int kWg = 64;
+        const size_t nwg = (size_t)M * (size_t)ng;
+        sycl_submit_1d(*q, nwg * kWg, kWg, [=](sycl::nd_item<1> it) {
+            const int bidx = (int)it.get_group_linear_id();
+            const int tid = (int)it.get_local_linear_id();
+            const int m = bidx / (int)ng;
+            const int g = bidx - m * (int)ng;
+            const int k0 = g * (int)G;
+            float mx = 0.0f;
+            for (int i = tid; i < (int)G; i += kWg) {
+                const float v = sycl::fabs(bf2f(xp[(int64_t)m * x_ld + k0 + i]));
+                if (v > mx) mx = v;
+            }
+            mx = sycl::reduce_over_group(it.get_group(), mx, sycl::maximum<float>());
+            const float sc = mx > 0.0f ? (mx / 127.0f) : 1.0f;
+            const float inv = mx > 0.0f ? (1.0f / sc) : 0.0f;
+            if (tid == 0) sp[(int64_t)m * s_ld + g] = sc;
+            for (int i = tid; i < (int)G; i += kWg) {
+                const float qv = sycl::rint(bf2f(xp[(int64_t)m * x_ld + k0 + i]) * inv);
+                qp[(int64_t)m * q_ld + k0 + i] = (int8_t)(int)sycl::fmin(sycl::fmax(qv, -127.0f), 127.0f);
+            }
         });
         return RAD_OK;
     } catch (...) {
@@ -559,7 +803,6 @@ extern "C" int xpu_rad_had_quant_act_i8g(const RadArgs* a, RadStream stream) {
     try {
         q->submit([&](sycl::handler& h) {
             sycl::local_accessor<float, 1> sBuf(sycl::range<1>(256), h);
-            sycl::local_accessor<float, 1> sMax(sycl::range<1>(kWg), h);
             h.parallel_for(sycl::nd_range<1>(nwg * kWg, kWg), [=](sycl::nd_item<1> it) {
                 const int bidx = (int)it.get_group_linear_id();
                 const int tid = (int)it.get_local_linear_id();
@@ -574,14 +817,9 @@ extern "C" int xpu_rad_had_quant_act_i8g(const RadArgs* a, RadStream stream) {
                     const float av = sycl::fabs(sb[tid]);
                     if (av > mx) mx = av;
                 }
-                sMax[tid] = mx;
-                sycl::group_barrier(it.get_group());
-                for (int s = kWg >> 1; s > 0; s >>= 1) {
-                    if (tid < s && sMax[tid + s] > sMax[tid]) sMax[tid] = sMax[tid + s];
-                    sycl::group_barrier(it.get_group());
-                }
-                const float sc = sMax[0] > 0.0f ? (sMax[0] / 127.0f) : 1.0f;
-                const float inv = sMax[0] > 0.0f ? (1.0f / sc) : 0.0f;
+                mx = sycl::reduce_over_group(it.get_group(), mx, sycl::maximum<float>());
+                const float sc = mx > 0.0f ? (mx / 127.0f) : 1.0f;
+                const float inv = mx > 0.0f ? (1.0f / sc) : 0.0f;
                 if (tid == 0) sp[(int64_t)m * s_ld + g] = sc;
                 for (int sub = 0; sub < nsub; ++sub) {
                     const float qv = sycl::rint(sBuf[sub * 128 + tid] * inv);
@@ -632,7 +870,6 @@ extern "C" int xpu_rad_rmsnorm_had_quant_i8g(const RadArgs* a, RadStream stream)
     try {
         q->submit([&](sycl::handler& h) {
             sycl::local_accessor<float, 1> sBuf(sycl::range<1>(256), h);
-            sycl::local_accessor<float, 1> sRed(sycl::range<1>(kWg), h);
             h.parallel_for(sycl::nd_range<1>((size_t)M * kWg, kWg), [=](sycl::nd_item<1> it) {
                 const int m = (int)it.get_group_linear_id();
                 const int tid = (int)it.get_local_linear_id();
@@ -646,14 +883,8 @@ extern "C" int xpu_rad_rmsnorm_had_quant_i8g(const RadArgs* a, RadStream stream)
                     }
                     ss += v * v;
                 }
-                sRed[tid] = ss;
-                sycl::group_barrier(it.get_group());
-                for (int s = kWg >> 1; s > 0; s >>= 1) {
-                    if (tid < s) sRed[tid] += sRed[tid + s];
-                    sycl::group_barrier(it.get_group());
-                }
-                const float rsc = sycl::rsqrt(sRed[0] / (float)n + eps);
-                sycl::group_barrier(it.get_group());
+                ss = sycl::reduce_over_group(it.get_group(), ss, sycl::plus<float>());
+                const float rsc = sycl::rsqrt(ss / (float)n + eps);
                 for (int g = 0; g < (int)ng; ++g) {
                     const int k0 = g * (int)G;
                     float mx = 0.0f;
@@ -671,14 +902,9 @@ extern "C" int xpu_rad_rmsnorm_had_quant_i8g(const RadArgs* a, RadStream stream)
                         const float av = sycl::fabs(sb[tid]);
                         if (av > mx) mx = av;
                     }
-                    sRed[tid] = mx;
-                    sycl::group_barrier(it.get_group());
-                    for (int s = kWg >> 1; s > 0; s >>= 1) {
-                        if (tid < s && sRed[tid + s] > sRed[tid]) sRed[tid] = sRed[tid + s];
-                        sycl::group_barrier(it.get_group());
-                    }
-                    const float sc = sRed[0] > 0.0f ? (sRed[0] / 127.0f) : 1.0f;
-                    const float inv = sRed[0] > 0.0f ? (1.0f / sc) : 0.0f;
+                    mx = sycl::reduce_over_group(it.get_group(), mx, sycl::maximum<float>());
+                    const float sc = mx > 0.0f ? (mx / 127.0f) : 1.0f;
+                    const float inv = mx > 0.0f ? (1.0f / sc) : 0.0f;
                     if (tid == 0) sp[(int64_t)m * s_ld + g] = sc;
                     for (int sub = 0; sub < nsub; ++sub) {
                         const float qv = sycl::rint(sBuf[sub * 128 + tid] * inv);
@@ -737,7 +963,6 @@ extern "C" int xpu_rad_gated_had_quant_i8g(const RadArgs* a, RadStream stream) {
     try {
         q->submit([&](sycl::handler& h) {
             sycl::local_accessor<float, 1> sBuf(sycl::range<1>(256), h);
-            sycl::local_accessor<float, 1> sMax(sycl::range<1>(kWg), h);
             h.parallel_for(sycl::nd_range<1>(nwg * kWg, kWg), [=](sycl::nd_item<1> it) {
                 const int bidx = (int)it.get_group_linear_id();
                 const int tid = (int)it.get_local_linear_id();
@@ -765,14 +990,9 @@ extern "C" int xpu_rad_gated_had_quant_i8g(const RadArgs* a, RadStream stream) {
                     const float av = sycl::fabs(sb[tid]);
                     if (av > mx) mx = av;
                 }
-                sMax[tid] = mx;
-                sycl::group_barrier(it.get_group());
-                for (int s = kWg >> 1; s > 0; s >>= 1) {
-                    if (tid < s && sMax[tid + s] > sMax[tid]) sMax[tid] = sMax[tid + s];
-                    sycl::group_barrier(it.get_group());
-                }
-                const float sc = sMax[0] > 0.0f ? (sMax[0] / 127.0f) : 1.0f;
-                const float inv = sMax[0] > 0.0f ? (1.0f / sc) : 0.0f;
+                mx = sycl::reduce_over_group(it.get_group(), mx, sycl::maximum<float>());
+                const float sc = mx > 0.0f ? (mx / 127.0f) : 1.0f;
+                const float inv = mx > 0.0f ? (1.0f / sc) : 0.0f;
                 if (tid == 0) sp[(int64_t)m * s_ld + g] = sc;
                 for (int sub = 0; sub < nsub; ++sub) {
                     const float qv = sycl::rint(sBuf[sub * 128 + tid] * inv);
@@ -780,6 +1000,108 @@ extern "C" int xpu_rad_gated_had_quant_i8g(const RadArgs* a, RadStream stream) {
                         (int8_t)(int)sycl::fmin(sycl::fmax(qv, -127.0f), 127.0f);
                 }
             });
+        });
+        return RAD_OK;
+    } catch (...) {
+        return RAD_E_DEVICE;
+    }
+}
+
+/* ================================================================== router_topk
+ * Softmax + exact tie-broken top-k using vLLM's 2x32-bit sub-group reduction
+ * (vllm-xpu-kernels csrc/moe/moe_topk_funcs.h), avoiding Intel Xe 64-bit SG hang. */
+extern "C" int xpu_rad_router_topk(const RadArgs* a, RadStream stream) {
+    auto* q = stream_queue(stream);
+    if (!q || !a || a->n_t < 3) return RAD_E_INVAL;
+    const RadTensor *LG = opt(a, 0), *IDS = opt(a, 1), *W = opt(a, 2);
+    if (!LG || !IDS || !W) return RAD_E_INVAL;
+    if ((LG->dtype != RAD_BF16 && LG->dtype != RAD_F32 && LG->dtype != RAD_F16) ||
+        IDS->dtype != RAD_I32 || W->dtype != LG->dtype)
+        return RAD_E_DTYPE;
+
+    const int64_t n_expert = geti_or(a, "n_expert", LG->rank >= 2 ? LG->shape[LG->rank - 1] : 0);
+    const int64_t top_k = geti_or(a, "top_k", 1);
+    const int norm = (int)geti_or(a, "norm", 0);
+    if (n_expert <= 0 || n_expert > 1024 || top_k <= 0 || top_k > n_expert || top_k > 32)
+        return RAD_E_SHAPE;
+
+    int64_t M = 0, Mi = 0, Mw = 0;
+    const int64_t lg_ld = rows_pitch(LG, n_expert, &M);
+    const int64_t id_ld = rows_pitch(IDS, top_k, &Mi);
+    const int64_t w_ld  = rows_pitch(W, top_k, &Mw);
+    if (lg_ld < 0 || id_ld < 0 || w_ld < 0 || M <= 0 || Mi < M || Mw < M) return RAD_E_STRIDE;
+
+    const uint32_t dt = LG->dtype;
+    const void* lgp = LG->data;
+    auto* idp = reinterpret_cast<int32_t*>(IDS->data);
+    void* wp = W->data;
+
+    /* 1 sub-group of 16 lanes per token row; 8 rows per work-group (128 threads). */
+    constexpr int kSg = 16;
+    constexpr int kRowsPerWg = 8;
+    constexpr int kWg = kSg * kRowsPerWg;
+    const size_t nwg = (size_t)((M + kRowsPerWg - 1) / kRowsPerWg);
+    try {
+        sycl_submit_1d(*q, nwg * kWg, kWg,
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(kSg)]] {
+            auto sg = it.get_sub_group();
+            const int lane = (int)sg.get_local_linear_id();
+            const int m = (int)it.get_group_linear_id() * kRowsPerWg + (int)sg.get_group_linear_id();
+            if (m >= (int)M) return;
+
+            float mx = -1e38f;
+            for (int e = lane; e < (int)n_expert; e += kSg) {
+                const float v = ld_any(lgp, (int64_t)m * lg_ld + e, dt);
+                if (v > mx) mx = v;
+            }
+            mx = sycl::reduce_over_group(sg, mx, sycl::maximum<float>());
+
+            float sum = 0.0f;
+            for (int e = lane; e < (int)n_expert; e += kSg) {
+                const float v = ld_any(lgp, (int64_t)m * lg_ld + e, dt);
+                sum += sycl::exp(v - mx);
+            }
+            sum = sycl::reduce_over_group(sg, sum, sycl::plus<float>());
+            const float inv = sum > 0.0f ? (1.0f / sum) : 0.0f;
+
+            /* Exact iterative top-k matching ref_router_topk's tie-break (smaller index wins). */
+            float prev_v = 1e38f;
+            int prev_i = -1;
+            float w_kept[32];
+            int i_kept[32];
+            float wsum = 0.0f;
+            int kept = 0;
+            for (int r = 0; r < (int)top_k; ++r) {
+                float best_v = -1e38f;
+                int best_i = 0x7fffffff;
+                for (int e = lane; e < (int)n_expert; e += kSg) {
+                    const float v = ld_any(lgp, (int64_t)m * lg_ld + e, dt);
+                    const bool eligible = (r == 0) || (v < prev_v) || (v == prev_v && e > prev_i);
+                    if (eligible && (v > best_v || (v == best_v && e < best_i))) {
+                        best_v = v;
+                        best_i = e;
+                    }
+                }
+                /* 2x32-bit reduction (vllm moe_topk_funcs.h) — never 64-bit reduce_over_group! */
+                const float win_v = sycl::reduce_over_group(sg, best_v, sycl::maximum<float>());
+                const int cand_i = (best_v == win_v) ? best_i : 0x7fffffff;
+                const int win_i = sycl::reduce_over_group(sg, cand_i, sycl::minimum<int>());
+                if (win_i >= (int)n_expert) break;
+                prev_v = win_v;
+                prev_i = win_i;
+                const float p = sycl::exp(win_v - mx) * inv;
+                w_kept[kept] = p;
+                i_kept[kept] = win_i;
+                wsum += p;
+                ++kept;
+            }
+            if (lane == 0) {
+                const float renorm = (norm && wsum > 0.0f) ? (1.0f / wsum) : 1.0f;
+                for (int r = 0; r < kept; ++r) {
+                    idp[(int64_t)m * id_ld + r] = i_kept[r];
+                    st_any(wp, (int64_t)m * w_ld + r, w_kept[r] * renorm, dt);
+                }
+            }
         });
         return RAD_OK;
     } catch (...) {
@@ -819,57 +1141,40 @@ extern "C" int xpu_rad_moe_gemm_bf16(const RadArgs* a, RadStream stream) {
     auto* yp = reinterpret_cast<uint16_t*>(Y->data);
     const int64_t w_es = W->stride[0], w_rs = W->stride[1];
 
-    constexpr int kGrp = 16;
+    constexpr int kSg = 16;
     constexpr int kOutPerWg = 8;
-    constexpr int kWg = kGrp * kOutPerWg;
+    constexpr int kWg = kSg * kOutPerWg;
     const int64_t total_out = T * N;
     const size_t nwg = (size_t)((total_out + kOutPerWg - 1) / kOutPerWg);
     try {
-        q->submit([&](sycl::handler& h) {
-            sycl::local_accessor<float, 1> smem(sycl::range<1>(kWg), h);
-            h.parallel_for(sycl::nd_range<1>(nwg * kWg, kWg), [=](sycl::nd_item<1> it) {
-                const int wg = (int)it.get_group_linear_id();
-                const int lid = (int)it.get_local_linear_id();
-                const int r_in_wg = lid / kGrp;
-                const int lane = lid - r_in_wg * kGrp;
-                const int64_t idx = (int64_t)wg * kOutPerWg + r_in_wg;
-                float acc = 0.0f;
-                int row = 0, n = 0;
-                bool valid = false;
-                if (idx < total_out) {
-                    row = (int)(idx / N);
-                    n = (int)(idx - (int64_t)row * N);
-                    const int stv = stp[row];
-                    if (stv >= 0) {
-                        int lo = 0, hi = (int)n_expert;
-                        while (lo + 1 < hi) {
-                            const int mid = (lo + hi) >> 1;
-                            if (offp[mid] <= row) lo = mid;
-                            else hi = mid;
-                        }
-                        if (row >= offp[lo] && row < offp[lo + 1]) {
-                            const int a_row = sorted_a ? row : (stv / (int)top_k);
-                            if (a_row >= 0 && a_row < (int)AR) {
-                                valid = true;
-                                const uint16_t* ar = ap + (int64_t)a_row * a_ld;
-                                const uint16_t* wr = wp + (int64_t)lo * w_es + (int64_t)n * w_rs;
-                                for (int k = lane; k < (int)K; k += kGrp)
-                                    acc += bf2f(ar[k]) * bf2f(wr[k]);
-                            }
-                        }
+        sycl_submit_1d(*q, nwg * kWg, kWg, [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(kSg)]] {
+            auto sg = it.get_sub_group();
+            const int r_in_wg = (int)sg.get_group_linear_id();
+            const int lane = (int)sg.get_local_linear_id();
+            const int64_t idx = (int64_t)it.get_group_linear_id() * kOutPerWg + r_in_wg;
+            if (idx >= total_out) return;
+            const int row = (int)(idx / N);
+            const int n = (int)(idx - (int64_t)row * N);
+            const int stv = stp[row];
+            float acc = 0.0f;
+            if (stv >= 0) {
+                int lo = 0, hi = (int)n_expert;
+                while (lo + 1 < hi) {
+                    const int mid = (lo + hi) >> 1;
+                    if (offp[mid] <= row) lo = mid;
+                    else hi = mid;
+                }
+                if (row >= offp[lo] && row < offp[lo + 1]) {
+                    const int a_row = sorted_a ? row : (stv / (int)top_k);
+                    if (a_row >= 0 && a_row < (int)AR) {
+                        const uint16_t* ar = ap + (int64_t)a_row * a_ld;
+                        const uint16_t* wr = wp + (int64_t)lo * w_es + (int64_t)n * w_rs;
+                        for (int k = lane; k < (int)K; k += kSg) acc += bf2f(ar[k]) * bf2f(wr[k]);
                     }
                 }
-                smem[lid] = acc;
-                sycl::group_barrier(it.get_group());
-                if (lane == 0 && idx < total_out) {
-                    float sum = 0.0f;
-                    if (valid) {
-                        const int base = r_in_wg * kGrp;
-                        for (int i = 0; i < kGrp; ++i) sum += smem[base + i];
-                    }
-                    yp[(int64_t)row * y_ld + n] = f2bf(sum);
-                }
-            });
+            }
+            const float sum = sycl::reduce_over_group(sg, acc, sycl::plus<float>());
+            if (lane == 0) yp[(int64_t)row * y_ld + n] = f2bf(sum);
         });
         return RAD_OK;
     } catch (...) {
@@ -881,6 +1186,9 @@ extern "C" int xpu_rad_moe_gemm_q_i8(const RadArgs* a, RadStream s)    { return 
 extern "C" int xpu_rad_moe_gemm_q_fp8(const RadArgs* a, RadStream s)   { return launch_moe_gemm_q<XMQ_FP8>(a, s); }
 extern "C" int xpu_rad_moe_gemm_q_mxfp4(const RadArgs* a, RadStream s) { return launch_moe_gemm_q<XMQ_MXFP4>(a, s); }
 
+/* Parallel GPU MoE stable counting-sort scatter (adapted from vllm-xpu-kernels
+ * csrc/moe/remap_hidden_states.cpp: parallel SLM histogram + exclusive_scan_over_group +
+ * parallel stable slot ranking — replaces previous serial single_task!). */
 extern "C" int xpu_rad_moe_scatter(const RadArgs* a, RadStream stream) {
     auto* q = stream_queue(stream);
     if (!q || !a || a->n_t < 4) return RAD_E_INVAL;
@@ -893,39 +1201,116 @@ extern "C" int xpu_rad_moe_scatter(const RadArgs* a, RadStream stream) {
     const int64_t total = M * top_k;
     if (M <= 0 || n_expert <= 0 || n_expert > 512 || top_k <= 0) return RAD_E_SHAPE;
 
+    const char* prot_s = gets(a, "protect");
+    const int32_t* place_dev = nullptr;
+    if (prot_s && *prot_s) {
+        std::vector<int32_t> place_h;
+        if (!parse_protect_places(prot_s, n_expert, place_h)) return RAD_E_SHAPE;
+        int32_t* pb = moe_scratch().ensure_place(*q, (size_t)n_expert);
+        if (!pb) return RAD_E_NOMEM;
+        q->memcpy(pb, place_h.data(), (size_t)n_expert * sizeof(int32_t));
+        place_dev = pb;
+    }
+
     const auto* eidp = reinterpret_cast<const int32_t*>(EID->data);
     auto* stp = reinterpret_cast<int32_t*>(ST->data);
     auto* offp = reinterpret_cast<int32_t*>(OFF->data);
     auto* cntp = reinterpret_cast<int32_t*>(CNT->data);
+    const int ne = (int)n_expert;
+    const int tot = (int)total;
+    const int ebase = (int)expert_base;
     try {
-        q->single_task([=]() {
-            int32_t counts[512];
-            int32_t curs[512];
-            for (int e = 0; e < (int)n_expert; ++e) counts[e] = 0;
-            for (int64_t idx = 0; idx < total; ++idx) {
-                const int32_t e = eidp[idx] - (int32_t)expert_base;
-                if (e >= 0 && e < (int32_t)n_expert) ++counts[e];
-            }
-            int32_t acc = 0;
-            for (int e = 0; e < (int)n_expert; ++e) {
-                offp[e] = acc;
-                curs[e] = acc;
-                cntp[e] = counts[e];
-                acc += counts[e];
-            }
-            offp[n_expert] = acc;
-            for (int64_t idx = 0; idx < total; ++idx) {
-                const int32_t e = eidp[idx] - (int32_t)expert_base;
-                if (e >= 0 && e < (int32_t)n_expert) stp[curs[e]++] = (int32_t)idx;
-            }
-            for (int64_t i = acc; i < total; ++i) stp[i] = -1;
+        /* Phase 1: Single work-group parallel SLM histogram + exclusive_scan_over_group. */
+        constexpr int kWg = 256;
+        q->submit([&](sycl::handler& h) {
+            sycl::local_accessor<int32_t, 1> sCnt(sycl::range<1>(512), h);
+            h.parallel_for(sycl::nd_range<1>(kWg, kWg), [=](sycl::nd_item<1> it) {
+                const int tid = (int)it.get_local_linear_id();
+                for (int e = tid; e < ne; e += kWg) sCnt[e] = 0;
+                sycl::group_barrier(it.get_group());
+
+                for (int i = tid; i < tot; i += kWg) {
+                    const int raw = eidp[i] - ebase;
+                    if (raw >= 0 && raw < ne) {
+                        const int e = place_dev ? place_dev[raw] : raw;
+                        sycl::atomic_ref<int32_t, sycl::memory_order::relaxed,
+                                         sycl::memory_scope::work_group,
+                                         sycl::access::address_space::local_space>(sCnt[e])
+                            .fetch_add(1);
+                    }
+                }
+                sycl::group_barrier(it.get_group());
+
+                /* Parallel prefix scan over sCnt[0..ne) (vllm expert_prefix_scan). */
+                const int per = (ne + kWg - 1) / kWg;
+                const int b0 = sycl::min(ne, tid * per);
+                const int b1 = sycl::min(ne, b0 + per);
+                int32_t chunk_sum = 0;
+                for (int e = b0; e < b1; ++e) {
+                    const int32_t c = sCnt[e];
+                    cntp[e] = c;
+                    chunk_sum += c;
+                }
+                int32_t run = sycl::exclusive_scan_over_group(
+                    it.get_group(), chunk_sum, sycl::plus<int32_t>());
+                for (int e = b0; e < b1; ++e) {
+                    const int32_t c = sCnt[e];
+                    offp[e] = run;
+                    run += c;
+                }
+                if (tid == kWg - 1) offp[ne] = run;
+            });
         });
+
+        /* Phase 2: Parallel stable slot scatter — each work-group handles a block of experts or
+         * each slot computes its exact stable rank when total <= 1024 (vllm LocalCount). */
+        if (tot <= 1024) {
+            const size_t global = (size_t)((tot + kWg - 1) / kWg) * kWg;
+            sycl_submit_1d(*q, global, kWg, [=](sycl::nd_item<1> it) {
+                const int p = (int)it.get_global_linear_id();
+                if (p >= tot) return;
+                const int valid_total = offp[ne];
+                if (p >= valid_total) stp[p] = -1;
+                const int raw = eidp[p] - ebase;
+                if (raw < 0 || raw >= ne) return;
+                const int e = place_dev ? place_dev[raw] : raw;
+                int rank = 0;
+                for (int i = 0; i < p; ++i) {
+                    const int ri = eidp[i] - ebase;
+                    if (ri == raw) ++rank;
+                }
+                stp[offp[e] + rank] = p;
+            });
+        } else {
+            /* Large batch: 1 thread per expert scans its own slots stably in parallel! */
+            const size_t global = (size_t)((ne + 63) / 64) * 64;
+            sycl_submit_1d(*q, global, 64, [=](sycl::nd_item<1> it) {
+                const int e = (int)it.get_global_linear_id();
+                if (e == 0) {
+                    for (int i = offp[ne]; i < tot; ++i) stp[i] = -1;
+                }
+                if (e >= ne) return;
+                int cur = offp[e];
+                const int end = offp[e + 1];
+                if (cur >= end) return;
+                for (int i = 0; i < tot && cur < end; ++i) {
+                    const int raw = eidp[i] - ebase;
+                    if (raw >= 0 && raw < ne) {
+                        const int pe = place_dev ? place_dev[raw] : raw;
+                        if (pe == e) stp[cur++] = i;
+                    }
+                }
+            });
+        }
         return RAD_OK;
     } catch (...) {
         return RAD_E_DEVICE;
     }
 }
 
+/* SIMD16 vectorized MoE Gather (adapted from vllm-xpu-kernels csrc/moe/moe_gather.cpp):
+ *  Phase 1: O(total) parallel inverse map inv_map[sorted_tok[r]] = r (eliminates old O(M^2*n) scan!)
+ *  Phase 2: 16-byte vectorized vec_n_t<uint16_t, 8> SIMD16 gather with branchless all_valid loop! */
 extern "C" int xpu_rad_moe_gather(const RadArgs* a, RadStream stream) {
     auto* q = stream_queue(stream);
     if (!q || !a || a->n_t < 6) return RAD_E_INVAL;
@@ -941,7 +1326,8 @@ extern "C" int xpu_rad_moe_gather(const RadArgs* a, RadStream stream) {
     const int64_t ye_ld = rows_pitch(YE, n, &Mye);
     const int64_t sh_ld = SH ? rows_pitch(SH, n, &Msh) : 0;
     const int64_t total = M * top_k;
-    if (n <= 0 || top_k <= 0 || y_ld < 0 || ye_ld < 0 || sh_ld < 0 || M <= 0 || Mye < total)
+    if (n <= 0 || top_k <= 0 || top_k > 64 || y_ld < 0 || ye_ld < 0 || sh_ld < 0 ||
+        M <= 0 || Mye < total)
         return RAD_E_STRIDE;
 
     const bool ew_f32 = (EW->dtype == RAD_F32);
@@ -952,17 +1338,160 @@ extern "C" int xpu_rad_moe_gather(const RadArgs* a, RadStream stream) {
     const auto* shp = SH ? reinterpret_cast<const uint16_t*>(SH->data) : nullptr;
     const void* sgp = SG ? SG->data : nullptr;
     auto* yp = reinterpret_cast<uint16_t*>(Y->data);
+    const int tot = (int)total;
+    const int tk = (int)top_k;
     try {
-        q->parallel_for(sycl::range<2>((size_t)M, (size_t)n), [=](sycl::id<2> id) {
-            const int m = (int)id[0], c = (int)id[1];
-            /* Sum in ascending slot order [0..top_k-1] for bit-exact reproducibility. */
-            float sum = 0.0f;
-            for (int slot = 0; slot < (int)top_k; ++slot) {
-                const int target = m * (int)top_k + slot;
-                int row = -1;
-                for (int r = 0; r < (int)total; ++r) {
-                    if (stp[r] == target) { row = r; break; }
+        const bool can_vec8 = (n % 8 == 0) && (y_ld % 8 == 0) && (ye_ld % 8 == 0) &&
+                              (!shp || (sh_ld % 8 == 0 && is_aligned16(shp))) &&
+                              is_aligned16(yep) && is_aligned16(yp);
+
+        /* Fast single-launch path for decode / small batches (tot <= 64): eliminates 2x inv_map
+         * launch floors (~20 us) by resolving rows[k] directly in registers in 1 kernel! */
+        if (can_vec8 && tot <= 64) {
+            const int nv = (int)(n / 8);
+            const int64_t yv_ld = y_ld / 8, yev_ld = ye_ld / 8, shv_ld = sh_ld / 8;
+            const auto* yev = reinterpret_cast<const vec_n_t<uint16_t, 8>*>(yep);
+            const auto* shv = shp ? reinterpret_cast<const vec_n_t<uint16_t, 8>*>(shp) : nullptr;
+            auto* yv = reinterpret_cast<vec_n_t<uint16_t, 8>*>(yp);
+            const int wg = std::min(dev_caps(*q).max_wg_size, std::max(16, ((nv + 15) / 16) * 16));
+            sycl_submit_1d(*q, (size_t)M * (size_t)wg, (size_t)wg,
+                           [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+                const int m = (int)it.get_group_linear_id();
+                const int tid = (int)it.get_local_linear_id();
+                const int base = m * tk;
+                int rows[64];
+                float ws[64];
+                for (int k = 0; k < tk; ++k) {
+                    rows[k] = -1;
+                    ws[k] = ew_f32 ? reinterpret_cast<const float*>(ewp)[base + k]
+                                   : bf2f(reinterpret_cast<const uint16_t*>(ewp)[base + k]);
                 }
+                for (int r = 0; r < tot; ++r) {
+                    const int s = stp[r];
+                    if (s >= base && s < base + tk) rows[s - base] = r;
+                }
+                bool all_valid = true;
+                for (int k = 0; k < tk; ++k) all_valid &= (rows[k] >= 0);
+                const float sg_scale = (shv && sgp)
+                    ? act_sigmoid(sg_f32 ? reinterpret_cast<const float*>(sgp)[m]
+                                         : bf2f(reinterpret_cast<const uint16_t*>(sgp)[m]))
+                    : 1.0f;
+
+                for (int c = tid; c < nv; c += wg) {
+                    float acc[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+                    if (all_valid) {
+                        for (int k = 0; k < tk; ++k) {
+                            const vec_n_t<uint16_t, 8> v = yev[(int64_t)rows[k] * yev_ld + c];
+                            const float w = ws[k];
+#pragma unroll
+                            for (int j = 0; j < 8; ++j) acc[j] += bf2f(v.val[j]) * w;
+                        }
+                    } else {
+                        for (int k = 0; k < tk; ++k) {
+                            if (rows[k] < 0) continue;
+                            const vec_n_t<uint16_t, 8> v = yev[(int64_t)rows[k] * yev_ld + c];
+                            const float w = ws[k];
+#pragma unroll
+                            for (int j = 0; j < 8; ++j) acc[j] += bf2f(v.val[j]) * w;
+                        }
+                    }
+                    if (shv) {
+                        const vec_n_t<uint16_t, 8> sv = shv[(int64_t)m * shv_ld + c];
+#pragma unroll
+                        for (int j = 0; j < 8; ++j) acc[j] += bf2f(sv.val[j]) * sg_scale;
+                    }
+                    vec_n_t<uint16_t, 8> out;
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) out.val[j] = f2bf(acc[j]);
+                    yv[(int64_t)m * yv_ld + c] = out;
+                }
+            });
+            return RAD_OK;
+        }
+
+        int32_t* inv_map = moe_scratch().ensure_inv(*q, (size_t)total);
+        if (!inv_map) return RAD_E_NOMEM;
+
+        /* Phase 1: Initialize inv_map to -1 and invert sorted_tok in O(total). */
+        constexpr size_t kInitWg = 256;
+        const size_t init_g = (size_t)((tot + (int)kInitWg - 1) / (int)kInitWg) * kInitWg;
+        sycl_submit_1d(*q, init_g, kInitWg, [=](sycl::nd_item<1> it) {
+            const int r = (int)it.get_global_linear_id();
+            if (r < tot) inv_map[r] = -1;
+        });
+        sycl_submit_1d(*q, init_g, kInitWg, [=](sycl::nd_item<1> it) {
+            const int r = (int)it.get_global_linear_id();
+            if (r < tot) {
+                const int slot = stp[r];
+                if (slot >= 0 && slot < tot) inv_map[slot] = r;
+            }
+        });
+
+        /* Phase 2: Vectorized 16B SIMD16 MoeGather (vllm-xpu-kernels moe_gather.cpp). */
+        if (can_vec8) {
+            const int nv = (int)(n / 8);
+            const int64_t yv_ld = y_ld / 8, yev_ld = ye_ld / 8, shv_ld = sh_ld / 8;
+            const auto* yev = reinterpret_cast<const vec_n_t<uint16_t, 8>*>(yep);
+            const auto* shv = shp ? reinterpret_cast<const vec_n_t<uint16_t, 8>*>(shp) : nullptr;
+            auto* yv = reinterpret_cast<vec_n_t<uint16_t, 8>*>(yp);
+            const int wg = std::min(dev_caps(*q).max_wg_size, std::max(16, ((nv + 15) / 16) * 16));
+            sycl_submit_1d(*q, (size_t)M * (size_t)wg, (size_t)wg,
+                           [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+                const int m = (int)it.get_group_linear_id();
+                const int tid = (int)it.get_local_linear_id();
+                int rows[64];
+                float ws[64];
+                bool all_valid = true;
+                for (int k = 0; k < tk; ++k) {
+                    const int slot = m * tk + k;
+                    rows[k] = inv_map[slot];
+                    ws[k] = ew_f32 ? reinterpret_cast<const float*>(ewp)[slot]
+                                   : bf2f(reinterpret_cast<const uint16_t*>(ewp)[slot]);
+                    all_valid &= (rows[k] >= 0);
+                }
+                const float sg_scale = (shv && sgp)
+                    ? act_sigmoid(sg_f32 ? reinterpret_cast<const float*>(sgp)[m]
+                                         : bf2f(reinterpret_cast<const uint16_t*>(sgp)[m]))
+                    : 1.0f;
+
+                for (int c = tid; c < nv; c += wg) {
+                    float acc[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+                    if (all_valid) {
+                        for (int k = 0; k < tk; ++k) {
+                            const vec_n_t<uint16_t, 8> v = yev[(int64_t)rows[k] * yev_ld + c];
+                            const float w = ws[k];
+#pragma unroll
+                            for (int j = 0; j < 8; ++j) acc[j] += bf2f(v.val[j]) * w;
+                        }
+                    } else {
+                        for (int k = 0; k < tk; ++k) {
+                            if (rows[k] < 0) continue;
+                            const vec_n_t<uint16_t, 8> v = yev[(int64_t)rows[k] * yev_ld + c];
+                            const float w = ws[k];
+#pragma unroll
+                            for (int j = 0; j < 8; ++j) acc[j] += bf2f(v.val[j]) * w;
+                        }
+                    }
+                    if (shv) {
+                        const vec_n_t<uint16_t, 8> sv = shv[(int64_t)m * shv_ld + c];
+#pragma unroll
+                        for (int j = 0; j < 8; ++j) acc[j] += bf2f(sv.val[j]) * sg_scale;
+                    }
+                    vec_n_t<uint16_t, 8> out;
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) out.val[j] = f2bf(acc[j]);
+                    yv[(int64_t)m * yv_ld + c] = out;
+                }
+            });
+            return RAD_OK;
+        }
+
+        sycl_submit(*q, sycl::range<2>((size_t)M, (size_t)n), [=](sycl::id<2> id) {
+            const int m = (int)id[0], c = (int)id[1];
+            float sum = 0.0f;
+            for (int slot = 0; slot < tk; ++slot) {
+                const int target = m * tk + slot;
+                const int row = inv_map[target];
                 if (row >= 0) {
                     const float w = ew_f32 ? reinterpret_cast<const float*>(ewp)[target]
                                            : bf2f(reinterpret_cast<const uint16_t*>(ewp)[target]);
@@ -986,7 +1515,195 @@ extern "C" int xpu_rad_moe_gather(const RadArgs* a, RadStream stream) {
     }
 }
 
-/* ================================================================== GDN (kkt_solve, chunk_scan, recurrent) */
+/* ================================================================== GDN (conv_update, gated_rmsnorm,
+ * kkt_solve, chunk_scan, recurrent_update) */
+
+/* gdn_conv_update: rolling-window causal depthwise conv1d + SiLU (adapted from vllm-xpu-kernels
+ * csrc/xpu/gdn_attn/causal_conv1d.hpp, matching ref_gdn_conv_update speculative rollback contract). */
+extern "C" int xpu_rad_gdn_conv_update(const RadArgs* a, RadStream stream) {
+    auto* q = stream_queue(stream);
+    if (!q || !a || !a->t || a->n_t < 10) return RAD_E_INVAL;
+    const RadTensor *X = opt(a, 0), *W = opt(a, 1), *B = opt(a, 2), *CS = opt(a, 3),
+                    *SI = opt(a, 4), *NA = opt(a, 5), *CU = opt(a, 6),
+                    *Q = opt(a, 7), *K = opt(a, 8), *V = opt(a, 9);
+    if (!X || !W || !CS || !CU || !Q || !K || !V) return RAD_E_INVAL;
+    if (CU->dtype != RAD_I32) return RAD_E_DTYPE;
+
+    const int64_t head_k = geti_or(a, "head_k", 0);
+    const int64_t head_v = geti_or(a, "head_v", 0);
+    const int64_t width = geti_or(a, "conv_width", 0);
+    if (head_k <= 0 || head_v <= 0 || width <= 0 || width - 1 > kConvHistMax) return RAD_E_SHAPE;
+
+    const int64_t N = numel(CU) - 1;
+    if (N <= 0) return RAD_E_SHAPE;
+    const int64_t T = Q->rank >= 3 ? Q->shape[0] : (numel(Q) / (head_k * (Q->rank >= 2 ? Q->shape[1] : 1)));
+    if (T <= 0) return RAD_E_SHAPE;
+    const int64_t Hg = numel(Q) / (T * head_k);
+    const int64_t Hv = numel(V) / (T * head_v);
+    if (Hg <= 0 || Hv <= 0 || (Hv % Hg) != 0) return RAD_E_SHAPE;
+    const int64_t conv_dim = 2 * Hg * head_k + Hv * head_v;
+    if (numel(W) < conv_dim * width) return RAD_E_SHAPE;
+
+    const int64_t x_s0 = X->rank >= 2 ? X->stride[X->rank - 2] : conv_dim;
+    const int64_t x_s1 = X->stride[X->rank - 1];
+    const int64_t w_s0 = W->rank >= 2 ? W->stride[W->rank - 2] : width;
+    const int64_t w_s1 = W->stride[W->rank - 1];
+    const int64_t b_s  = B ? B->stride[B->rank - 1] : 1;
+    const int64_t state_len = CS->rank >= 3 ? CS->shape[CS->rank - 1] : (width > 1 ? width - 1 : 1);
+    const int64_t cs_s0 = CS->rank >= 3 ? CS->stride[CS->rank - 3] : (conv_dim * state_len);
+    const int64_t cs_s1 = CS->rank >= 3 ? CS->stride[CS->rank - 2] : state_len;
+    const int64_t cs_s2 = CS->rank >= 3 ? CS->stride[CS->rank - 1] : 1;
+    const int64_t q_s0 = Q->rank >= 3 ? Q->stride[Q->rank - 3] : (Hg * head_k);
+    const int64_t q_s1 = Q->rank >= 3 ? Q->stride[Q->rank - 2] : head_k;
+    const int64_t q_s2 = Q->stride[Q->rank - 1];
+    const int64_t k_s0 = K->rank >= 3 ? K->stride[K->rank - 3] : (Hg * head_k);
+    const int64_t k_s1 = K->rank >= 3 ? K->stride[K->rank - 2] : head_k;
+    const int64_t k_s2 = K->stride[K->rank - 1];
+    const int64_t v_s0 = V->rank >= 3 ? V->stride[V->rank - 3] : (Hv * head_v);
+    const int64_t v_s1 = V->rank >= 3 ? V->stride[V->rank - 2] : head_v;
+    const int64_t v_s2 = V->stride[V->rank - 1];
+
+    const uint32_t xdt = X->dtype, wdt = W->dtype, bdt = B ? B->dtype : RAD_F32;
+    const uint32_t csdt = CS->dtype, qdt = Q->dtype, kdt = K->dtype, vdt = V->dtype;
+    const void *xp = X->data, *wp = W->data, *bp = B ? B->data : nullptr;
+    void *csp = CS->data, *qp = Q->data, *kp = K->data, *vp = V->data;
+    const auto* sip = SI ? reinterpret_cast<const int32_t*>(SI->data) : nullptr;
+    const auto* nap = NA ? reinterpret_cast<const int32_t*>(NA->data) : nullptr;
+    const auto* cup = reinterpret_cast<const int32_t*>(CU->data);
+
+    const int64_t total_nc = N * conv_dim;
+    constexpr size_t kWg = 256;
+    const size_t global = (size_t)((total_nc + (int64_t)kWg - 1) / (int64_t)kWg) * kWg;
+    try {
+        sycl_submit_1d(*q, global, kWg, [=](sycl::nd_item<1> it) {
+            const int64_t nc = (int64_t)it.get_global_linear_id();
+            if (nc >= total_nc) return;
+            const int64_t n = nc / conv_dim;
+            const int64_t c = nc - n * conv_dim;
+            const int64_t bos = cup[n];
+            const int64_t slen = cup[n + 1] - bos;
+            if (slen <= 0) return;
+            const int64_t slot = sip ? (int64_t)sip[n] : n;
+            if (slot < 0) return;
+            const int64_t off = nap ? ((int64_t)nap[n] - 1) : 0;
+            if (off < 0) return;
+
+            float hist[kConvHistMax];
+            float wt[kConvHistMax + 1];
+            for (int64_t i = 0; i < width - 1; ++i)
+                hist[i] = ld_any(csp, slot * cs_s0 + c * cs_s1 + (off + i) * cs_s2, csdt);
+            for (int64_t j = 0; j < width; ++j)
+                wt[j] = ld_any(wp, c * w_s0 + j * w_s1, wdt);
+            const float bs = bp ? ld_any(bp, c * b_s, bdt) : 0.0f;
+
+            const int64_t q_end = Hg * head_k;
+            const int64_t k_end = 2 * q_end;
+            for (int64_t t = 0; t < slen; ++t) {
+                float acc = bs;
+                for (int64_t j = 0; j < width; ++j) {
+                    const int64_t src = t - (width - 1) + j;
+                    const float val = (src >= 0) ? ld_any(xp, (bos + src) * x_s0 + c * x_s1, xdt)
+                                                 : hist[src + width - 1];
+                    acc += val * wt[j];
+                }
+                const float outv = act_silu(acc);
+                if (c < q_end) {
+                    const int64_t oh = c / head_k, od = c - oh * head_k;
+                    st_any(qp, (bos + t) * q_s0 + oh * q_s1 + od * q_s2, outv, qdt);
+                } else if (c < k_end) {
+                    const int64_t cc = c - q_end;
+                    const int64_t oh = cc / head_k, od = cc - oh * head_k;
+                    st_any(kp, (bos + t) * k_s0 + oh * k_s1 + od * k_s2, outv, kdt);
+                } else {
+                    const int64_t cc = c - k_end;
+                    const int64_t oh = cc / head_v, od = cc - oh * head_v;
+                    st_any(vp, (bos + t) * v_s0 + oh * v_s1 + od * v_s2, outv, vdt);
+                }
+            }
+            if (width > 1) {
+                for (int64_t i = 0; i + 1 < width - 1; ++i)
+                    st_any(csp, slot * cs_s0 + c * cs_s1 + i * cs_s2, hist[i + 1], csdt);
+                for (int64_t t = 0; t < slen; ++t)
+                    st_any(csp, slot * cs_s0 + c * cs_s1 + (t + width - 2) * cs_s2,
+                           ld_any(xp, (bos + t) * x_s0 + c * x_s1, xdt), csdt);
+            }
+        });
+        return RAD_OK;
+    } catch (...) {
+        return RAD_E_DEVICE;
+    }
+}
+
+/* gdn_gated_rmsnorm: o = x * rsqrt(mean(x^2) + eps) * w * act(z) with hardware sub-group reduction. */
+extern "C" int xpu_rad_gdn_gated_rmsnorm(const RadArgs* a, RadStream stream) {
+    auto* q = stream_queue(stream);
+    if (!q || !a || a->n_t < 4) return RAD_E_INVAL;
+    const RadTensor *X = opt(a, 0), *Z = opt(a, 1), *W = opt(a, 2), *O = opt(a, 3);
+    if (!X || !Z || !W || !O) return RAD_E_INVAL;
+    const int64_t ch = geti_or(a, "channels", W->rank ? W->shape[W->rank - 1] : 0);
+    const float eps = (float)getf_or(a, "eps", 1e-6);
+    const char* acts = gets(a, "act");
+    int act_id = 0;
+    if (acts && *acts) {
+        if (std::strcmp(acts, "silu") == 0) act_id = 0;
+        else if (std::strcmp(acts, "sigmoid") == 0) act_id = 1;
+        else return RAD_E_INVAL;
+    }
+    if (ch <= 0) return RAD_E_SHAPE;
+    const int64_t rows = numel(X) / ch;
+    if (rows <= 0 || numel(O) < rows * ch || numel(Z) < rows * ch || numel(W) < ch)
+        return RAD_E_SHAPE;
+
+    /* Handle rank-2 column-sliced Z views [tokens, heads*ch] cleanly (matches ref_gdn_gated_rmsnorm). */
+    int64_t x_rs = ch, z_rs = ch, z_hs = ch, z_heads = 1, o_rs = ch;
+    if (X->rank >= 2 && X->shape[X->rank - 1] == ch) x_rs = X->stride[X->rank - 2];
+    if (O->rank >= 2 && O->shape[O->rank - 1] == ch) o_rs = O->stride[O->rank - 2];
+    if (Z->rank == 2 && Z->shape[1] != ch && (Z->shape[1] % ch) == 0) {
+        z_heads = Z->shape[1] / ch;
+        z_rs = Z->stride[0];
+        z_hs = ch * Z->stride[1];
+    } else if (Z->rank >= 2 && Z->shape[Z->rank - 1] == ch) {
+        z_heads = 1;
+        z_rs = Z->stride[Z->rank - 2];
+        z_hs = 0;
+    }
+    const int64_t xs = X->stride[X->rank - 1];
+    const int64_t zs = Z->stride[Z->rank - 1];
+    const int64_t ws = W->stride[W->rank - 1];
+    const int64_t os = O->stride[O->rank - 1];
+    const uint32_t xdt = X->dtype, zdt = Z->dtype, wdt = W->dtype, odt = O->dtype;
+    const void *xp = X->data, *zp = Z->data, *wp = W->data;
+    void* op = O->data;
+
+    constexpr int kWg = 64;
+    try {
+        sycl_submit_1d(*q, (size_t)rows * kWg, kWg, [=](sycl::nd_item<1> it) {
+            const int64_t r = (int64_t)it.get_group_linear_id();
+            const int tid = (int)it.get_local_linear_id();
+            const int64_t xb = r * x_rs;
+            const int64_t ob = r * o_rs;
+            const int64_t zb = (z_heads > 1) ? ((r / z_heads) * z_rs + (r % z_heads) * z_hs) : (r * z_rs);
+            float ss = 0.0f;
+            for (int64_t i = tid; i < ch; i += kWg) {
+                const float u = ld_any(xp, xb + i * xs, xdt);
+                ss += u * u;
+            }
+            ss = sycl::reduce_over_group(it.get_group(), ss, sycl::plus<float>());
+            const float sc = sycl::rsqrt(ss / (float)ch + eps);
+            for (int64_t i = tid; i < ch; i += kWg) {
+                const float xv = ld_any(xp, xb + i * xs, xdt);
+                const float zv = ld_any(zp, zb + i * zs, zdt);
+                const float wv = ld_any(wp, i * ws, wdt);
+                const float av = act_id ? act_sigmoid(zv) : act_silu(zv);
+                st_any(op, ob + i * os, xv * sc * wv * av, odt);
+            }
+        });
+        return RAD_OK;
+    } catch (...) {
+        return RAD_E_DEVICE;
+    }
+}
+
 extern "C" int xpu_rad_gdn_kkt_solve(const RadArgs* a, RadStream stream) {
     auto* q = stream_queue(stream);
     if (!q || !a || !a->t || a->n_t < 5) return RAD_E_INVAL;
@@ -1237,6 +1954,8 @@ extern "C" int xpu_rad_gdn_chunk_scan(const RadArgs* a, RadStream stream) {
                                     N, (int)Hv, (int)Hg, scale, st_slot, st_head);
 }
 
+/* Optimized GDN recurrent_update: replaces all 4 manual 7-barrier SLM reduction loops with
+ * hardware sycl::reduce_over_group (saves 28 work-group barriers per token step!). */
 template <int SDT>
 static int launch_gdn_recurrent(
     sycl::queue& q, const uint16_t* Q, int64_t q_hs, int64_t q_ts,
@@ -1258,8 +1977,6 @@ static int launch_gdn_recurrent(
         q.submit([&](sycl::handler& h) {
             sycl::local_accessor<float, 1> sQ(sycl::range<1>(kGdnK), h);
             sycl::local_accessor<float, 1> sK(sycl::range<1>(kGdnK), h);
-            sycl::local_accessor<float, 1> sO(sycl::range<1>(kGdnV), h);
-            sycl::local_accessor<float, 1> sRed(sycl::range<1>(kWg), h);
             h.parallel_for(sycl::nd_range<1>(nwg * kWg, kWg), [=](sycl::nd_item<1> it) {
                 const int bidx = (int)it.get_group_linear_id();
                 const int tid = (int)it.get_local_linear_id();
@@ -1267,6 +1984,7 @@ static int launch_gdn_recurrent(
                 const int hh = bidx - s * Hv;
                 if (s >= N) return;
                 const int hk = hh / (Hv / Hg);
+                const auto grp = it.get_group();
 
                 const int t0 = cu[s], t1 = cu[s + 1];
                 const int qlen = t1 - t0;
@@ -1311,16 +2029,16 @@ static int launch_gdn_recurrent(
                         const float au = bt * (ve - sk2);
                         for (int k = 0; k < kGdnK; ++k) H[k] += au * gdn_ld_st<SDT>(S, f + (int64_t)agi * kGdnK + k);
                     }
-                    sycl::group_barrier(it.get_group());
+                    sycl::group_barrier(grp);
                     const int64_t ap = (int64_t)acol[2] * st_slot + (int64_t)hh * st_head + (int64_t)tid * kGdnK;
                     for (int k = 0; k < kGdnK; ++k) gdn_st_st<SDT>(S, ap + k, H[k]);
-                    sycl::group_barrier(it.get_group());
+                    sycl::group_barrier(grp);
                     if (tid == 0) {
                         for (int c = 0; c < 3; ++c)
                             gdn_st_st<SDT>(S, (int64_t)acol[c + 3] * st_slot + (int64_t)hh * st_head + kRecMark,
                                            (float)(c + 1));
                     }
-                    sycl::group_barrier(it.get_group());
+                    sycl::group_barrier(grp);
                 }
 
                 const bool dup_f = anchor && (acol[3] != acol[4] || acol[5] != acol[4]);
@@ -1332,24 +2050,11 @@ static int launch_gdn_recurrent(
                     const int step = t - t0;
                     const float qraw = bf2f(Q[(int64_t)t * q_ts + (int64_t)hk * q_hs + tid]);
                     const float kraw = bf2f(K[(int64_t)t * k_ts + (int64_t)hk * k_hs + tid]);
-                    sRed[tid] = qraw * qraw;
-                    sycl::group_barrier(it.get_group());
-                    for (int st = kWg >> 1; st > 0; st >>= 1) {
-                        if (tid < st) sRed[tid] += sRed[tid + st];
-                        sycl::group_barrier(it.get_group());
-                    }
-                    const float qinv = sycl::rsqrt(sRed[0] + l2eps) * scale;
-                    sycl::group_barrier(it.get_group());
-                    sRed[tid] = kraw * kraw;
-                    sycl::group_barrier(it.get_group());
-                    for (int st = kWg >> 1; st > 0; st >>= 1) {
-                        if (tid < st) sRed[tid] += sRed[tid + st];
-                        sycl::group_barrier(it.get_group());
-                    }
-                    const float kinv = sycl::rsqrt(sRed[0] + l2eps);
-                    sQ[tid] = qraw * qinv;
-                    sK[tid] = kraw * kinv;
-                    sycl::group_barrier(it.get_group());
+                    const float qss = sycl::reduce_over_group(grp, qraw * qraw, sycl::plus<float>());
+                    const float kss = sycl::reduce_over_group(grp, kraw * kraw, sycl::plus<float>());
+                    sQ[tid] = qraw * (sycl::rsqrt(qss + l2eps) * scale);
+                    sK[tid] = kraw * sycl::rsqrt(kss + l2eps);
+                    sycl::group_barrier(grp);
 
                     const float av = gdn_ld_f_or_bf(A, (int64_t)t * a_p + hh, (dt_flags >> 0) & 1);
                     const float bv = gdn_ld_f_or_bf(B, (int64_t)t * b_p + hh, (dt_flags >> 5) & 1);
@@ -1387,13 +2092,8 @@ static int launch_gdn_recurrent(
                         ov += H[k] * sQ[k];
                     }
 
-                    sRed[tid] = ov * ov;
-                    sycl::group_barrier(it.get_group());
-                    for (int st = kWg >> 1; st > 0; st >>= 1) {
-                        if (tid < st) sRed[tid] += sRed[tid + st];
-                        sycl::group_barrier(it.get_group());
-                    }
-                    const float oinv = sycl::rsqrt(sRed[0] * (1.0f / 128.0f) + neps);
+                    const float oss = sycl::reduce_over_group(grp, ov * ov, sycl::plus<float>());
+                    const float oinv = sycl::rsqrt(oss * (1.0f / 128.0f) + neps);
                     float r = ov * oinv;
                     if (NW) r *= gdn_ld_f_or_bf(NW, (int64_t)tid * nw_s, (dt_flags >> 2) & 1);
                     if (Z) {
@@ -1403,20 +2103,14 @@ static int launch_gdn_recurrent(
                     }
                     const uint16_t ob = f2bf(r);
                     O[(int64_t)t * o_ts + (int64_t)hh * o_hs + tid] = ob;
-                    sO[tid] = bf2f(ob);
-                    sycl::group_barrier(it.get_group());
+                    const float of = bf2f(ob);
 
                     if (OQ && OS) {
-                        sRed[tid] = sycl::fabs(sO[tid]);
-                        sycl::group_barrier(it.get_group());
-                        for (int st = kWg >> 1; st > 0; st >>= 1) {
-                            if (tid < st && sRed[tid + st] > sRed[tid]) sRed[tid] = sRed[tid + st];
-                            sycl::group_barrier(it.get_group());
-                        }
-                        const float sc = sRed[0] > 0.0f ? (sRed[0] * (1.0f / 448.0f)) : 1.0f;
+                        const float amax = sycl::reduce_over_group(grp, sycl::fabs(of), sycl::maximum<float>());
+                        const float sc = amax > 0.0f ? (amax * (1.0f / 448.0f)) : 1.0f;
                         if (tid == 0) OS[(int64_t)t * os_ld + hh] = sc;
                         OQ[(int64_t)t * oq_ld + (int64_t)hh * kGdnV + tid] =
-                            f_to_e4m3(sycl::fmin(sycl::fmax(sO[tid] / sc, -448.0f), 448.0f));
+                            f_to_e4m3(sycl::fmin(sycl::fmax(of / sc, -448.0f), 448.0f));
                     }
 
                     if (!anchor) {
@@ -1427,7 +2121,7 @@ static int launch_gdn_recurrent(
                             for (int k = 0; k < kGdnK; ++k) gdn_st_st<SDT>(S, dst_off + k, H[k]);
                         }
                     }
-                    sycl::group_barrier(it.get_group());
+                    sycl::group_barrier(grp);
                 }
             });
         });

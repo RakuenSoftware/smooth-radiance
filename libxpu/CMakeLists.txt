@@ -38,6 +38,9 @@ set(_xpu_libs "")
 if(RAD_XPU_MKL_FOUND)
   list(APPEND _xpu_libs ${RAD_MKL_SYCL_LIBS})
 endif()
+if(RAD_XPU_ONEDNN_FOUND)
+  list(APPEND _xpu_libs ${RAD_ONEDNN_LIB})
+endif()
 
 rad_add_plugin(libxpu kernels
   SOURCES ${_xpu_host_srcs}
@@ -56,4 +59,8 @@ target_compile_definitions(libxpu PRIVATE
 if(RAD_XPU_MKL_FOUND)
   target_compile_definitions(libxpu PRIVATE XPU_HAVE_ONEMKL=1)
   target_include_directories(libxpu SYSTEM PRIVATE ${RAD_MKL_INCLUDE})
+endif()
+if(RAD_XPU_ONEDNN_FOUND)
+  target_compile_definitions(libxpu PRIVATE XPU_HAVE_ONEDNN=1)
+  target_include_directories(libxpu SYSTEM PRIVATE ${RAD_ONEDNN_INCLUDE})
 endif()

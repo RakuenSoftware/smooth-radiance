@@ -137,4 +137,47 @@ extern "C" int rad_xpu_blit_ranges(void* dst, const void* src, uint64_t prefix,
     }
 }
 
+extern "C" int rad_xpu_gate_wait(volatile uint32_t* flag, void* stream) {
+    auto* q = reinterpret_cast<sycl::queue*>(stream);
+    if (!q || !flag) return -1;
+    uint32_t* p = const_cast<uint32_t*>(flag);
+    try {
+        q->single_task([=]() {
+            sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::system,
+                             sycl::access::address_space::global_space>
+                a(*p);
+            while (a.load(sycl::memory_order::acquire) == 0u) {
+            }
+        });
+        return 0;
+    } catch (...) {
+        return -1;
+    }
+}
+
+extern "C" int rad_xpu_blit_copy(void* dst, const void* src, uint64_t bytes, void* stream) {
+    auto* q = reinterpret_cast<sycl::queue*>(stream);
+    if (!q || !dst || !src) return -1;
+    if (bytes == 0) return 0;
+    try {
+        if (((uintptr_t)dst & 3u) == 0 && ((uintptr_t)src & 3u) == 0 && (bytes & 3u) == 0) {
+            const uint64_t nw = bytes / 4;
+            auto* d4 = reinterpret_cast<uint32_t*>(dst);
+            const auto* s4 = reinterpret_cast<const uint32_t*>(src);
+            q->parallel_for(sycl::range<1>((size_t)nw), [=](sycl::id<1> idx) {
+                d4[idx[0]] = s4[idx[0]];
+            });
+        } else {
+            auto* d1 = reinterpret_cast<uint8_t*>(dst);
+            const auto* s1 = reinterpret_cast<const uint8_t*>(src);
+            q->parallel_for(sycl::range<1>((size_t)bytes), [=](sycl::id<1> idx) {
+                d1[idx[0]] = s1[idx[0]];
+            });
+        }
+        return 0;
+    } catch (...) {
+        return -1;
+    }
+}
+
 #endif /* RAD_HAVE_XPU */

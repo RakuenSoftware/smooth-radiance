@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
-/* libxpu/xpu_ggml.cpp -- All 19 llama.cpp GGUF block formats on Intel XPU SYCL
- * (gemm_nt_ggml, logits_gemm_ggml, moe_gemm_ggml, embed_lookup_ggml).
- * Shares kernelcommon/rad_ggml_decode.h bit-for-bit with AMD HIP, NVIDIA CUDA, and host. */
+/* libxpu/xpu_ggml.cpp -- Subgroup-vectorized GGUF native-block kernels (all 19 llama.cpp
+ * formats: gemm_nt_ggml, logits_gemm_ggml, moe_gemm_ggml, embed_lookup_ggml) on Intel XPU SYCL.
+ * Shares kernelcommon/rad_ggml_decode.h bit-for-bit with AMD HIP, NVIDIA CUDA, and host.
+ * Uses handler-free nd_launch + reqd_sub_group_size(16) hardware reduce_over_group (zero SLM). */
 #include "rad_ggml_decode.h"
 #include "xpu_common.h"
 #include "xpu_plugin.h"
+#include "xpu_vllm_infra.h"
 
 #include <cstdint>
+#include <cstring>
 #include <type_traits>
 
 namespace {
@@ -42,48 +45,38 @@ int dispatch_ggml_type(int ty, Fn&& fn) {
 template <bool OUT_F32, int T>
 int launch_ggml_gemm_t(sycl::queue& q, const uint16_t* A, int64_t lda, const uint8_t* W,
                        int64_t row_bytes, void* Y, int64_t ldc, int M, int N, int K) {
-    constexpr int kGrp = 16;
+    constexpr int kSg = 16;
     constexpr int kOutPerWg = 8;
-    constexpr int kWg = kGrp * kOutPerWg;
+    constexpr int kWg = kSg * kOutPerWg;
     const int n_slabs = K / 32;
     const int64_t total_out = (int64_t)M * N;
     const size_t nwg = (size_t)((total_out + kOutPerWg - 1) / kOutPerWg);
     try {
-        q.submit([&](sycl::handler& h) {
-            sycl::local_accessor<float, 1> smem(sycl::range<1>(kWg), h);
-            h.parallel_for(sycl::nd_range<1>(nwg * kWg, kWg), [=](sycl::nd_item<1> it) {
-                const int wg = (int)it.get_group_linear_id();
-                const int lid = (int)it.get_local_linear_id();
-                const int r_in_wg = lid / kGrp;
-                const int lane = lid - r_in_wg * kGrp;
-                const int64_t idx = (int64_t)wg * kOutPerWg + r_in_wg;
-                float acc = 0.0f;
-                if (idx < total_out) {
-                    const int m = (int)(idx / N);
-                    const int n = (int)(idx - (int64_t)m * N);
-                    const uint16_t* a_row = A + (int64_t)m * lda;
-                    const uint8_t* w_row = W + (int64_t)n * row_bytes;
-                    float w32[32];
-                    for (int s = lane; s < n_slabs; s += kGrp) {
-                        rad_ggml_decode32<T>(w_row, s, w32);
-                        const int k0 = s * 32;
-                        for (int i = 0; i < 32; ++i) acc += bf2f(a_row[k0 + i]) * w32[i];
-                    }
-                }
-                smem[lid] = acc;
-                sycl::group_barrier(it.get_group());
-                if (lane == 0 && idx < total_out) {
-                    float sum = 0.0f;
-                    const int base = r_in_wg * kGrp;
-                    for (int i = 0; i < kGrp; ++i) sum += smem[base + i];
-                    const int m = (int)(idx / N);
-                    const int n = (int)(idx - (int64_t)m * N);
-                    if constexpr (OUT_F32)
-                        reinterpret_cast<float*>(Y)[(int64_t)m * ldc + n] = sum;
-                    else
-                        reinterpret_cast<uint16_t*>(Y)[(int64_t)m * ldc + n] = f2bf(sum);
-                }
-            });
+        sycl_submit_1d(q, nwg * kWg, kWg, [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(kSg)]] {
+            auto sg = it.get_sub_group();
+            const int r_in_wg = (int)sg.get_group_linear_id();
+            const int lane = (int)sg.get_local_linear_id();
+            const int64_t idx = (int64_t)it.get_group_linear_id() * kOutPerWg + r_in_wg;
+            if (idx >= total_out) return;
+            const int m = (int)(idx / N);
+            const int n = (int)(idx - (int64_t)m * N);
+            const uint16_t* a_row = A + (int64_t)m * lda;
+            const uint8_t* w_row = W + (int64_t)n * row_bytes;
+            float acc = 0.0f;
+            float w32[32];
+            for (int s = lane; s < n_slabs; s += kSg) {
+                rad_ggml_decode32<T>(w_row, s, w32);
+                const int k0 = s * 32;
+#pragma unroll 8
+                for (int i = 0; i < 32; ++i) acc += bf2f(a_row[k0 + i]) * w32[i];
+            }
+            const float sum = sycl::reduce_over_group(sg, acc, sycl::plus<float>());
+            if (lane == 0) {
+                if constexpr (OUT_F32)
+                    reinterpret_cast<float*>(Y)[(int64_t)m * ldc + n] = sum;
+                else
+                    reinterpret_cast<uint16_t*>(Y)[(int64_t)m * ldc + n] = f2bf(sum);
+            }
         });
         return RAD_OK;
     } catch (...) {
@@ -107,61 +100,46 @@ int launch_ggml_moe_t(sycl::queue& q, const uint16_t* ap, int64_t a_ld, int64_t 
                       int64_t T_rows, int64_t N, int64_t K, int64_t n_expert, int64_t top_k,
                       int sorted_a) {
     const int n_slabs = (int)(K / 32);
-    constexpr int kGrp = 16;
+    constexpr int kSg = 16;
     constexpr int kOutPerWg = 8;
-    constexpr int kWg = kGrp * kOutPerWg;
+    constexpr int kWg = kSg * kOutPerWg;
     const int64_t total_out = T_rows * N;
     const size_t nwg = (size_t)((total_out + kOutPerWg - 1) / kOutPerWg);
     try {
-        q.submit([&](sycl::handler& h) {
-            sycl::local_accessor<float, 1> smem(sycl::range<1>(kWg), h);
-            h.parallel_for(sycl::nd_range<1>(nwg * kWg, kWg), [=](sycl::nd_item<1> it) {
-                const int wg = (int)it.get_group_linear_id();
-                const int lid = (int)it.get_local_linear_id();
-                const int r_in_wg = lid / kGrp;
-                const int lane = lid - r_in_wg * kGrp;
-                const int64_t idx = (int64_t)wg * kOutPerWg + r_in_wg;
-                float acc = 0.0f;
-                int row = 0, n = 0;
-                bool valid = false;
-                if (idx < total_out) {
-                    row = (int)(idx / N);
-                    n = (int)(idx - (int64_t)row * N);
-                    const int stv = stp[row];
-                    if (stv >= 0) {
-                        int lo = 0, hi = (int)n_expert;
-                        while (lo + 1 < hi) {
-                            const int mid = (lo + hi) >> 1;
-                            if (offp[mid] <= row) lo = mid;
-                            else hi = mid;
-                        }
-                        if (row >= offp[lo] && row < offp[lo + 1]) {
-                            const int a_row = sorted_a ? row : (stv / (int)top_k);
-                            if (a_row >= 0 && a_row < (int)AR) {
-                                valid = true;
-                                const uint16_t* ar = ap + (int64_t)a_row * a_ld;
-                                const uint8_t* wr = wp + (int64_t)lo * exp_bytes + (int64_t)n * row_bytes;
-                                float w32[32];
-                                for (int s = lane; s < n_slabs; s += kGrp) {
-                                    rad_ggml_decode32<T>(wr, s, w32);
-                                    const int k0 = s * 32;
-                                    for (int i = 0; i < 32; ++i) acc += bf2f(ar[k0 + i]) * w32[i];
-                                }
-                            }
+        sycl_submit_1d(q, nwg * kWg, kWg, [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(kSg)]] {
+            auto sg = it.get_sub_group();
+            const int r_in_wg = (int)sg.get_group_linear_id();
+            const int lane = (int)sg.get_local_linear_id();
+            const int64_t idx = (int64_t)it.get_group_linear_id() * kOutPerWg + r_in_wg;
+            if (idx >= total_out) return;
+            const int row = (int)(idx / N);
+            const int n = (int)(idx - (int64_t)row * N);
+            const int stv = stp[row];
+            float acc = 0.0f;
+            if (stv >= 0) {
+                int lo = 0, hi = (int)n_expert;
+                while (lo + 1 < hi) {
+                    const int mid = (lo + hi) >> 1;
+                    if (offp[mid] <= row) lo = mid;
+                    else hi = mid;
+                }
+                if (row >= offp[lo] && row < offp[lo + 1]) {
+                    const int a_row = sorted_a ? row : (stv / (int)top_k);
+                    if (a_row >= 0 && a_row < (int)AR) {
+                        const uint16_t* ar = ap + (int64_t)a_row * a_ld;
+                        const uint8_t* wr = wp + (int64_t)lo * exp_bytes + (int64_t)n * row_bytes;
+                        float w32[32];
+                        for (int s = lane; s < n_slabs; s += kSg) {
+                            rad_ggml_decode32<T>(wr, s, w32);
+                            const int k0 = s * 32;
+#pragma unroll 8
+                            for (int i = 0; i < 32; ++i) acc += bf2f(ar[k0 + i]) * w32[i];
                         }
                     }
                 }
-                smem[lid] = acc;
-                sycl::group_barrier(it.get_group());
-                if (lane == 0 && idx < total_out) {
-                    float sum = 0.0f;
-                    if (valid) {
-                        const int base = r_in_wg * kGrp;
-                        for (int i = 0; i < kGrp; ++i) sum += smem[base + i];
-                    }
-                    yp[(int64_t)row * y_ld + n] = f2bf(sum);
-                }
-            });
+            }
+            const float sum = sycl::reduce_over_group(sg, acc, sycl::plus<float>());
+            if (lane == 0) yp[(int64_t)row * y_ld + n] = f2bf(sum);
         });
         return RAD_OK;
     } catch (...) {
@@ -175,7 +153,7 @@ int launch_ggml_embed_t(sycl::queue& q, const int32_t* tokp, const uint8_t* wp, 
                         int64_t n_vocab, int64_t vocab_off, float mult) {
     const int n_slabs = (int)(n_embd / 32);
     try {
-        q.parallel_for(sycl::range<2>((size_t)M, (size_t)n_slabs), [=](sycl::id<2> id) {
+        sycl_submit(q, sycl::range<2>((size_t)M, (size_t)n_slabs), [=](sycl::id<2> id) {
             const int m = (int)id[0];
             const int s = (int)id[1];
             const int64_t tid = (int64_t)tokp[m] - vocab_off;
