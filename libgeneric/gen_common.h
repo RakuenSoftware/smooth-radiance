@@ -109,58 +109,68 @@ __device__ __forceinline__ float gen_h_bits_to_f(uint16_t h) {
 #endif
 
 /* 32-lane sub-warp reductions; work on both wave32 (RDNA) and wave64 (CDNA). */
+#if defined(__CUDACC__)
+#  define GEN_SHFL_XOR32(v, m)  __shfl_xor_sync(0xffffffffu, (v), (m), 32)
+#  define GEN_SHFL_UP32(v, d)   __shfl_up_sync(0xffffffffu, (v), (d), 32)
+#  define GEN_SHFL_DOWN32(v, d) __shfl_down_sync(0xffffffffu, (v), (d), 32)
+#else
+#  define GEN_SHFL_XOR32(v, m)  __shfl_xor((v), (m), 32)
+#  define GEN_SHFL_UP32(v, d)   __shfl_up((v), (d), 32)
+#  define GEN_SHFL_DOWN32(v, d) __shfl_down((v), (d), 32)
+#endif
+
 __device__ __forceinline__ float gen_wave_sum32(float v) {
-    v += __shfl_xor(v, 16, 32);
-    v += __shfl_xor(v, 8, 32);
-    v += __shfl_xor(v, 4, 32);
-    v += __shfl_xor(v, 2, 32);
-    v += __shfl_xor(v, 1, 32);
+    v += GEN_SHFL_XOR32(v, 16);
+    v += GEN_SHFL_XOR32(v, 8);
+    v += GEN_SHFL_XOR32(v, 4);
+    v += GEN_SHFL_XOR32(v, 2);
+    v += GEN_SHFL_XOR32(v, 1);
     return v;
 }
 
 __device__ __forceinline__ float gen_wave_max32(float v) {
-    v = fmaxf(v, __shfl_xor(v, 16, 32));
-    v = fmaxf(v, __shfl_xor(v, 8, 32));
-    v = fmaxf(v, __shfl_xor(v, 4, 32));
-    v = fmaxf(v, __shfl_xor(v, 2, 32));
-    v = fmaxf(v, __shfl_xor(v, 1, 32));
+    v = fmaxf(v, GEN_SHFL_XOR32(v, 16));
+    v = fmaxf(v, GEN_SHFL_XOR32(v, 8));
+    v = fmaxf(v, GEN_SHFL_XOR32(v, 4));
+    v = fmaxf(v, GEN_SHFL_XOR32(v, 2));
+    v = fmaxf(v, GEN_SHFL_XOR32(v, 1));
     return v;
 }
 
 template <int WIDTH>
 __device__ __forceinline__ float gen_xor_sum32(float v) {
-    if constexpr (WIDTH >= 2)  v += __shfl_xor(v, 1, 32);
-    if constexpr (WIDTH >= 4)  v += __shfl_xor(v, 2, 32);
-    if constexpr (WIDTH >= 8)  v += __shfl_xor(v, 4, 32);
-    if constexpr (WIDTH >= 16) v += __shfl_xor(v, 8, 32);
-    if constexpr (WIDTH >= 32) v += __shfl_xor(v, 16, 32);
+    if constexpr (WIDTH >= 2)  v += GEN_SHFL_XOR32(v, 1);
+    if constexpr (WIDTH >= 4)  v += GEN_SHFL_XOR32(v, 2);
+    if constexpr (WIDTH >= 8)  v += GEN_SHFL_XOR32(v, 4);
+    if constexpr (WIDTH >= 16) v += GEN_SHFL_XOR32(v, 8);
+    if constexpr (WIDTH >= 32) v += GEN_SHFL_XOR32(v, 16);
     return v;
 }
 
 template <int N>
 __device__ __forceinline__ unsigned long long gen_xor_lane_u64(unsigned long long v) {
-    const uint32_t lo = (uint32_t)__shfl_xor((int)(uint32_t)v, N, 32);
-    const uint32_t hi = (uint32_t)__shfl_xor((int)(uint32_t)(v >> 32), N, 32);
+    const uint32_t lo = (uint32_t)GEN_SHFL_XOR32((int)(uint32_t)v, N);
+    const uint32_t hi = (uint32_t)GEN_SHFL_XOR32((int)(uint32_t)(v >> 32), N);
     return ((unsigned long long)hi << 32) | lo;
 }
 
 __device__ __forceinline__ uint32_t gen_wave_prefix_u32(uint32_t x, int lane) {
     uint32_t v;
-    v = (uint32_t)__shfl_up((int)x, 1, 32);  if (lane >= 1)  x += v;
-    v = (uint32_t)__shfl_up((int)x, 2, 32);  if (lane >= 2)  x += v;
-    v = (uint32_t)__shfl_up((int)x, 4, 32);  if (lane >= 4)  x += v;
-    v = (uint32_t)__shfl_up((int)x, 8, 32);  if (lane >= 8)  x += v;
-    v = (uint32_t)__shfl_up((int)x, 16, 32); if (lane >= 16) x += v;
+    v = (uint32_t)GEN_SHFL_UP32((int)x, 1);  if (lane >= 1)  x += v;
+    v = (uint32_t)GEN_SHFL_UP32((int)x, 2);  if (lane >= 2)  x += v;
+    v = (uint32_t)GEN_SHFL_UP32((int)x, 4);  if (lane >= 4)  x += v;
+    v = (uint32_t)GEN_SHFL_UP32((int)x, 8);  if (lane >= 8)  x += v;
+    v = (uint32_t)GEN_SHFL_UP32((int)x, 16); if (lane >= 16) x += v;
     return x;
 }
 
 __device__ __forceinline__ uint32_t gen_wave_suffix_u32(uint32_t x, int lane) {
     uint32_t v;
-    v = (uint32_t)__shfl_down((int)x, 1, 32);  if (lane + 1 < 32)  x += v;
-    v = (uint32_t)__shfl_down((int)x, 2, 32);  if (lane + 2 < 32)  x += v;
-    v = (uint32_t)__shfl_down((int)x, 4, 32);  if (lane + 4 < 32)  x += v;
-    v = (uint32_t)__shfl_down((int)x, 8, 32);  if (lane + 8 < 32)  x += v;
-    v = (uint32_t)__shfl_down((int)x, 16, 32); if (lane + 16 < 32) x += v;
+    v = (uint32_t)GEN_SHFL_DOWN32((int)x, 1);  if (lane + 1 < 32)  x += v;
+    v = (uint32_t)GEN_SHFL_DOWN32((int)x, 2);  if (lane + 2 < 32)  x += v;
+    v = (uint32_t)GEN_SHFL_DOWN32((int)x, 4);  if (lane + 4 < 32)  x += v;
+    v = (uint32_t)GEN_SHFL_DOWN32((int)x, 8);  if (lane + 8 < 32)  x += v;
+    v = (uint32_t)GEN_SHFL_DOWN32((int)x, 16); if (lane + 16 < 32) x += v;
     return x;
 }
 

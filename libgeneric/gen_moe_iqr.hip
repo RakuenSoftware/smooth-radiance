@@ -95,9 +95,14 @@ __device__ __forceinline__ uint32_t mad_hash(uint32_t st, uint32_t A, uint32_t B
 __device__ __forceinline__ int dot4_acc(uint32_t h, uint32_t xr, int c) {
 #if defined(__GFX11__) || defined(__GFX12__)
     return __builtin_amdgcn_sudot4(false, (int)h, true, (int)xr, c, false);
-#elif defined(__HIP_DEVICE_COMPILE__)
+#elif defined(__HIP_DEVICE_COMPILE__) && (                                                     \
+    defined(__gfx906__) || defined(__gfx908__) || defined(__gfx90a__) || defined(__gfx942__) || \
+    defined(__gfx950__) || defined(__gfx9_4_generic__) || defined(__gfx1012__) ||              \
+    defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) ||                    \
+    defined(__gfx1034__) || defined(__gfx1035__) || defined(__gfx1036__) ||                    \
+    defined(__gfx10_3_generic__))
     return __builtin_amdgcn_sdot4((int)h, (int)xr, c, false);
-#elif defined(__CUDA_ARCH__)
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
     return __dp4a((int)h, (int)xr, c);
 #else
     return c + (int)(h & 0xFFu) * (int8_t)xr + (int)((h >> 8) & 0xFFu) * (int8_t)(xr >> 8) +
@@ -109,9 +114,14 @@ __device__ __forceinline__ int dot4_acc(uint32_t h, uint32_t xr, int c) {
 __device__ __forceinline__ int dot4_ss(uint32_t w, uint32_t x, int c) {
 #if defined(__GFX11__) || defined(__GFX12__)
     return __builtin_amdgcn_sudot4(true, (int)w, true, (int)x, c, false);
-#elif defined(__HIP_DEVICE_COMPILE__)
+#elif defined(__HIP_DEVICE_COMPILE__) && (                                                     \
+    defined(__gfx906__) || defined(__gfx908__) || defined(__gfx90a__) || defined(__gfx942__) || \
+    defined(__gfx950__) || defined(__gfx9_4_generic__) || defined(__gfx1012__) ||              \
+    defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) ||                    \
+    defined(__gfx1034__) || defined(__gfx1035__) || defined(__gfx1036__) ||                    \
+    defined(__gfx10_3_generic__))
     return __builtin_amdgcn_sdot4((int)w, (int)x, c, false);
-#elif defined(__CUDA_ARCH__)
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
     return __dp4a((int)w, (int)x, c);
 #else
     return c + (int)(int8_t)w * (int8_t)x + (int)(int8_t)(w >> 8) * (int8_t)(x >> 8) +
