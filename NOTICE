@@ -564,6 +564,12 @@ the dynamic dlopen cuBLAS/cuBLASLt loader (libcuda/cu_cublas.cpp), warp-per-row 
 GEMV decode tiling (libcuda/cu_gemm_bf16.cu), and MoE routing/expert-plan designs
 (libcuda/cu_moe.cu).
 
+Ada Lovelace (sm_89) native FP8 and MXFP4 Tensor Core kernel designs (libcuda/cu_ada_tc.cu)
+are adapted from Basalt-Ada (https://github.com/KurrynDev13/Basalt-Ada, MIT License).
+
+Ampere (sm_80/sm_86) FP8 and MXFP4 FP16-Tensor-Core kernel designs (libcuda/cu_ampere_tc.cu)
+are adapted from Basalt-Ampere (https://github.com/dunkman/Basalt-Ampere, MIT License).
+
 Strata
 ------
 

@@ -32,6 +32,8 @@ Files: libcuda/*
        core/device/cuda.cpp
 Copyright: 2026 Rakuen Software
            2026 Jesús Gulfo (Basalt runtime and kernel designs)
+           2026 KurrynDev13 (Basalt-Ada sm_89 kernel designs)
+           2026 dunkman (Basalt-Ampere sm_80/sm_86 kernel designs)
 License: Apache-2.0 and MIT
 
 Files: core/place/exchange_rotate.h

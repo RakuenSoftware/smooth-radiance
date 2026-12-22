@@ -51,6 +51,8 @@ endif()
 
 set(CU_EXTRA_LIBS ${CMAKE_DL_LIBS})
 set(CU_HAVE_SM120A_DEF "")
+set(CU_HAVE_SM89_DEF "")
+set(CU_HAVE_SM80_DEF "")
 if("120" IN_LIST RAD_CUDA_ARCHITECTURES AND
    CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.8)
   add_library(cu_blackwell_tc OBJECT cu_blackwell_tc.cu)
@@ -75,6 +77,70 @@ if("120" IN_LIST RAD_CUDA_ARCHITECTURES AND
   set(CU_HAVE_SM120A_DEF CU_HAVE_SM120A=1)
 endif()
 
+set(_cu_ada_gencodes "")
+set(_cu_amp_gencodes "")
+foreach(_sm ${RAD_CUDA_ARCHITECTURES})
+  string(REGEX REPLACE "[^0-9].*" "" _sm_num "${_sm}")
+  if(_sm_num MATCHES "^[0-9]+$")
+    if(_sm_num GREATER_EQUAL 89)
+      list(APPEND _cu_ada_gencodes "-gencode=arch=compute_${_sm_num},code=sm_${_sm_num}")
+    endif()
+    if(_sm_num GREATER_EQUAL 80)
+      list(APPEND _cu_amp_gencodes "-gencode=arch=compute_${_sm_num},code=sm_${_sm_num}")
+    endif()
+  endif()
+endforeach()
+
+if(_cu_ada_gencodes AND CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.1)
+  add_library(cu_ada_tc OBJECT cu_ada_tc.cu)
+  set_source_files_properties(cu_ada_tc.cu PROPERTIES LANGUAGE CUDA)
+  set_target_properties(cu_ada_tc PROPERTIES
+    CUDA_ARCHITECTURES OFF
+    CUDA_RUNTIME_LIBRARY Static
+    CUDA_SEPARABLE_COMPILATION OFF
+    POSITION_INDEPENDENT_CODE ON)
+  foreach(_gc ${_cu_ada_gencodes})
+    target_compile_options(cu_ada_tc PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:${_gc}>)
+  endforeach()
+  target_compile_options(cu_ada_tc PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>
+    $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false>
+    $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-fPIC>)
+  target_compile_definitions(cu_ada_tc PRIVATE CU_HAVE_SM89=1)
+  target_include_directories(cu_ada_tc PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_SOURCE_DIR}/kernelcommon)
+  target_include_directories(cu_ada_tc SYSTEM PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
+  target_link_libraries(cu_ada_tc PRIVATE radiance::abi)
+  list(APPEND CU_EXTRA_LIBS cu_ada_tc)
+  set(CU_HAVE_SM89_DEF CU_HAVE_SM89=1)
+endif()
+
+if(_cu_amp_gencodes)
+  add_library(cu_ampere_tc OBJECT cu_ampere_tc.cu)
+  set_source_files_properties(cu_ampere_tc.cu PROPERTIES LANGUAGE CUDA)
+  set_target_properties(cu_ampere_tc PROPERTIES
+    CUDA_ARCHITECTURES OFF
+    CUDA_RUNTIME_LIBRARY Static
+    CUDA_SEPARABLE_COMPILATION OFF
+    POSITION_INDEPENDENT_CODE ON)
+  foreach(_gc ${_cu_amp_gencodes})
+    target_compile_options(cu_ampere_tc PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:${_gc}>)
+  endforeach()
+  target_compile_options(cu_ampere_tc PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>
+    $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false>
+    $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-fPIC>)
+  target_compile_definitions(cu_ampere_tc PRIVATE CU_HAVE_SM80=1)
+  target_include_directories(cu_ampere_tc PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_SOURCE_DIR}/kernelcommon)
+  target_include_directories(cu_ampere_tc SYSTEM PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
+  target_link_libraries(cu_ampere_tc PRIVATE radiance::abi)
+  list(APPEND CU_EXTRA_LIBS cu_ampere_tc)
+  set(CU_HAVE_SM80_DEF CU_HAVE_SM80=1)
+endif()
+
 rad_add_plugin(libcuda kernels
   SOURCES
     ${CU_HOST_SOURCES}
@@ -89,6 +155,12 @@ target_compile_definitions(libcuda PRIVATE
 )
 if(CU_HAVE_SM120A_DEF)
   target_compile_definitions(libcuda PRIVATE ${CU_HAVE_SM120A_DEF})
+endif()
+if(CU_HAVE_SM89_DEF)
+  target_compile_definitions(libcuda PRIVATE ${CU_HAVE_SM89_DEF})
+endif()
+if(CU_HAVE_SM80_DEF)
+  target_compile_definitions(libcuda PRIVATE ${CU_HAVE_SM80_DEF})
 endif()
 target_include_directories(libcuda PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}

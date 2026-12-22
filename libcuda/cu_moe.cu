@@ -9,6 +9,8 @@
  *
  * Router & expert-plan design adapted from Basalt's CUDA MoE kernels (MIT).
  */
+#include "cu_ada_tc.h"
+#include "cu_ampere_tc.h"
 #include "cu_args.h"
 #include "cu_blackwell_tc.h"
 #include "cu_common.h"
@@ -914,6 +916,54 @@ static int launch_moe_gemm_q(const RadArgs* a, RadStream stream, int mode) {
     }
     if (mode == 2 && cc >= 120 &&
         cu_bw_launch_moe_gemm_mxfp4a8(
+            cs, A->data, A->dtype, AS ? (const float*)AS->data : nullptr, (int)a_grp,
+            (const uint8_t*)W0->data, WS0 ? (const uint8_t*)WS0->data : nullptr,
+            (const uint8_t*)W1->data, WS1 ? (const uint8_t*)WS1->data : nullptr,
+            (const int32_t*)ST->data, (const int32_t*)OFF->data, (uint16_t*)Y->data,
+            (int)T, (int)AR, (int)N, (int)N0, (int)N1, (int)K0, (int)K1,
+            (int)parts, (int)n_expert, (int)top_k, sorted_a,
+            a_ld, as_ld, w0_es, w0_rs, ws0_es, ws0_rs, w1_es, w1_rs, ws1_es, ws1_rs, y_ld)) {
+        return cudaGetLastError() == cudaSuccess ? RAD_OK : RAD_E_DEVICE;
+    }
+#endif
+#ifdef CU_HAVE_SM89
+    if (mode == 1 && cc >= 89 &&
+        cu_ada_launch_moe_gemm_fp8a8(
+            cs, (const uint8_t*)A->data, AS ? (const float*)AS->data : nullptr, (int)a_grp,
+            (const uint8_t*)W0->data, WS0 ? WS0->data : nullptr, WS0 ? WS0->dtype : RAD_F32,
+            (const uint8_t*)W1->data, WS1 ? WS1->data : nullptr, WS1 ? WS1->dtype : RAD_F32,
+            (const int32_t*)ST->data, (const int32_t*)OFF->data, (uint16_t*)Y->data,
+            (int)T, (int)AR, (int)N, (int)N0, (int)N1, (int)K0, (int)K1,
+            (int)parts, (int)n_expert, (int)top_k, sorted_a,
+            a_ld, as_ld, w0_es, w0_rs, ws0_es, ws0_rs, w1_es, w1_rs, ws1_es, ws1_rs, y_ld)) {
+        return cudaGetLastError() == cudaSuccess ? RAD_OK : RAD_E_DEVICE;
+    }
+    if (mode == 2 && cc >= 89 &&
+        cu_ada_launch_moe_gemm_mxfp4a8(
+            cs, A->data, A->dtype, AS ? (const float*)AS->data : nullptr, (int)a_grp,
+            (const uint8_t*)W0->data, WS0 ? (const uint8_t*)WS0->data : nullptr,
+            (const uint8_t*)W1->data, WS1 ? (const uint8_t*)WS1->data : nullptr,
+            (const int32_t*)ST->data, (const int32_t*)OFF->data, (uint16_t*)Y->data,
+            (int)T, (int)AR, (int)N, (int)N0, (int)N1, (int)K0, (int)K1,
+            (int)parts, (int)n_expert, (int)top_k, sorted_a,
+            a_ld, as_ld, w0_es, w0_rs, ws0_es, ws0_rs, w1_es, w1_rs, ws1_es, ws1_rs, y_ld)) {
+        return cudaGetLastError() == cudaSuccess ? RAD_OK : RAD_E_DEVICE;
+    }
+#endif
+#ifdef CU_HAVE_SM80
+    if (mode == 1 && cc >= 80 &&
+        cu_amp_launch_moe_gemm_fp8a8(
+            cs, (const uint8_t*)A->data, AS ? (const float*)AS->data : nullptr, (int)a_grp,
+            (const uint8_t*)W0->data, WS0 ? WS0->data : nullptr, WS0 ? WS0->dtype : RAD_F32,
+            (const uint8_t*)W1->data, WS1 ? WS1->data : nullptr, WS1 ? WS1->dtype : RAD_F32,
+            (const int32_t*)ST->data, (const int32_t*)OFF->data, (uint16_t*)Y->data,
+            (int)T, (int)AR, (int)N, (int)N0, (int)N1, (int)K0, (int)K1,
+            (int)parts, (int)n_expert, (int)top_k, sorted_a,
+            a_ld, as_ld, w0_es, w0_rs, ws0_es, ws0_rs, w1_es, w1_rs, ws1_es, ws1_rs, y_ld)) {
+        return cudaGetLastError() == cudaSuccess ? RAD_OK : RAD_E_DEVICE;
+    }
+    if (mode == 2 && cc >= 80 &&
+        cu_amp_launch_moe_gemm_mxfp4a8(
             cs, A->data, A->dtype, AS ? (const float*)AS->data : nullptr, (int)a_grp,
             (const uint8_t*)W0->data, WS0 ? (const uint8_t*)WS0->data : nullptr,
             (const uint8_t*)W1->data, WS1 ? (const uint8_t*)WS1->data : nullptr,

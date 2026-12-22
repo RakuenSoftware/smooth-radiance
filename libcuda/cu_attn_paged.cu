@@ -1687,10 +1687,12 @@ int launch_attn_paged(const RadArgs* a, RadStream stream) {
         else if ((gqa % 4) == 0)         gqa_t = 4;
         else if ((gqa % 2) == 0)         gqa_t = 2;
         const int64_t base_blocks = qrows * (qh / gqa_t);
+        const int64_t target_blocks = (int64_t)device_sms() * 4;
+        const int64_t split_goal = target_blocks > 128 ? target_blocks : 128;
         int splits = 1;
         const int64_t blk_splits = (max_blocks > 0) ? ((max_blocks + 3) / 4) : 1;
         const int cap = (blk_splits > 32) ? 32 : (int)(blk_splits > 0 ? blk_splits : 1);
-        while (splits < cap && base_blocks * splits < 256) splits *= 2;
+        while (splits < cap && base_blocks * splits < split_goal) splits *= 2;
         if (splits > 32) splits = 32;
         while (splits > 1) {
             const int64_t need = qrows * qh * (int64_t)splits * (hd + 2) * (int64_t)sizeof(float);
