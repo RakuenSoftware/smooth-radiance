@@ -1008,7 +1008,9 @@ extern "C" int cu_rad_gemm_fp8a8(const RadArgs* a, RadStream stream) {
     cudaStream_t cs = (cudaStream_t)stream;
     const int cc = device_cc();
 #ifdef CU_HAVE_SM120A
-    if (cc >= 120 &&
+    /* sm_120a cubins are architecture-locked to exact sm_120; newer/unlisted sm_121+/sm_130+
+     * fall cleanly through to PTX-JITtable cu_ada_tc below. */
+    if (cc == 120 &&
         cu_bw_launch_gemm_fp8a8(cs, (const uint8_t*)A->data, (const float*)AS->data,
                                 (const uint8_t*)B->data, BS->data, bs_dt, bs_rblk,
                                 (uint16_t*)Y->data, (int)M, (int)N, (int)K, (int)G,
@@ -1122,7 +1124,7 @@ extern "C" int cu_rad_gemm_mxfp4a8(const RadArgs* a, RadStream stream) {
         const uint8_t* bs_ptr = (const uint8_t*)BS->data + (size_t)n0 * bs_ld;
         uint16_t* y_ptr = (uint16_t*)Y->data + (size_t)n0;
 #ifdef CU_HAVE_SM120A
-        if (cc >= 120 &&
+        if (cc == 120 &&
             cu_bw_launch_gemm_mxfp4a8(cs, a_ptr, A->dtype, as_ptr, a_grp, b_ptr, bs_ptr, y_ptr,
                                       (int)M, (int)pn, (int)K, (int)a_ld, (int)b_row_bytes,
                                       (int)y_ld, (int)as_ld, (int)bs_ld)) {

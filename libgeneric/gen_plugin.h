@@ -509,6 +509,26 @@ int gen_shape_moe_gemm_ggml(const RadParam* p, int n_p, int operand, RadOpdDesc*
 int gen_shape_logits_gemm_ggml(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int gen_shape_embed_lookup_ggml(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 
+/* --- gen_universal_llm.hip (portable universal LLM fallback kernels for any AMD/NVIDIA GPU) --- */
+int gen_rad_gemm_nt_bf16(const RadArgs* a, RadStream s);
+int gen_rad_logits_gemm_bf16(const RadArgs* a, RadStream s);
+int gen_rad_gemm_nt_q_i8a8(const RadArgs* a, RadStream s);
+int gen_rad_gemm_nt_q_fp8a8(const RadArgs* a, RadStream s);
+int gen_rad_gemm_nt_q_mxfp4a8(const RadArgs* a, RadStream s);
+int gen_rad_gemm_nt_q_w4a16(const RadArgs* a, RadStream s);
+int gen_rad_gemm_nt_q_w4a8i8(const RadArgs* a, RadStream s);
+int gen_rad_attn_paged(const RadArgs* a, RadStream s);
+int gen_rad_moe_gemm_bf16(const RadArgs* a, RadStream s);
+int gen_rad_moe_gemm_q_i8a8(const RadArgs* a, RadStream s);
+int gen_rad_moe_gemm_q_fp8a8(const RadArgs* a, RadStream s);
+int gen_rad_moe_gemm_q_mxfp4a8(const RadArgs* a, RadStream s);
+int gen_rad_quant_act_fp8(const RadArgs* a, RadStream s);
+int gen_rad_rmsnorm_quant_fp8(const RadArgs* a, RadStream s);
+int gen_rad_gated_quant_fp8(const RadArgs* a, RadStream s);
+int gen_rad_gdn_kkt_solve(const RadArgs* a, RadStream s);
+int gen_rad_gdn_chunk_scan(const RadArgs* a, RadStream s);
+int gen_rad_gdn_recurrent_update(const RadArgs* a, RadStream s);
+
 #ifdef __cplusplus
 }
 #endif
