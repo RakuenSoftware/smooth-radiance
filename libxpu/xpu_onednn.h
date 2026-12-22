@@ -105,7 +105,8 @@ inline dnnl::memory::data_type rad_scale_to_dnnl_dt(uint32_t dt) {
 #ifdef DNNL_AARCH64_USE_ACL
         default:       return dnnl::memory::data_type::undef;
 #else
-        case RAD_U8:   return dnnl::memory::data_type::e8m0;
+        case RAD_U8:
+        case RAD_E8M0: return dnnl::memory::data_type::e8m0;
         default:       return dnnl::memory::data_type::undef;
 #endif
     }

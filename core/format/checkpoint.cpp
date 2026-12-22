@@ -1,5 +1,6 @@
 /* checkpoint.cpp -- see checkpoint.h. */
 #include "checkpoint.h"
+#include "ckpt_formats.h"
 #include "lq_ggml_dequant.h"
 #include "lq_ggml_planes.h"
 #include "rad_plugin.h"
@@ -3600,6 +3601,42 @@ void Checkpoint::detect_import() {
                               "', not mxfp4, which is the one this reads";
             return;
         }
+        /* MLX (mlx-community repos): config.json declares `quantization.bits` and
+         * `quantization.group_size` (or `quantization_config.{bits,group_size}` without
+         * quant_method) alongside `*.scales` and `*.biases` tensors. */
+        const char* mb = meta_.get("quantization.bits");
+        const char* mg = meta_.get("quantization.group_size");
+        if (!mb) mb = meta_.get("quantization_config.bits");
+        if (!mg) mg = meta_.get("quantization_config.group_size");
+        bool has_mlx_biases = false, has_exl2 = false, has_exl3 = false;
+        for (const auto& t : tensors_) {
+            if (t.name.ends_with(".biases"))  has_mlx_biases = true;
+            if (t.name.ends_with(".q_groups")) has_exl2 = true;
+            if (t.name.ends_with(".trellis"))  has_exl3 = true;
+        }
+        if (mb && mg && has_mlx_biases) {
+            mlx_bits_  = std::atoi(mb);
+            mlx_group_ = std::atoll(mg);
+            import_ = Import::Mlx;
+            for (std::string& k : meta_.keys)
+                if (k.starts_with("quantization.") || k.starts_with("quantization_config."))
+                    k = "imported_" + k;
+            return;
+        }
+        /* ExLlamaV2 / ExLlamaV3 uploads often omit quantization_config.quant_method and
+         * identify themselves by `.q_groups` / `.trellis` companion tensors. */
+        if (has_exl3) {
+            import_ = Import::Exl3;
+            const char* mcg = meta_.get("quantization_config.quant_args.mcg");
+            const char* mul = meta_.get("quantization_config.quant_args.mul1");
+            exl3_mcg_  = mcg && (std::strcmp(mcg, "1") == 0 || std::strcmp(mcg, "true") == 0);
+            exl3_mul1_ = mul && (std::strcmp(mul, "1") == 0 || std::strcmp(mul, "true") == 0);
+            return;
+        }
+        if (has_exl2) {
+            import_ = Import::Exl2;
+            return;
+        }
     }
     if (qm == "fp8" && qc("expert_dtype") == "mxfp4") {
         /* ERNIE-5.5 mixed-precision checkpoint: MoE routed experts packed as I8 MXFP4 with
@@ -3940,6 +3977,44 @@ void Checkpoint::detect_import() {
          * vision modules ship int4_affine (weight_packed + weight_scale + weight_min, group 32) or
          * int8_symmetric (weight I8 + weight_scale F16, group 32). */
         import_ = Import::FractionalQ4;
+    } else if (qm == "mlx") {
+        const std::string bs = qc("bits"), gs = qc("group_size");
+        mlx_bits_  = bs.empty() ? 4 : std::atoi(bs.c_str());
+        mlx_group_ = gs.empty() ? 64 : std::atoll(gs.c_str());
+        import_ = Import::Mlx;
+    } else if (qm == "bitsandbytes") {
+        const std::string qt = qc("bnb_4bit_quant_type");
+        const std::string bs = qc("bnb_4bit_blocksize");
+        bnb_fp4_ = (qt == "fp4");
+        bnb_bs_  = bs.empty() ? 64 : std::atoll(bs.c_str());
+        import_ = Import::Bnb;
+    } else if (qm == "hqq") {
+        auto hqq_opt = [&](const char* k) -> std::string {
+            std::string v = qc(std::string("quant_config.weight_quant_params.") + k);
+            if (!v.empty()) return v;
+            v = qc(std::string("quant_config.") + k);
+            if (!v.empty()) return v;
+            return qc(k);
+        };
+        const std::string nb = hqq_opt("nbits");
+        const std::string gs = hqq_opt("group_size");
+        const std::string ax = hqq_opt("axis");
+        hqq_bits_  = nb.empty() ? 4 : std::atoi(nb.c_str());
+        hqq_group_ = gs.empty() ? 64 : std::atoll(gs.c_str());
+        hqq_axis_  = ax.empty() ? 1 : std::atoi(ax.c_str());
+        import_ = Import::Hqq;
+    } else if (qm == "torchao") {
+        const std::string gs = qc("quant_type.group_size").empty() ? qc("group_size") : qc("quant_type.group_size");
+        tao_group_ = gs.empty() ? 128 : std::atoll(gs.c_str());
+        import_ = Import::TorchAo;
+    } else if (qm == "exl2") {
+        import_ = Import::Exl2;
+    } else if (qm == "exl3") {
+        const std::string mcg = qc("quant_args.mcg").empty() ? qc("mcg") : qc("quant_args.mcg");
+        const std::string mul = qc("quant_args.mul1").empty() ? qc("mul1") : qc("quant_args.mul1");
+        exl3_mcg_  = (mcg == "1" || mcg == "true");
+        exl3_mul1_ = (mul == "1" || mul == "true");
+        import_ = Import::Exl3;
     }
     /* Rename the tool's quantization_config: plugins read that key as the served format
      * (qwen35_fp8 checks quant_method is "fp8"), while an imported checkpoint states each weight's
@@ -4114,6 +4189,226 @@ int Checkpoint::import_piece(const std::string& name, const SrcTensor** codes,
         SrcTensor sv = *sc;
         sv.rad_dtype = RAD_E8M0;
         return commit(p, push_view(std::move(sv)));
+    }
+
+    if (im == Import::Mlx) {
+        std::string base;
+        if (!weight_base(name, &base)) return RAD_E_NOTFOUND;
+        const SrcTensor* w  = find(base + ".weight");
+        const SrcTensor* sc = find(base + ".scales");
+        const SrcTensor* bi = find(base + ".biases");
+        if (!w || !sc || !bi) return RAD_E_NOTFOUND;
+        if (w->rad_dtype != RAD_U32 && w->rad_dtype != RAD_I32) return RAD_E_NOTFOUND;
+        std::unique_ptr<uint8_t[]> raw;
+        std::vector<int64_t> sh;
+        std::string err;
+        const int rc = ckpt_fmt::decode_mlx(w, sc, bi, mlx_bits_, mlx_group_, &raw, &sh, &err);
+        if (rc != RAD_OK) return refuse(rc, err);
+        int64_t nel = 1;
+        for (int64_t d : sh) nel *= d;
+        owned_bytes_ += (size_t)nel * 2;
+        owned_.push_back(std::move(raw));
+        SrcTensor bv = *w;
+        bv.name = name;
+        bv.rad_dtype = RAD_BF16;
+        bv.shape = std::move(sh);
+        bv.data = owned_.back().get();
+        bv.bytes = nel * 2;
+        return commit(push_view(std::move(bv)), nullptr);
+    }
+
+    if (im == Import::Bnb) {
+        std::string base;
+        if (!weight_base(name, &base)) return RAD_E_NOTFOUND;
+        const SrcTensor* w = find(base + ".weight");
+        if (!w) return RAD_E_NOTFOUND;
+        if (const SrcTensor* absmax = find(name + ".absmax")) {
+            const SrcTensor* qmap   = find(name + ".quant_map");
+            const SrcTensor* qst    = find(name + ".quant_state.bitsandbytes__nf4");
+            if (!qst) qst           = find(name + ".quant_state.bitsandbytes__fp4");
+            const SrcTensor* n_am   = find(name + ".nested_absmax");
+            const SrcTensor* n_qmap = find(name + ".nested_quant_map");
+            std::unique_ptr<uint8_t[]> raw;
+            std::vector<int64_t> sh;
+            std::string err;
+            const int rc = ckpt_fmt::decode_bnb_4bit(w, absmax, qmap, qst, n_am, n_qmap,
+                                                     bnb_fp4_, bnb_bs_, &raw, &sh, &err);
+            if (rc != RAD_OK) return refuse(rc, err);
+            int64_t nel = 1;
+            for (int64_t d : sh) nel *= d;
+            owned_bytes_ += (size_t)nel * 2;
+            owned_.push_back(std::move(raw));
+            SrcTensor bv = *w;
+            bv.name = name;
+            bv.rad_dtype = RAD_BF16;
+            bv.shape = std::move(sh);
+            bv.data = owned_.back().get();
+            bv.bytes = nel * 2;
+            return commit(push_view(std::move(bv)), nullptr);
+        }
+        if (const SrcTensor* scb = find(base + ".SCB")) {
+            std::unique_ptr<uint8_t[]> raw;
+            std::vector<int64_t> sh;
+            std::string err;
+            const int rc = ckpt_fmt::decode_bnb_8bit(w, scb, &raw, &sh, &err);
+            if (rc != RAD_OK) return refuse(rc, err);
+            int64_t nel = 1;
+            for (int64_t d : sh) nel *= d;
+            owned_bytes_ += (size_t)nel * 2;
+            owned_.push_back(std::move(raw));
+            SrcTensor bv = *w;
+            bv.name = name;
+            bv.rad_dtype = RAD_BF16;
+            bv.shape = std::move(sh);
+            bv.data = owned_.back().get();
+            bv.bytes = nel * 2;
+            return commit(push_view(std::move(bv)), nullptr);
+        }
+        return RAD_E_NOTFOUND;
+    }
+
+    if (im == Import::Hqq) {
+        std::string base;
+        if (!weight_base(name, &base)) return RAD_E_NOTFOUND;
+        const SrcTensor* wq = find(base + ".W_q");
+        if (!wq) return RAD_E_NOTFOUND;
+        const SrcTensor* sc = find(base + ".scale");
+        const SrcTensor* zp = find(base + ".zero");
+        if (!sc || !zp) return RAD_E_NOTFOUND;
+        std::vector<int64_t> logical_sh;
+        if (const SrcTensor* sh_t = find(base + ".shape")) {
+            if (sh_t->rad_dtype == RAD_I64) {
+                const int64_t* sp = reinterpret_cast<const int64_t*>(sh_t->data);
+                for (int64_t i = 0; i < sh_t->numel(); ++i) logical_sh.push_back(sp[i]);
+            } else if (sh_t->rad_dtype == RAD_I32) {
+                const int32_t* sp = reinterpret_cast<const int32_t*>(sh_t->data);
+                for (int64_t i = 0; i < sh_t->numel(); ++i) logical_sh.push_back(sp[i]);
+            }
+        }
+        std::unique_ptr<uint8_t[]> raw;
+        std::vector<int64_t> sh;
+        std::string err;
+        const int rc = ckpt_fmt::decode_hqq(wq, sc, zp, hqq_bits_, hqq_group_, hqq_axis_,
+                                            logical_sh, &raw, &sh, &err);
+        if (rc != RAD_OK) return refuse(rc, err);
+        int64_t nel = 1;
+        for (int64_t d : sh) nel *= d;
+        owned_bytes_ += (size_t)nel * 2;
+        owned_.push_back(std::move(raw));
+        SrcTensor bv = *wq;
+        bv.name = name;
+        bv.rad_dtype = RAD_BF16;
+        bv.shape = std::move(sh);
+        bv.data = owned_.back().get();
+        bv.bytes = nel * 2;
+        return commit(push_view(std::move(bv)), nullptr);
+    }
+
+    if (im == Import::TorchAo) {
+        std::string base;
+        if (!weight_base(name, &base)) return RAD_E_NOTFOUND;
+        const SrcTensor* w = find(base + ".weight");
+        if (!w) return RAD_E_NOTFOUND;
+        if (w->rad_dtype == RAD_U8 || w->rad_dtype == RAD_I32 || w->rad_dtype == RAD_U32) {
+            const SrcTensor* sz = find(base + ".scale_and_zero");
+            if (!sz) sz = find(name + ".scale_and_zero");
+            const SrcTensor* sc = find(base + ".scales");
+            if (!sc) sc = find(base + ".weight_scale");
+            const SrcTensor* zp = find(base + ".zeros");
+            if (!zp) zp = find(base + ".weight_zero_point");
+            if (!sz && !sc) return RAD_E_NOTFOUND;
+            std::unique_ptr<uint8_t[]> raw;
+            std::vector<int64_t> sh;
+            std::string err;
+            const int rc = ckpt_fmt::decode_torchao_int4(w, sz, sc, zp, tao_group_, &raw, &sh, &err);
+            if (rc != RAD_OK) return refuse(rc, err);
+            int64_t nel = 1;
+            for (int64_t d : sh) nel *= d;
+            owned_bytes_ += (size_t)nel * 2;
+            owned_.push_back(std::move(raw));
+            SrcTensor bv = *w;
+            bv.name = name;
+            bv.rad_dtype = RAD_BF16;
+            bv.shape = std::move(sh);
+            bv.data = owned_.back().get();
+            bv.bytes = nel * 2;
+            return commit(push_view(std::move(bv)), nullptr);
+        }
+        if (w->rad_dtype == RAD_I8) {
+            const SrcTensor* sc = find(base + ".weight_scale");
+            if (!sc) sc = find(base + ".scales");
+            if (!sc) return RAD_E_NOTFOUND;
+            std::unique_ptr<uint8_t[]> raw;
+            std::vector<int64_t> sh;
+            std::string err;
+            const int rc = ckpt_fmt::decode_torchao_int8(w, sc, &raw, &sh, &err);
+            if (rc != RAD_OK) return refuse(rc, err);
+            int64_t nel = 1;
+            for (int64_t d : sh) nel *= d;
+            owned_bytes_ += (size_t)nel * 2;
+            owned_.push_back(std::move(raw));
+            SrcTensor bv = *w;
+            bv.name = name;
+            bv.rad_dtype = RAD_BF16;
+            bv.shape = std::move(sh);
+            bv.data = owned_.back().get();
+            bv.bytes = nel * 2;
+            return commit(push_view(std::move(bv)), nullptr);
+        }
+        return RAD_E_NOTFOUND;
+    }
+
+    if (im == Import::Exl2) {
+        std::string base;
+        if (!weight_base(name, &base)) return RAD_E_NOTFOUND;
+        const SrcTensor* qw = find(base + ".q_weight");
+        if (!qw) return RAD_E_NOTFOUND;
+        const SrcTensor* qg = find(base + ".q_groups");
+        const SrcTensor* qs = find(base + ".q_scale");
+        const SrcTensor* qm_t = find(base + ".q_scale_max");
+        const SrcTensor* qi = find(base + ".q_invperm");
+        const SrcTensor* qp = find(base + ".q_perm");
+        std::unique_ptr<uint8_t[]> raw;
+        std::vector<int64_t> sh;
+        std::string err;
+        const int rc = ckpt_fmt::decode_exl2(qw, qg, qs, qm_t, qi, qp, &raw, &sh, &err);
+        if (rc != RAD_OK) return refuse(rc, err);
+        int64_t nel = 1;
+        for (int64_t d : sh) nel *= d;
+        owned_bytes_ += (size_t)nel * 2;
+        owned_.push_back(std::move(raw));
+        SrcTensor bv = *qw;
+        bv.name = name;
+        bv.rad_dtype = RAD_BF16;
+        bv.shape = std::move(sh);
+        bv.data = owned_.back().get();
+        bv.bytes = nel * 2;
+        return commit(push_view(std::move(bv)), nullptr);
+    }
+
+    if (im == Import::Exl3) {
+        std::string base;
+        if (!weight_base(name, &base)) return RAD_E_NOTFOUND;
+        const SrcTensor* tr = find(base + ".trellis");
+        if (!tr) return RAD_E_NOTFOUND;
+        const SrcTensor* su = find(base + ".suh");
+        const SrcTensor* sv = find(base + ".svh");
+        std::unique_ptr<uint8_t[]> raw;
+        std::vector<int64_t> sh;
+        std::string err;
+        const int rc = ckpt_fmt::decode_exl3(tr, su, sv, exl3_mcg_, exl3_mul1_, &raw, &sh, &err);
+        if (rc != RAD_OK) return refuse(rc, err);
+        int64_t nel = 1;
+        for (int64_t d : sh) nel *= d;
+        owned_bytes_ += (size_t)nel * 2;
+        owned_.push_back(std::move(raw));
+        SrcTensor bv = *tr;
+        bv.name = name;
+        bv.rad_dtype = RAD_BF16;
+        bv.shape = std::move(sh);
+        bv.data = owned_.back().get();
+        bv.bytes = nel * 2;
+        return commit(push_view(std::move(bv)), nullptr);
     }
 
     if (im == Import::FractionalQ4) {

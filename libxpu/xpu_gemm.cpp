@@ -437,9 +437,14 @@ int launch_gemm_nt_q_common(const RadArgs* a, RadStream stream, int mode) {
     if (Y->dtype != RAD_BF16) return RAD_E_DTYPE;
     if (AS && AS->dtype != RAD_F32) return RAD_E_DTYPE;
 
-    const int64_t G = geti_or(a, "group", mode == XQ_MXFP4 ? 32 : 128);
+    int64_t G = geti_or(a, "group", mode == XQ_MXFP4 ? 32 : 128);
     const int64_t K = geti_or(a, "K", B->rank >= 2 ? B->shape[B->rank - 1] : 0);
     const int64_t N = geti_or(a, "N", B->rank >= 2 ? B->shape[B->rank - 2] : 0);
+    if (mode == XQ_FP8A8 && BS && (BS->dtype == RAD_E8M0 || BS->dtype == RAD_U8)) {
+        const int64_t bs_cols = BS->rank >= 2 ? BS->shape[BS->rank - 1] : 0;
+        if (bs_cols > 0 && K > 0 && (K % bs_cols) == 0) G = K / bs_cols;
+        else G = 32;
+    }
     if (G <= 0 || K <= 0 || N <= 0 || (K % G) != 0) return RAD_E_SHAPE;
 
     int64_t M = 0;

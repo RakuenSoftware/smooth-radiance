@@ -266,9 +266,8 @@ public:
      * [N, K/32]: `fp4_e2m1*e8m0[1x32]` byte for byte, as Quark's MXFP4.
      * The same enum also reads the plain MX form (quant_method mxfp8, weight_block_size [1, 32],
      * Raon-1 mini release): `X.weight` E4M3 [N, K] beside `X.weight_scale_inv` U8 [N, K/32],
-     * an e8m0 exponent byte per 1x32 group along K -- the pair `fp8_e4m3*e8m0[1x32]`. It is read
-     * (the pairs stay as shipped for rad-convert) but no kernel serves it, so import_refusal()
-     * carries that and the engine refuses the checkpoint at startup.
+     * an e8m0 exponent byte per 1x32 group along K -- the pair `fp8_e4m3*e8m0[1x32]`, served
+     * directly via `mxfp8a8` across CUDA, HIP, XPU, and CPU reference backends.
      * An unreadable form of these stays None, with the reason in import_refusal(). The
      * quantization_config keys are then renamed `imported_quantization_config.*`, since they
      * describe the tool, not a served format. */
@@ -282,7 +281,7 @@ public:
      * scales stay plain tensors a plugin may declare (a later MXFP8 trunk option). */
     enum class Import { None, Gptq, Awq, QuarkMx, ErnieMx, CtInt4, CtInt8, ParoMx, ParoM2,
                         ParoI5, ParoI4, Nvfp4, CtFp8, ModelOpt, PerTensor, Gguf, Fp8Mx,
-                        MistralMx, FractionalQ4 };
+                        MistralMx, FractionalQ4, Mlx, Bnb, Hqq, TorchAo, Exl2, Exl3 };
     Import imports() const { return import_; }
     /* The form `name` is read in: a drafter merged by add_draft ships its own quantisation (a
      * ModelOpt NVFP4 drafter beside a bf16 target), so names under its prefix take that one. */
@@ -404,6 +403,16 @@ private:
     bool        ct_asym_  = false;   /* CtInt4: the config states asymmetric weights */
     bool        gptq_v2_  = false;   /* Gptq: gptq_v2 stores qzeros without -1 offset */
     int64_t     awq_group_ = 128;    /* Awq: group size along K */
+    int         mlx_bits_  = 4;      /* Mlx: 2/3/4/6/8-bit */
+    int64_t     mlx_group_ = 64;     /* Mlx: group size along K */
+    bool        bnb_fp4_   = false;  /* Bnb: fp4 vs nf4 default */
+    int64_t     bnb_bs_    = 64;     /* Bnb: default 4-bit blocksize */
+    int         hqq_bits_  = 4;      /* Hqq: 2/3/4/8-bit */
+    int64_t     hqq_group_ = 64;     /* Hqq: group size */
+    int         hqq_axis_  = 1;      /* Hqq: quantization axis (0 or 1) */
+    int64_t     tao_group_ = 128;    /* TorchAo: default int4 group size */
+    bool        exl3_mcg_  = false;  /* Exl3: MCG codebook flag */
+    bool        exl3_mul1_ = false;  /* Exl3: MUL1 codebook flag */
     /* import_piece's answers by name, so a weight resolved twice reuses its views. */
     std::unordered_map<std::string, std::pair<const SrcTensor*, const SrcTensor*>> imported_;
     /* The metadata plane of an imported form that has one (ParoM2), by name. */

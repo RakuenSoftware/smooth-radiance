@@ -67,6 +67,9 @@ static const RadConstraint cGemmIq8r128[] = {
 static const RadConstraint cGemmFp8a8[] = {
     C_IN("dtype", "fp8a8 fp8a8f32"), C_EQ("group", 128), C_DIV("K", 128), C_GE("M", 1), C_GE("N", 1),
 };
+static const RadConstraint cGemmMxfp8a8[] = {
+    C_IN("dtype", "mxfp8a8"), C_IN("group", "32 128"), C_DIV("K", 32), C_GE("M", 1), C_GE("N", 1),
+};
 static const RadConstraint cGemmMxfp4a8[] = {
     C_IN("dtype", "mxfp4a8"), C_EQ("group", 32), C_DIV("K", 32), C_GE("M", 1), C_GE("N", 1),
 };
@@ -165,6 +168,10 @@ static const RadConstraint cMoeGemmI8a8h[] = {
 };
 static const RadConstraint cMoeGemmFp8a8[] = {
     C_IN("dtype", "fp8a8 fp8a8f32"), C_EQ("group", 128), C_GE("M", 1), C_GE("N", 1), C_GE("K", 1),
+    C_GE("n_expert", 1), C_LE("n_expert", 65536), C_GE("top_k", 1),
+};
+static const RadConstraint cMoeGemmMxfp8a8[] = {
+    C_IN("dtype", "mxfp8a8"), C_IN("group", "32 128"), C_GE("M", 1), C_GE("N", 1), C_GE("K", 1),
     C_GE("n_expert", 1), C_LE("n_expert", 65536), C_GE("top_k", 1),
 };
 static const RadConstraint cMoeGemmMxfp4a8[] = {
@@ -387,6 +394,10 @@ static const RadKernelInfo kKernels[] = {
                    "CUDA E4M3 FP8 block/per-row GEMM (group 128, bf16/f32 weight scales)",
                    "dtype=fp8a8/fp8a8f32, group=128, K%128==0", "fp8 a/b, scales -> bf16 y",
                    CU_PRIO, cGemmFp8a8, cu_rad_gemm_fp8a8),
+    ROW_DEV_NOTUNE("cu_gemm_mxfp8a8", "gemm_nt_q", "gemm",
+                   "CUDA OCP MXFP8 E4M3 + UE8M0 GEMM (group 32)",
+                   "dtype=mxfp8a8, group=32, K%32==0", "fp8 a/b, e8m0 b_scale -> bf16 y",
+                   CU_PRIO, cGemmMxfp8a8, cu_rad_gemm_fp8a8),
     ROW_DEV_NOTUNE("cu_gemm_mxfp4a8", "gemm_nt_q", "gemm",
                    "CUDA OCP MXFP4 E2M1 + UE8M0 GEMM (group 32, optional ParoQuant parts)",
                    "dtype=mxfp4a8, group=32, K%32==0", "fp8/bf16 a, fp4 b, u8 b_scale -> bf16 y",
@@ -600,6 +611,10 @@ static const RadKernelInfo kKernels[] = {
                    "CUDA grouped E4M3 fp8a8 MoE GEMM (2-class parity split)",
                    "dtype=fp8a8, group=128", "fp8 a, w0/w1, scales -> bf16 y",
                    CU_PRIO, cMoeGemmFp8a8, cu_rad_moe_gemm_fp8a8),
+    ROW_DEV_NOTUNE("cu_moe_gemm_mxfp8a8", "moe_gemm_q", "moe",
+                   "CUDA grouped OCP MXFP8 E4M3 + UE8M0 MoE GEMM (group 32)",
+                   "dtype=mxfp8a8, group=32", "fp8 a, w0/w1, e8m0 scales -> bf16 y",
+                   CU_PRIO, cMoeGemmMxfp8a8, cu_rad_moe_gemm_fp8a8),
     ROW_DEV_NOTUNE("cu_moe_gemm_mxfp4a8", "moe_gemm_q", "moe",
                    "CUDA grouped OCP MXFP4 MoE GEMM (2-class parity split)",
                    "dtype=mxfp4a8, group=32", "fp8/bf16 a, fp4 w0/w1, u8 scales -> bf16 y",

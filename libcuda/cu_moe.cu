@@ -538,7 +538,7 @@ __global__ __launch_bounds__(128) void moe_gemm_q_kernel(
         if (ws_dt == RAD_F32)  return reinterpret_cast<const float*>(WS)[idx];
         if (ws_dt == RAD_BF16) return bf16_to_f32(reinterpret_cast<const uint16_t*>(WS)[idx]);
         if (ws_dt == RAD_F16)  return f16_to_f32(reinterpret_cast<const uint16_t*>(WS)[idx]);
-        if (ws_dt == RAD_U8)   return ue8m0_to_f32(reinterpret_cast<const uint8_t*>(WS)[idx]);
+        if (ws_dt == RAD_U8 || ws_dt == RAD_E8M0) return ue8m0_to_f32(reinterpret_cast<const uint8_t*>(WS)[idx]);
         return 1.0f;
     };
 
@@ -839,8 +839,13 @@ static int launch_moe_gemm_q(const RadArgs* a, RadStream stream, int mode) {
     const int64_t parts = cu_geti_or(a, "parts", 1);
     const int64_t n_expert = cu_geti_or(a, "n_expert", 0);
     const int64_t top_k = cu_geti_or(a, "top_k", 1);
-    const int64_t w_grp = cu_geti_or(a, "group", mode == 2 ? 32 : 128);
-    const int64_t a_grp = cu_geti_or(a, "a_group", w_grp);
+    int64_t w_grp = cu_geti_or(a, "group", mode == 2 ? 32 : 128);
+    int64_t a_grp = cu_geti_or(a, "a_group", w_grp);
+    if (mode == 1 && WS0 && (WS0->dtype == RAD_E8M0 || WS0->dtype == RAD_U8)) {
+        const int64_t ws_cols = WS0->rank >= 3 ? WS0->shape[2] : 0;
+        if (ws_cols > 0 && K0 > 0 && (K0 % ws_cols) == 0) w_grp = K0 / ws_cols;
+        else w_grp = 32;
+    }
     if (N0 <= 0 || K0 <= 0 || N1 <= 0 || K1 <= 0 || parts <= 0 || n_expert <= 0 || top_k <= 0 ||
         w_grp <= 0 || a_grp <= 0 || (K0 % w_grp) != 0 || (K1 % w_grp) != 0)
         return RAD_E_SHAPE;
@@ -851,6 +856,11 @@ static int launch_moe_gemm_q(const RadArgs* a, RadStream stream, int mode) {
     const int64_t M = T / top_k;
     const int64_t AR = sorted_a ? T : M;
     if (T <= 0 || M <= 0 || cu_numel(ST) < T || cu_numel(OFF) < n_expert + 1) return RAD_E_SHAPE;
+
+    if (AS) {
+        const int64_t as_cols = AS->rank >= 2 ? AS->shape[AS->rank - 1] : (cu_numel(AS) / AR);
+        if (as_cols > 0 && (K % as_cols) == 0) a_grp = K / as_cols;
+    }
 
     int64_t a_ld = 0, as_ld = K / a_grp, y_ld = 0;
     if (!cu_row_pitch(A, K, AR, &a_ld) || !cu_row_pitch(Y, N, T, &y_ld)) return RAD_E_STRIDE;
@@ -903,7 +913,7 @@ static int launch_moe_gemm_q(const RadArgs* a, RadStream stream, int mode) {
         return cudaGetLastError() == cudaSuccess ? RAD_OK : RAD_E_DEVICE;
     }
 #ifdef CU_HAVE_SM120A
-    if (mode == 1 && cc == 120 &&
+    if (mode == 1 && w_grp == 128 && (!WS0 || (WS0->dtype != RAD_E8M0 && WS0->dtype != RAD_U8)) && cc == 120 &&
         cu_bw_launch_moe_gemm_fp8a8(
             cs, (const uint8_t*)A->data, AS ? (const float*)AS->data : nullptr, (int)a_grp,
             (const uint8_t*)W0->data, WS0 ? WS0->data : nullptr, WS0 ? WS0->dtype : RAD_F32,
@@ -927,7 +937,9 @@ static int launch_moe_gemm_q(const RadArgs* a, RadStream stream, int mode) {
     }
 #endif
 #ifdef CU_HAVE_SM89
-    if (mode == 1 && cc >= 89 &&
+    const bool tc_moe_fp8_ok = (mode == 1) && (w_grp == 128) &&
+                               (!WS0 || (WS0->dtype != RAD_E8M0 && WS0->dtype != RAD_U8));
+    if (tc_moe_fp8_ok && cc >= 89 &&
         cu_ada_launch_moe_gemm_fp8a8(
             cs, (const uint8_t*)A->data, AS ? (const float*)AS->data : nullptr, (int)a_grp,
             (const uint8_t*)W0->data, WS0 ? WS0->data : nullptr, WS0 ? WS0->dtype : RAD_F32,
@@ -951,7 +963,7 @@ static int launch_moe_gemm_q(const RadArgs* a, RadStream stream, int mode) {
     }
 #endif
 #ifdef CU_HAVE_SM80
-    if (mode == 1 && cc >= 80 &&
+    if (mode == 1 && w_grp == 128 && (!WS0 || (WS0->dtype != RAD_E8M0 && WS0->dtype != RAD_U8)) && cc >= 80 &&
         cu_amp_launch_moe_gemm_fp8a8(
             cs, (const uint8_t*)A->data, AS ? (const float*)AS->data : nullptr, (int)a_grp,
             (const uint8_t*)W0->data, WS0 ? WS0->data : nullptr, WS0 ? WS0->dtype : RAD_F32,

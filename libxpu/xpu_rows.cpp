@@ -32,7 +32,7 @@ static const RadConstraint cXpuGemmQI8[] = {
     C_IN("dtype", "i8a8h i8a8"), C_GE("group", 32), C_GE("M", 1), C_GE("N", 1), C_GE("K", 32),
 };
 static const RadConstraint cXpuGemmQFp8[] = {
-    C_IN("dtype", "fp8a8 fp8a8f32"), C_GE("group", 32), C_GE("M", 1), C_GE("N", 1), C_GE("K", 32),
+    C_IN("dtype", "fp8a8 fp8a8f32 mxfp8a8"), C_GE("group", 32), C_GE("M", 1), C_GE("N", 1), C_GE("K", 32),
 };
 static const RadConstraint cXpuGemmQMxfp4[] = {
     C_IN("dtype", "mxfp4a8"), C_EQ("group", 32), C_DIV("K", 32), C_GE("M", 1), C_GE("N", 1),
@@ -117,7 +117,7 @@ static const RadConstraint cXpuMoeQI8[] = {
     C_GE("n_expert", 1), C_GE("top_k", 1),
 };
 static const RadConstraint cXpuMoeQFp8[] = {
-    C_IN("dtype", "fp8a8 fp8a8f32"), C_GE("group", 32), C_GE("M", 1), C_GE("N", 1), C_GE("K", 32),
+    C_IN("dtype", "fp8a8 fp8a8f32 mxfp8a8"), C_GE("group", 32), C_GE("M", 1), C_GE("N", 1), C_GE("K", 32),
     C_GE("n_expert", 1), C_GE("top_k", 1),
 };
 static const RadConstraint cXpuMoeQMxfp4[] = {

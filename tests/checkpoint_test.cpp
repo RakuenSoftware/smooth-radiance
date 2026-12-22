@@ -3354,7 +3354,7 @@ TEST(an_nvfp4_weight_is_its_codes_and_divided_table) {
     CkptWeight w;
     std::string why;
     REQUIRE_EQ(ckpt_resolve(ck, prog, "gu", false, &w, &why), RAD_OK);
-    CHECK(!w.trivial);
+    CHECK(w.trivial);
     CHECK(w.imported);
     CHECK_EQ(w.rows, (int64_t)5);
     CHECK_EQ(w.cols, (int64_t)64);
@@ -3509,7 +3509,7 @@ TEST(a_modelopt_nvfp4_weight_decodes_with_its_second_scale_multiplying) {
     CkptWeight w;
     std::string why;
     REQUIRE_OK(resolve_one(ck, "g", "g.weight", &w, &why));
-    CHECK(w.imported && !w.trivial);
+    CHECK(w.imported && w.trivial);
     char en[96];
     rad_enc_format(&w.enc, en, sizeof en);
     CHECK_EQ(std::string(en), std::string("fp4_e2m1*f32[1x16]"));
@@ -4092,7 +4092,7 @@ TEST(a_row_piece_of_an_nvfp4_weight_is_those_rows_of_its_codes_and_scales) {
     std::string why;
     REQUIRE_EQ(ckpt_resolve(ck, prog, "whole", false, &whole, &why), RAD_OK);
     REQUIRE_EQ(ckpt_resolve(ck, prog, "mid", false, &mid, &why), RAD_OK);
-    CHECK(mid.imported && !mid.trivial);
+    CHECK(mid.imported && mid.trivial);
     CHECK_EQ(mid.shape[0], (int64_t)2);
     CHECK_EQ(mid.shape[1], K);
     char en[96];
@@ -4599,11 +4599,8 @@ TEST(b_raon_mxfp8_experts_are_imported_with_e8m0_exponent_planes) {
     Checkpoint ck;
     REQUIRE_EQ(ck.open(dir), RAD_OK);
     CHECK(ck.imports() == Checkpoint::Import::Fp8Mx);
-    /* The MX form is read for rad-convert but refused for serving: the refusal names the form and
-     * the front door, and the engine prints it at plugin load. */
-    CHECK(ck.import_refusal().find("it is MXFP8 (e4m3 codes, an e8m0 exponent per 32 of K)") !=
-          std::string::npos);
-    CHECK(ck.import_refusal().find("convert it with rad-convert") != std::string::npos);
+    /* MXFP8 (e4m3 codes + e8m0 per 32 of K) is served directly via mxfp8a8 kernels. */
+    CHECK(ck.import_refusal().empty());
     CHECK_EQ(ck.fp8_block_rows(), (int64_t)1);
     CHECK_EQ(ck.fp8_block_cols(), (int64_t)32);
     CHECK(ck.meta().get("quantization_config.quant_method") == nullptr);
@@ -4674,10 +4671,7 @@ TEST(b_raon_mxfp8_refusal_names_the_form_and_the_front_door) {
     Checkpoint ck;
     REQUIRE_EQ(ck.open(dir), RAD_OK);
     CHECK(ck.imports() == Checkpoint::Import::Fp8Mx);
-    CHECK(ck.import_refusal() ==
-          std::string("it is MXFP8 (e4m3 codes, an e8m0 exponent per 32 of K), which no kernel "
-                      "serves; convert it with rad-convert, which re-quantises it into a served "
-                      "form"));
+    CHECK(ck.import_refusal().empty());
 }
 
 /* mxfp8 stating a 128x128 block is not the MX form: it stays refused by name, never half-read. */

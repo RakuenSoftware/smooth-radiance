@@ -172,8 +172,13 @@ int launch_moe_gemm_q(const RadArgs* a, RadStream stream) {
     const int64_t K1 = geti_or(a, "K_odd", K0);
     const int64_t n_expert = geti_or(a, "n_expert", 0);
     const int64_t top_k = geti_or(a, "top_k", 1);
-    const int64_t w_grp = geti_or(a, "group", MODE == XMQ_MXFP4 ? 32 : 128);
-    const int64_t a_grp = geti_or(a, "a_group", w_grp);
+    int64_t w_grp = geti_or(a, "group", MODE == XMQ_MXFP4 ? 32 : 128);
+    int64_t a_grp = geti_or(a, "a_group", w_grp);
+    if (MODE == XMQ_FP8 && WS0 && (WS0->dtype == RAD_E8M0 || WS0->dtype == RAD_U8)) {
+        const int64_t ws_cols = WS0->rank >= 3 ? WS0->shape[2] : 0;
+        if (ws_cols > 0 && K0 > 0 && (K0 % ws_cols) == 0) w_grp = K0 / ws_cols;
+        else w_grp = 32;
+    }
     if (N0 <= 0 || K0 <= 0 || N1 <= 0 || K1 <= 0 || n_expert <= 0 || top_k <= 0 ||
         w_grp <= 0 || a_grp <= 0 || (K0 % w_grp) != 0 || (K1 % w_grp) != 0)
         return RAD_E_SHAPE;
@@ -183,6 +188,10 @@ int launch_moe_gemm_q(const RadArgs* a, RadStream stream) {
     int64_t T = 0, AR = 0, Mas = 0;
     const int64_t y_ld = rows_pitch(Y, N, &T);
     const int64_t a_ld = rows_pitch(A, K, &AR);
+    if (AS && AR > 0) {
+        const int64_t as_cols = AS->rank >= 2 ? AS->shape[AS->rank - 1] : (numel(AS) / AR);
+        if (as_cols > 0 && (K % as_cols) == 0) a_grp = K / as_cols;
+    }
     const int64_t as_ld = AS ? rows_pitch(AS, K / a_grp, &Mas) : (K / a_grp);
     if (y_ld < 0 || a_ld < 0 || as_ld < 0 || T <= 0 || AR <= 0) return RAD_E_STRIDE;
 
