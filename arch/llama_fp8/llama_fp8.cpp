@@ -160,7 +160,7 @@ static bool is_imported_vllm_quant(const char* q) {
     return std::strcmp(q, "compressed-tensors") == 0 || std::strcmp(q, "awq") == 0 ||
            std::strcmp(q, "gptq") == 0 || std::strcmp(q, "auto-round") == 0 ||
            std::strcmp(q, "fbgemm_fp8") == 0 || std::strcmp(q, "modelopt") == 0 ||
-           std::strcmp(q, "quark") == 0;
+           std::strcmp(q, "quark") == 0 || std::strcmp(q, "mxfp8") == 0;
 }
 
 static int check_format(const RadModelMeta* meta) {

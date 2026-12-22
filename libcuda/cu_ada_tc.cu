@@ -1160,6 +1160,346 @@ int cu_ada_launch_gemm_fp8a8(
     return 1;
 }
 
+/* ================================================================== 1b. Ada/Blackwell MXFP8A8
+ * Native m16n8k32 FP8 Tensor Core prefill (M > 16, K % 128 == 0, G = 32, a_grp = 32 or 128)
+ * and 1-warp-per-row 16B streaming decode GEMV with HW cvt.rn.f16x2.e4m3x2 & PDL2 (M <= 16). */
+namespace {
+
+template <bool A_G32>
+struct AdaMxfp8Smem {
+    uint8_t sA[2][128 * 128];   /* 32,768 B */
+    uint8_t sB[2][64 * 128];    /* 16,384 B */
+    float   sAS[A_G32 ? 4 : 1][128]; /* 2,048 B or 512 B */
+    float   sBS[4][64];         /*  1,024 B -> 50,688 B (a_grp>=128) or 52,224 B (a_grp=32) */
+};
+
+template <bool A_G32>
+__global__ __launch_bounds__(256) void ada_gemm_mxfp8a8_tc128_kernel(
+    const uint8_t* __restrict__ A, const float* __restrict__ AS, int a_grp,
+    const uint8_t* __restrict__ B, const uint8_t* __restrict__ BS, uint16_t* __restrict__ Y,
+    int M, int N, int K, int a_ld, int b_ld, int y_ld, int as_ld, int bs_ld) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    extern __shared__ uint8_t sm_raw[];
+    AdaMxfp8Smem<A_G32>* sm = reinterpret_cast<AdaMxfp8Smem<A_G32>*>(sm_raw);
+
+    const int tid   = (int)threadIdx.x;
+    const int warp  = tid >> 5;
+    const int lane  = tid & 31;
+    const int gid   = lane >> 2;
+    const int tid_g = lane & 3;
+    const int wy    = warp >> 1;  /* 0..3 -> 32 M-rows */
+    const int wx    = warp & 1;   /* 0..1 -> 32 N-cols */
+
+    const int num_m = (M + 127) >> 7;
+    const int num_n = (N + 63) >> 6;
+    const int lin   = (int)blockIdx.x;
+    const int gsize = 8 * num_m;
+    const int grp   = lin / gsize;
+    const int rem   = lin - grp * gsize;
+    const int n_in_g = (grp * 8 + 8 <= num_n) ? 8 : (num_n - grp * 8);
+    const int by    = rem / n_in_g;
+    const int bx    = grp * 8 + (rem - by * n_in_g);
+
+    const int m0 = by * 128;
+    const int n0 = bx * 64;
+    const int m_lim = (M - m0 < 128) ? (M - m0) : 128;
+    const int nstage = K >> 7;  /* 128 elements = 4 MXFP8 groups per stage */
+
+    float acc[2][4][4];
+#pragma unroll
+    for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt)
+#pragma unroll
+            for (int c = 0; c < 4; ++c) acc[mt][nt][c] = 0.0f;
+
+    const int r_sub = tid >> 3;
+    const int c_16  = (tid & 7) << 4;
+
+    auto issue_stage = [&](int st, int s) {
+        const int k0 = s << 7;
+#pragma unroll
+        for (int r0 = 0; r0 < 128; r0 += 32) {
+            const int r = r0 + r_sub;
+            const int gm = m0 + r;
+            ada_cp_async16(sm->sA[st] + ada_sw128(r, c_16),
+                           (gm < M) ? (A + (size_t)gm * a_ld + k0 + c_16) : A, gm < M);
+        }
+#pragma unroll
+        for (int r0 = 0; r0 < 64; r0 += 32) {
+            const int r = r0 + r_sub;
+            const int gn = n0 + r;
+            ada_cp_async16(sm->sB[st] + ada_sw128(r, c_16),
+                           (gn < N) ? (B + (size_t)gn * b_ld + k0 + c_16) : B, gn < N);
+        }
+        ada_cp_commit();
+    };
+
+    issue_stage(0, 0);
+
+    for (int s = 0; s < nstage; ++s) {
+        const int st = s & 1;
+        ada_cp_wait<0>();
+        /* Load 4 UE8M0 scale columns for 64 N-rows (256 threads -> 1 thread per (ks, n)) */
+        {
+            const int ks = tid >> 6;  /* 0..3 */
+            const int nr = tid & 63;  /* 0..63 */
+            const int gn = n0 + nr;
+            sm->sBS[ks][nr] = (gn < N && BS) ? ue8m0_to_f32(BS[(size_t)gn * bs_ld + (s * 4 + ks)]) : 1.0f;
+        }
+        if constexpr (A_G32) {
+            for (int idx = tid; idx < 4 * 128; idx += 256) {
+                const int ks = idx >> 7;
+                const int mr = idx & 127;
+                const int gm = m0 + mr;
+                sm->sAS[ks][mr] = (gm < M && AS) ? AS[(size_t)gm * as_ld + (s * 4 + ks)] : 1.0f;
+            }
+        } else {
+            if (tid < 128) {
+                const int gm = m0 + tid;
+                sm->sAS[0][tid] = (gm < M && AS) ? AS[(size_t)gm * as_ld + ((s * 128) / a_grp)] : 1.0f;
+            }
+        }
+        __syncthreads();
+
+        if (s + 1 < nstage) issue_stage(st ^ 1, s + 1);
+
+#pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+            const int k_byte = ks * 32;
+            uint32_t a0[2], a1[2], a2[2], a3[2];
+#pragma unroll
+            for (int mt = 0; mt < 2; ++mt) {
+                const int ar = wy * 32 + mt * 16 + (lane & 15);
+                const int ac = k_byte + ((lane >> 4) << 4);
+                ada_ldsm4(a0[mt], a1[mt], a2[mt], a3[mt], ada_smem_addr(sm->sA[st] + ada_sw128(ar, ac)));
+            }
+            const int as_k = A_G32 ? ks : 0;
+            const float sa0_0 = sm->sAS[as_k][wy * 32 + 0  + gid];
+            const float sa1_0 = sm->sAS[as_k][wy * 32 + 8  + gid];
+            const float sa0_1 = sm->sAS[as_k][wy * 32 + 16 + gid];
+            const float sa1_1 = sm->sAS[as_k][wy * 32 + 24 + gid];
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                const int br = wx * 32 + nt * 8 + (lane & 7);
+                const int bc = k_byte + (((lane >> 3) & 1) << 4);
+                uint32_t b0, b1;
+                ada_ldsm2(b0, b1, ada_smem_addr(sm->sB[st] + ada_sw128(br, bc)));
+                const int nc0 = wx * 32 + nt * 8 + 2 * tid_g;
+                const float sb0 = sm->sBS[ks][nc0];
+                const float sb1 = sm->sBS[ks][nc0 + 1];
+                float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
+                ada_mma_e4m3(c0, c1, c2, c3, a0[0], a1[0], a2[0], a3[0], b0, b1);
+                acc[0][nt][0] = fmaf(c0 * sa0_0, sb0, acc[0][nt][0]);
+                acc[0][nt][1] = fmaf(c1 * sa0_0, sb1, acc[0][nt][1]);
+                acc[0][nt][2] = fmaf(c2 * sa1_0, sb0, acc[0][nt][2]);
+                acc[0][nt][3] = fmaf(c3 * sa1_0, sb1, acc[0][nt][3]);
+                float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+                ada_mma_e4m3(d0, d1, d2, d3, a0[1], a1[1], a2[1], a3[1], b0, b1);
+                acc[1][nt][0] = fmaf(d0 * sa0_1, sb0, acc[1][nt][0]);
+                acc[1][nt][1] = fmaf(d1 * sa0_1, sb1, acc[1][nt][1]);
+                acc[1][nt][2] = fmaf(d2 * sa1_1, sb0, acc[1][nt][2]);
+                acc[1][nt][3] = fmaf(d3 * sa1_1, sb1, acc[1][nt][3]);
+            }
+        }
+        if (s + 1 < nstage) __syncthreads();
+    }
+
+    const bool y_vec2 = ((y_ld & 1) == 0) && (((uintptr_t)Y & 3u) == 0u);
+#pragma unroll
+    for (int mt = 0; mt < 2; ++mt) {
+        const int mr0 = wy * 32 + mt * 16 + gid;
+        const int mr1 = mr0 + 8;
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            const int nc0 = n0 + wx * 32 + nt * 8 + 2 * tid_g;
+            const int nc1 = nc0 + 1;
+            if (y_vec2 && nc1 < N) {
+                if (mr0 < m_lim)
+                    *reinterpret_cast<uint32_t*>(Y + (size_t)(m0 + mr0) * y_ld + nc0) =
+                        ada_pack_bf16x2(acc[mt][nt][0], acc[mt][nt][1]);
+                if (mr1 < m_lim)
+                    *reinterpret_cast<uint32_t*>(Y + (size_t)(m0 + mr1) * y_ld + nc0) =
+                        ada_pack_bf16x2(acc[mt][nt][2], acc[mt][nt][3]);
+            } else {
+                if (mr0 < m_lim) {
+                    if (nc0 < N) Y[(size_t)(m0 + mr0) * y_ld + nc0] = f32_to_bf16(acc[mt][nt][0]);
+                    if (nc1 < N) Y[(size_t)(m0 + mr0) * y_ld + nc1] = f32_to_bf16(acc[mt][nt][1]);
+                }
+                if (mr1 < m_lim) {
+                    if (nc0 < N) Y[(size_t)(m0 + mr1) * y_ld + nc0] = f32_to_bf16(acc[mt][nt][2]);
+                    if (nc1 < N) Y[(size_t)(m0 + mr1) * y_ld + nc1] = f32_to_bf16(acc[mt][nt][3]);
+                }
+            }
+        }
+    }
+#endif
+}
+
+/* 1-warp-per-row 16B streaming MXFP8 decode GEMV (M <= 16):
+ * 4 warps = 128 threads -> 4 output rows/CTA.
+ * 32 lanes x 16 bytes = 512 bytes = 16 MXFP8 groups of 32 per step (2 lanes per group).
+ * Uses HW cvt.rn.f16x2.e4m3x2 + ld_cs_u4 + PDL2 prefetch. */
+template <int MT>
+__global__ __launch_bounds__(128) void ada_gemm_mxfp8_decode_wpr_kernel(
+    const uint8_t* __restrict__ A, const float* __restrict__ AS, int a_grp,
+    const uint8_t* __restrict__ B, const uint8_t* __restrict__ BS, uint16_t* __restrict__ Y,
+    int M, int N, int K, int a_ld, int b_ld, int y_ld, int as_ld, int bs_ld) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    __shared__ __align__(16) uint4 sA[MT > 1 ? MT : 1][MT > 1 ? 32 : 1];
+
+    const int tid  = (int)threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int sg   = lane >> 1;  /* 0..15 -> MXFP8 group offset within 512B step */
+    const int kl   = lane & 1;   /* 0..1 -> low/high 16 bytes of 32-element group */
+
+    const int n = (int)blockIdx.x * 4 + wave;
+    const bool live = n < N;
+    const uint8_t* b_row = live ? (B + (size_t)n * b_ld) : B;
+    const int ngrp = K >> 5;
+
+    uint4 pre_bv = make_uint4(0u, 0u, 0u, 0u);
+    if (live && sg < ngrp) pre_bv = ld_cs_u4(b_row + (size_t)lane * 16);
+    pdl_wait();
+
+    float acc[MT];
+#pragma unroll
+    for (int m = 0; m < MT; ++m) acc[m] = 0.0f;
+
+    auto dot16 = [](uint4 av, uint4 bv) -> float {
+        const uint32_t aw[4] = { av.x, av.y, av.z, av.w };
+        const uint32_t bw[4] = { bv.x, bv.y, bv.z, bv.w };
+        float sum = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float a0, a1, a2, a3, b0, b1, b2, b3;
+            ada_e4m3x2_to_f32((uint16_t)(aw[i] & 0xFFFFu), a0, a1);
+            ada_e4m3x2_to_f32((uint16_t)(bw[i] & 0xFFFFu), b0, b1);
+            ada_e4m3x2_to_f32((uint16_t)(aw[i] >> 16),     a2, a3);
+            ada_e4m3x2_to_f32((uint16_t)(bw[i] >> 16),     b2, b3);
+            sum = fmaf(a0, b0, sum);
+            sum = fmaf(a1, b1, sum);
+            sum = fmaf(a2, b2, sum);
+            sum = fmaf(a3, b3, sum);
+        }
+        return sum;
+    };
+
+    for (int g0 = 0; g0 < ngrp; g0 += 16) {
+        const int g = g0 + sg;
+        const bool g_ok = live && (g < ngrp);
+        if constexpr (MT == 1) {
+            float sub = 0.0f;
+            if (g_ok) {
+                const uint4 bv = (g0 == 0) ? pre_bv : ld_cs_u4(b_row + (size_t)g0 * 32 + (size_t)lane * 16);
+                const uint4 av = *reinterpret_cast<const uint4*>(A + (size_t)g0 * 32 + (size_t)lane * 16);
+                sub = dot16(av, bv);
+            }
+            sub += __shfl_xor_sync(0xFFFFFFFFu, sub, 1);
+            if (g_ok && kl == 0) {
+                const float sb = BS ? ue8m0_to_f32(BS[(size_t)n * bs_ld + g]) : 1.0f;
+                const float sa = AS ? AS[(g * 32) / a_grp] : 1.0f;
+                acc[0] = fmaf(sub * sa, sb, acc[0]);
+            }
+        } else {
+            const int rem_u = ((ngrp - g0) * 32) >> 4;
+            const int load_u = rem_u < 32 ? rem_u : 32;
+            for (int idx = tid; idx < MT * load_u; idx += 128) {
+                const int r = idx / load_u;
+                const int c = idx % load_u;
+                const int rr = r < M ? r : (M - 1);
+                sA[r][c] = *reinterpret_cast<const uint4*>(A + (size_t)rr * a_ld + (size_t)g0 * 32 + (size_t)c * 16);
+            }
+            __syncthreads();
+
+            uint4 bv = g_ok ? ((g0 == 0) ? pre_bv : ld_cs_u4(b_row + (size_t)g0 * 32 + (size_t)lane * 16))
+                            : make_uint4(0u, 0u, 0u, 0u);
+            const float sb = (g_ok && kl == 0) ? (BS ? ue8m0_to_f32(BS[(size_t)n * bs_ld + g]) : 1.0f) : 0.0f;
+            const int ag = (g * 32) / a_grp;
+#pragma unroll
+            for (int m = 0; m < MT; ++m) {
+                float sub = g_ok ? dot16(sA[m][lane], bv) : 0.0f;
+                sub += __shfl_xor_sync(0xFFFFFFFFu, sub, 1);
+                if (g_ok && kl == 0 && m < M) {
+                    const float sa = AS ? AS[(size_t)m * as_ld + ag] : 1.0f;
+                    acc[m] = fmaf(sub * sa, sb, acc[m]);
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    /* Reduce across the 16 sub-groups (even lanes 0,2,4,...,30 hold sums). */
+#pragma unroll
+    for (int m = 0; m < MT; ++m) {
+        acc[m] += __shfl_down_sync(0xFFFFFFFFu, acc[m], 2);
+        acc[m] += __shfl_down_sync(0xFFFFFFFFu, acc[m], 4);
+        acc[m] += __shfl_down_sync(0xFFFFFFFFu, acc[m], 8);
+        acc[m] += __shfl_down_sync(0xFFFFFFFFu, acc[m], 16);
+    }
+
+    pdl_launch_dependents();
+    if (live && lane == 0) {
+#pragma unroll
+        for (int m = 0; m < MT; ++m)
+            if (m < M) Y[(size_t)m * y_ld + n] = f32_to_bf16(acc[m]);
+    }
+#endif
+}
+
+}  // namespace
+
+int cu_ada_launch_gemm_mxfp8a8(
+    cudaStream_t cs,
+    const uint8_t* A, const float* AS, int a_grp,
+    const uint8_t* B, const uint8_t* BS, uint16_t* Y,
+    int M, int N, int K, int a_ld, int b_ld, int y_ld, int as_ld, int bs_ld) {
+    if ((K & 31) != 0) return 0;
+    const bool aln16 = ((((uintptr_t)A | (uintptr_t)B) & 15u) == 0u) && (((a_ld | b_ld) & 15) == 0);
+    if (!aln16) return 0;
+
+    const bool tc_ok = (K & 127) == 0 && (a_grp == 32 || (a_grp >= 128 && (a_grp & 127) == 0));
+    if (M <= 8 || (!tc_ok && M <= 16)) {
+        const dim3 grid((unsigned)((N + 3) / 4));
+#define ADA_MX8_DEC(MT)                                                                             \
+    launch_pdl(ada_gemm_mxfp8_decode_wpr_kernel<MT>, grid, dim3(128), 0, cs,                        \
+               A, AS, a_grp, B, BS, Y, M, N, K, a_ld, b_ld, y_ld, as_ld, bs_ld)
+        if (M == 1)      ADA_MX8_DEC(1);
+        else if (M <= 4) ADA_MX8_DEC(4);
+        else if (M <= 8) ADA_MX8_DEC(8);
+        else             ADA_MX8_DEC(16);
+#undef ADA_MX8_DEC
+        return 1;
+    }
+
+    if ((K & 127) == 0 && (a_grp == 32 || (a_grp >= 128 && (a_grp & 127) == 0))) {
+        const bool g32 = (a_grp == 32);
+        auto* kern = g32 ? ada_gemm_mxfp8a8_tc128_kernel<true> : ada_gemm_mxfp8a8_tc128_kernel<false>;
+        const size_t smem_sz = g32 ? sizeof(AdaMxfp8Smem<true>) : sizeof(AdaMxfp8Smem<false>);
+        static std::atomic<int> smem_ok[64][2]{};
+        const int dev = device_index();
+        const int idx = g32 ? 1 : 0;
+        int ok = smem_ok[dev][idx].load(std::memory_order_relaxed);
+        if (ok == 0) {
+            cudaError_t e1 = cudaFuncSetAttribute(kern, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                                  cudaSharedmemCarveoutMaxShared);
+            cudaError_t e2 = cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                                  (int)smem_sz);
+            if (e1 != cudaSuccess || e2 != cudaSuccess) (void)cudaGetLastError();
+            ok = (e2 == cudaSuccess) ? 1 : -1;
+            smem_ok[dev][idx].store(ok, std::memory_order_relaxed);
+        }
+        if (ok <= 0) return 0;
+        const unsigned num_m = (unsigned)((M + 127) / 128);
+        const unsigned num_n = (unsigned)((N + 63) / 64);
+        kern<<<dim3(num_m * num_n), 256, smem_sz, cs>>>(
+            A, AS, a_grp, B, BS, Y, M, N, K, a_ld, b_ld, y_ld, as_ld, bs_ld);
+        return 1;
+    }
+    return 0;
+}
+
 int cu_ada_launch_gemm_mxfp4a8(
     cudaStream_t cs,
     const void* A, uint32_t a_dt, const float* AS, int a_grp,

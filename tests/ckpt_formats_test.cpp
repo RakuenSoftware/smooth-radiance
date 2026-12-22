@@ -189,6 +189,7 @@ TEST(mlx_4bit_auto_detect_and_3d_moe) {
     REQUIRE_EQ(ck.open(dir), RAD_OK);
     CHECK(ck.imports() == Checkpoint::Import::Mlx);
     CHECK(ck.import_refusal().empty());
+    CHECK(ck.meta().quant.empty());
 
     const SrcTensor *codes = nullptr, *scale = nullptr;
     std::string why;
@@ -199,6 +200,28 @@ TEST(mlx_4bit_auto_detect_and_3d_moe) {
     REQUIRE_EQ(ck.import_piece("model.layers.0.experts.weight", &codes, &scale, &why), RAD_OK);
     CHECK(scale == nullptr);
     check_bf16_close(codes, { E, N, K }, ref3d);
+
+    /* Verify expert index slicing through ckpt_resolve on 3D stacked MLX MoE weights. */
+    Program prog;
+    RadNameMap m{};
+    m.declared = "e1";
+    m.mode = RAD_MAP_COPY;
+    m.n_src = 1;
+    m.src[0] = "model.layers.0.experts.weight";
+    m.src_index[0] = 1;
+    for (int i = 1; i < 8; ++i) m.src_index[i] = -1;
+    prog.name_map.push_back(m);
+    CkptWeight ew;
+    REQUIRE_EQ(ckpt_resolve(ck, prog, "e1", false, &ew, &why), RAD_OK);
+    CHECK(ew.trivial);
+    CHECK_EQ(ew.rows, N);
+    CHECK_EQ(ew.cols, K);
+    std::vector<float> got_e1((size_t)(N * K));
+    REQUIRE_EQ(ckpt_rows_f32(ew, 0, N, got_e1.data(), &why), RAD_OK);
+    for (int64_t i = 0; i < N * K; ++i) {
+        const float want = rad_bf16_to_f32(rad_f32_to_bf16(ref3d[(size_t)(N * K + i)]));
+        CHECK(std::fabs(got_e1[(size_t)i] - want) <= 2e-2f);
+    }
 }
 
 TEST(mlx_3bit_6bit_8bit_packing) {

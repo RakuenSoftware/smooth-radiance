@@ -572,7 +572,7 @@ __global__ __launch_bounds__(kSubThr) void gen_quant_act_fp8_kernel(
 }
 
 __global__ __launch_bounds__(256) void gen_rmsnorm_quant_fp8_kernel(
-    const uint16_t* __restrict__ X, const uint16_t* __restrict__ R,
+    const uint16_t* __restrict__ X, uint16_t* __restrict__ R,
     const void* __restrict__ W, int w_f32, uint16_t* __restrict__ Y,
     uint8_t* __restrict__ Q, float* __restrict__ S,
     int M, int N, int G, int nkb, float eps, float wadd,
@@ -585,14 +585,18 @@ __global__ __launch_bounds__(256) void gen_rmsnorm_quant_fp8_kernel(
     const int lane = tid & 31;
 
     const uint16_t* xr = X + (int64_t)row * x_ld;
-    const uint16_t* rr = R ? (R + (int64_t)row * r_ld) : nullptr;
+    uint16_t*       rr = R ? (R + (int64_t)row * r_ld) : nullptr;
     uint16_t*       yr = Y ? (Y + (int64_t)row * y_ld) : nullptr;
     uint8_t*        qr = Q + (int64_t)row * q_ld;
 
     float ss = 0.0f;
     for (int i = tid; i < N; i += 256) {
         float v = gen_bf2f(xr[i]);
-        if (rr) v = gen_bf2f(gen_f2bf(v + gen_bf2f(rr[i])));
+        if (rr) {
+            const uint16_t rb = gen_f2bf(v + gen_bf2f(rr[i]));
+            rr[i] = rb;
+            v = gen_bf2f(rb);
+        }
         ss += v * v;
     }
     ss = gen_wave_sum32(ss);
@@ -608,8 +612,7 @@ __global__ __launch_bounds__(256) void gen_rmsnorm_quant_fp8_kernel(
         float amax = 0.0f;
         for (int i = lane; i < G && c0 + i < N; i += 32) {
             const int col = c0 + i;
-            float v = gen_bf2f(xr[col]);
-            if (rr) v = gen_bf2f(gen_f2bf(v + gen_bf2f(rr[col])));
+            const float v = rr ? gen_bf2f(rr[col]) : gen_bf2f(xr[col]);
             const float gw = (w_f32 ? reinterpret_cast<const float*>(W)[col]
                                     : gen_bf2f(reinterpret_cast<const uint16_t*>(W)[col])) + wadd;
             const uint16_t b = gen_f2bf((v * inv_rms) * gw);
@@ -622,8 +625,7 @@ __global__ __launch_bounds__(256) void gen_rmsnorm_quant_fp8_kernel(
         if (lane == 0) S[(int64_t)row * s_ld + g] = sc;
         for (int i = lane; i < G && c0 + i < N; i += 32) {
             const int col = c0 + i;
-            float v = gen_bf2f(xr[col]);
-            if (rr) v = gen_bf2f(gen_f2bf(v + gen_bf2f(rr[col])));
+            const float v = rr ? gen_bf2f(rr[col]) : gen_bf2f(xr[col]);
             const float gw = (w_f32 ? reinterpret_cast<const float*>(W)[col]
                                     : gen_bf2f(reinterpret_cast<const uint16_t*>(W)[col])) + wadd;
             const float bv = gen_bf2f(gen_f2bf((v * inv_rms) * gw));
@@ -1468,8 +1470,8 @@ extern "C" int gen_rad_quant_act_fp8(const RadArgs* a, RadStream stream) {
 }
 
 extern "C" int gen_rad_rmsnorm_quant_fp8(const RadArgs* a, RadStream stream) {
-    const RadTensor *X = gen_opt(a, 0), *W = gen_opt(a, 1), *R = gen_opt(a, 2),
-                    *Y = gen_opt(a, 3), *Q = gen_opt(a, 4), *S = gen_opt(a, 5);
+    const RadTensor *X = gen_opt(a, 0), *R = gen_opt(a, 1), *W = gen_opt(a, 2),
+                    *Q = gen_opt(a, 3), *S = gen_opt(a, 4), *Y = gen_opt(a, 5);
     if (!X || !W || !Q || !S) return GEN_NO(RAD_E_INVAL);
     if (X->dtype != RAD_BF16 || (W->dtype != RAD_F32 && W->dtype != RAD_BF16) ||
         Q->dtype != RAD_F8E4M3 || S->dtype != RAD_F32 ||
@@ -1491,7 +1493,7 @@ extern "C" int gen_rad_rmsnorm_quant_fp8(const RadArgs* a, RadStream stream) {
     const float eps  = (float)gen_getf(a, "eps", 1e-6);
     const float wadd = (float)gen_getf(a, "wadd", 0.0);
     return GEN_EMIT(stream, gen_rmsnorm_quant_fp8_kernel, dim3((unsigned)M), dim3(256), 0,
-                    (const uint16_t*)X->data, R ? (const uint16_t*)R->data : nullptr,
+                    (const uint16_t*)X->data, R ? (uint16_t*)R->data : nullptr,
                     W->data, (int)(W->dtype == RAD_F32), Y ? (uint16_t*)Y->data : nullptr,
                     (uint8_t*)Q->data, (float*)S->data,
                     (int)M, (int)n, (int)G, (int)nkb, eps, wadd,
@@ -1499,7 +1501,7 @@ extern "C" int gen_rad_rmsnorm_quant_fp8(const RadArgs* a, RadStream stream) {
 }
 
 extern "C" int gen_rad_gated_quant_fp8(const RadArgs* a, RadStream stream) {
-    const RadTensor *GU = gen_opt(a, 0), *Y = gen_opt(a, 1), *Q = gen_opt(a, 2), *S = gen_opt(a, 3);
+    const RadTensor *GU = gen_opt(a, 0), *Q = gen_opt(a, 1), *S = gen_opt(a, 2), *Y = gen_opt(a, 3);
     if (!GU || !Q || !S) return GEN_NO(RAD_E_INVAL);
     if (GU->dtype != RAD_BF16 || Q->dtype != RAD_F8E4M3 || S->dtype != RAD_F32 ||
         (Y && Y->dtype != RAD_BF16))

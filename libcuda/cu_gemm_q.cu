@@ -1036,6 +1036,13 @@ extern "C" int cu_rad_gemm_fp8a8(const RadArgs* a, RadStream stream) {
     }
 #endif
 #ifdef CU_HAVE_SM89
+    if (G == 32 && bs_rblk == 1 && (bs_dt == RAD_E8M0 || bs_dt == RAD_U8) && cc >= 89 &&
+        cu_ada_launch_gemm_mxfp8a8(cs, (const uint8_t*)A->data, (const float*)AS->data, (int)a_grp,
+                                   (const uint8_t*)B->data, (const uint8_t*)BS->data,
+                                   (uint16_t*)Y->data, (int)M, (int)N, (int)K,
+                                   (int)a_ld, (int)b_ld, (int)y_ld, (int)as_ld, (int)bs_ld)) {
+        return cudaGetLastError() == cudaSuccess ? RAD_OK : RAD_E_DEVICE;
+    }
     if (tc_fp8_ok && cc >= 89 &&
         cu_ada_launch_gemm_fp8a8(cs, (const uint8_t*)A->data, (const float*)AS->data,
                                  (const uint8_t*)B->data, BS->data, bs_dt, bs_rblk,

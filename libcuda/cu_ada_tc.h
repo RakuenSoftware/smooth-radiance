@@ -22,6 +22,15 @@ int cu_ada_launch_gemm_fp8a8(
     const void* BS, uint32_t bs_dt, int bs_rblk, uint16_t* Y,
     int M, int N, int K, int G, int a_ld, int b_ld, int y_ld, int as_ld, int bs_ld);
 
+/* Ada sm_89+ MXFP8 (E4M3 x E4M3 + UE8M0[1x32] -> FP32) GEMM:
+ *   - M > 16:  128x64 2-stage cp.async + XOR-128B ldmatrix + native m16n8k32 FP8 TC per 32-block
+ *   - M <= 16: 1-warp-per-row 16B streaming decode GEMV with HW cvt.rn.f16x2.e4m3x2 & PDL2 */
+int cu_ada_launch_gemm_mxfp8a8(
+    cudaStream_t cs,
+    const uint8_t* A, const float* AS, int a_grp,
+    const uint8_t* B, const uint8_t* BS, uint16_t* Y,
+    int M, int N, int K, int a_ld, int b_ld, int y_ld, int as_ld, int bs_ld);
+
 /* Ada sm_89 MXFP4 (E4M3 x E2M1 + UE8M0 -> FP32) GEMM:
  *   - M > 16 (A=FP8): 128x64 2-stage cp.async + __byte_perm e2m1->e4m3 + FP8 TC (41 KiB -> 2 CTAs/SM)
  *   - M <= 16 (A=FP8 or BF16): vectorized 16B streaming decode GEMV with HW cvt.rn.f16x2.e4m3x2 */
