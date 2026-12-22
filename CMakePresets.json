@@ -13,14 +13,14 @@
       "displayName": "AddressSanitizer + UBSan, host backend, in build-asan/",
       "inherits": "default",
       "binaryDir": "${sourceDir}/build-asan",
-      "cacheVariables": { "RAD_ASAN": "ON", "RAD_TSAN": "OFF", "RAD_WITH_HIP": "OFF", "RAD_WITH_CUDA": "OFF" }
+      "cacheVariables": { "RAD_ASAN": "ON", "RAD_TSAN": "OFF", "RAD_WITH_HIP": "OFF", "RAD_WITH_CUDA": "OFF", "RAD_WITH_XPU": "OFF" }
     },
     {
       "name": "tsan",
       "displayName": "ThreadSanitizer, host backend, in build-tsan/",
       "inherits": "default",
       "binaryDir": "${sourceDir}/build-tsan",
-      "cacheVariables": { "RAD_TSAN": "ON", "RAD_ASAN": "OFF", "RAD_WITH_HIP": "OFF", "RAD_WITH_CUDA": "OFF" }
+      "cacheVariables": { "RAD_TSAN": "ON", "RAD_ASAN": "OFF", "RAD_WITH_HIP": "OFF", "RAD_WITH_CUDA": "OFF", "RAD_WITH_XPU": "OFF" }
     },
     {
       "name": "smoothllm-gfx1100",
@@ -75,6 +75,7 @@
         "CMAKE_BUILD_TYPE": "Release",
         "RAD_WITH_HIP": "OFF",
         "RAD_WITH_CUDA": "ON",
+        "RAD_WITH_XPU": "OFF",
         "RAD_CUDA_ARCHITECTURES": "60;61;75;80;86;89;90;120",
         "RAD_WITH_FFMPEG": "ON",
         "CMAKE_INSTALL_PREFIX": "/opt/radiance"
@@ -89,7 +90,25 @@
         "CMAKE_BUILD_TYPE": "Release",
         "RAD_WITH_HIP": "OFF",
         "RAD_WITH_CUDA": "ON",
+        "RAD_WITH_XPU": "OFF",
         "RAD_CUDA_ARCHITECTURES": "120",
+        "RAD_WITH_FFMPEG": "ON",
+        "CMAKE_INSTALL_PREFIX": "/opt/radiance"
+      }
+    },
+    {
+      "name": "smoothllm-xpu",
+      "displayName": "SmoothLLM Release build for Intel GPUs (SYCL / Level Zero / oneMKL: Gen12+ iGPU, Arc, Battlemage, Max)",
+      "inherits": "default",
+      "binaryDir": "${sourceDir}/build-xpu",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_C_COMPILER": "icx",
+        "CMAKE_CXX_COMPILER": "icpx",
+        "RAD_WITH_HIP": "OFF",
+        "RAD_WITH_CUDA": "OFF",
+        "RAD_WITH_XPU": "ON",
+        "RAD_XPU_TARGETS": "spir64",
         "RAD_WITH_FFMPEG": "ON",
         "CMAKE_INSTALL_PREFIX": "/opt/radiance"
       }
@@ -104,7 +123,8 @@
     { "name": "smoothllm-rdna3-gfx906", "configurePreset": "smoothllm-rdna3-gfx906" },
     { "name": "smoothllm-amd-all", "configurePreset": "smoothllm-amd-all" },
     { "name": "smoothllm-cuda", "configurePreset": "smoothllm-cuda" },
-    { "name": "smoothllm-cuda-blackwell", "configurePreset": "smoothllm-cuda-blackwell" }
+    { "name": "smoothllm-cuda-blackwell", "configurePreset": "smoothllm-cuda-blackwell" },
+    { "name": "smoothllm-xpu", "configurePreset": "smoothllm-xpu" }
   ],
   "testPresets": [
     {

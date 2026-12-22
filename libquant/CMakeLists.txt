@@ -37,6 +37,10 @@ endif()
 # compiler-chosen FMA can move a value on a rounding boundary into the next code. The GGML card
 # kernel also needs no fast-math: it must use the host's sqrt/divide/bit rounds.
 target_compile_options(libquant PRIVATE -ffp-contract=off -fno-fast-math)
+if(CMAKE_CXX_COMPILER_ID STREQUAL "IntelLLVM")
+  # Work around an IntelLLVM 2026.3 CodeGenPrepare TLS ICE on OpenMP + thread_local in lq_gptq.cpp.
+  set_source_files_properties(lq_gptq.cpp PROPERTIES COMPILE_OPTIONS "-O0")
+endif()
 
 # Optional OpenMP over rows (GPTQ and round-to-nearest over large tables are long serial loops).
 # Rows are independent, so the result does not depend on the thread count.

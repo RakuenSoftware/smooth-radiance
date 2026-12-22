@@ -116,6 +116,14 @@ static const DeviceBackend* select_backend() {
     }
     RAD_INFO("device: built with CUDA but no NVIDIA device is visible -- using the host backend");
     const DeviceBackend* b = host_backend();
+#elif defined(RAD_HAVE_XPU) && RAD_HAVE_XPU
+    if (const DeviceBackend* b = xpu_backend_if_present()) {
+        RAD_INFO("device: Intel XPU (SYCL) backend, %d device(s) [%s]", b->count(),
+                 device_inventory(b).c_str());
+        return b;
+    }
+    RAD_INFO("device: built with Intel XPU (SYCL) but no Intel GPU is visible -- using the host backend");
+    const DeviceBackend* b = host_backend();
 #else
     const DeviceBackend* b = host_backend();
 #endif

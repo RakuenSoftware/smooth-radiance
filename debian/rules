@@ -4,28 +4,40 @@ export DEB_BUILD_MAINT_OPTIONS = hardening=-format
 
 # SmoothLLM bare-metal build defaults (overridable via environment).
 CUDA_PROFILE             := $(filter cuda,$(DEB_BUILD_PROFILES))
+XPU_PROFILE              := $(filter xpu,$(DEB_BUILD_PROFILES))
+ifneq ($(XPU_PROFILE),)
+# XPU builds skip dh_strip to preserve SYCL SPIR-V offload sections; disable DWARF -g so the
+# resulting .deb stays compact without stripping offload ELF sections.
+export DEB_CFLAGS_MAINT_APPEND   = -g0
+export DEB_CXXFLAGS_MAINT_APPEND = -g0
+endif
 ROCM_PATH                ?= $(if $(wildcard /opt/smoothllm/therock/bin/hipcc),/opt/smoothllm/therock,$(if $(wildcard /opt/rocm/core-10.2/bin/hipcc),/opt/rocm/core-10.2,/opt/rocm))
 CUDA_PATH                ?= /usr/local/cuda
-RAD_WITH_HIP             ?= $(if $(CUDA_PROFILE),OFF,ON)
+ONEAPI_PATH              ?= /opt/intel/oneapi
+RAD_WITH_HIP             ?= $(if $(or $(CUDA_PROFILE),$(XPU_PROFILE)),OFF,ON)
 RAD_WITH_CUDA            ?= $(if $(CUDA_PROFILE),ON,OFF)
+RAD_WITH_XPU             ?= $(if $(XPU_PROFILE),ON,OFF)
 RAD_GPU_TARGETS          ?= gfx1100;gfx11-generic;gfx10-3-generic;gfx906
 RAD_CUDA_ARCHITECTURES   ?= 60;61;75;80;86;89;90;120
+RAD_XPU_TARGETS          ?= spir64
 RAD_WITH_FFMPEG          ?= ON
 RAD_BUILD_TESTS          ?= OFF
 RAD_HIP_VOPD_REPEATABLE  ?= OFF
 RAD_PDFIUM_DIR           ?=
-RAD_USE_CCACHE           ?= $(if $(shell command -v ccache 2>/dev/null),ON,OFF)
-RAD_PKG_NAME             := $(if $(CUDA_PROFILE),smooth-radiance-cuda,smooth-radiance)
+RAD_USE_CCACHE           ?= $(if $(XPU_PROFILE),OFF,$(if $(shell command -v ccache 2>/dev/null),ON,OFF))
+RAD_PKG_NAME             := $(if $(CUDA_PROFILE),smooth-radiance-cuda,$(if $(XPU_PROFILE),smooth-radiance-xpu,smooth-radiance))
 
 export ROCM_PATH
 export HIP_PATH := $(ROCM_PATH)
 export CUDA_PATH
+export ONEAPI_PATH
 
 CMAKE_EXTRA_FLAGS := \
 	-DCMAKE_BUILD_TYPE=Release \
 	-DCMAKE_INSTALL_PREFIX=/opt/radiance \
 	-DRAD_WITH_HIP=$(RAD_WITH_HIP) \
 	-DRAD_WITH_CUDA=$(RAD_WITH_CUDA) \
+	-DRAD_WITH_XPU=$(RAD_WITH_XPU) \
 	-DRAD_WITH_FFMPEG=$(RAD_WITH_FFMPEG) \
 	-DRAD_BUILD_TESTS=$(RAD_BUILD_TESTS) \
 	-DRAD_HIP_VOPD_REPEATABLE=$(RAD_HIP_VOPD_REPEATABLE) \
@@ -58,6 +70,15 @@ endif
 endif
 endif
 
+ifeq ($(RAD_WITH_XPU),ON)
+CMAKE_EXTRA_FLAGS += \
+	-DCMAKE_C_COMPILER=icx \
+	-DCMAKE_CXX_COMPILER=icpx
+ifneq ($(RAD_XPU_TARGETS),)
+CMAKE_EXTRA_FLAGS += -DRAD_XPU_TARGETS="$(RAD_XPU_TARGETS)"
+endif
+endif
+
 ifneq ($(RAD_PDFIUM_DIR),)
 CMAKE_EXTRA_FLAGS += -DRAD_PDFIUM_DIR=$(RAD_PDFIUM_DIR)
 endif
@@ -84,13 +105,16 @@ override_dh_auto_install:
 		ln -sf "/opt/radiance/bin/$$name" "debian/$(RAD_PKG_NAME)/usr/bin/$$name"; \
 	done
 
-# dwz does not support AMD HIP (.hip_fatbin) or NVIDIA CUDA (.nv_fatbin) fat binary sections.
+# dwz does not support AMD HIP (.hip_fatbin), NVIDIA CUDA (.nv_fatbin), or Intel SYCL offload sections.
 override_dh_dwz:
 
+# Preserve embedded SYCL SPIR-V offload sections on XPU builds (GNU strip can discard offload metadata).
 override_dh_strip:
+ifeq ($(XPU_PROFILE),)
 	dh_strip --no-automatic-dbgsym
+endif
 
 # Plugin .so files resolve host-ABI symbols back to the radiance binary at dlopen,
-# and ROCm/CUDA libraries may come from vendor packages or local toolkit installs.
+# and ROCm/CUDA/oneAPI libraries may come from vendor packages or local toolkit installs.
 override_dh_shlibdeps:
-	dh_shlibdeps -l$(ROCM_PATH)/lib:$(CUDA_PATH)/lib64:/opt/radiance/lib --dpkg-shlibdeps-params=--ignore-missing-info
+	dh_shlibdeps -l$(ROCM_PATH)/lib:$(CUDA_PATH)/lib64:$(ONEAPI_PATH)/compiler/latest/lib:$(ONEAPI_PATH)/mkl/latest/lib:/opt/radiance/lib --dpkg-shlibdeps-params=--ignore-missing-info

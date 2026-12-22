@@ -11,13 +11,17 @@
 #   scripts/build-deb.sh --targets auto                    # detect attached AMD GPUs
 #   scripts/build-deb.sh --cuda                            # NVIDIA CUDA .deb (sm_60;61;75;80;86;89;90;120)
 #   scripts/build-deb.sh --cuda --cuda-archs '120'         # NVIDIA Blackwell-only CUDA .deb
+#   scripts/build-deb.sh --xpu                             # Intel XPU (SYCL/Level Zero) .deb (spir64)
+#   scripts/build-deb.sh --xpu --xpu-targets 'spir64'      # Intel XPU .deb with custom SYCL targets
 #   scripts/build-deb.sh --preset smoothllm-cuda           # match CMakePresets.json CUDA target set
+#   scripts/build-deb.sh --preset smoothllm-xpu            # match CMakePresets.json Intel XPU preset
 #   scripts/build-deb.sh --preset smoothllm-gfx1100-gfx906 # match CMakePresets.json ROCm target set
 #   scripts/build-deb.sh --no-hip                          # CPU-only host backend .deb
 #   scripts/build-deb.sh --no-ffmpeg                       # build without FFmpeg media decoding
 #   scripts/build-deb.sh --tests                           # run fast host tests during packaging
 #   scripts/build-deb.sh --rocm-path /opt/rocm             # custom ROCm installation path
 #   scripts/build-deb.sh --cuda-path /usr/local/cuda       # custom CUDA toolkit path
+#   scripts/build-deb.sh --oneapi-path /opt/intel/oneapi   # custom Intel oneAPI toolkit path
 #   scripts/build-deb.sh --pdfium-dir /opt/pdfium          # include rad-pdf with pdfium
 #   scripts/build-deb.sh -j 8                              # parallel compile jobs
 #   scripts/build-deb.sh -o ./dist                         # output directory for .deb artifacts
@@ -29,7 +33,9 @@ cd "$REPO_ROOT"
 TARGETS="gfx1100;gfx11-generic;gfx10-3-generic;gfx906"
 WITH_HIP="ON"
 WITH_CUDA="OFF"
+WITH_XPU="OFF"
 CUDA_ARCHS="60;61;75;80;86;89;90;120"
+XPU_TARGETS="spir64"
 WITH_FFMPEG="ON"
 BUILD_TESTS="OFF"
 VOPD_REPEATABLE="OFF"
@@ -43,6 +49,7 @@ else
     ROCM_DIR="/opt/rocm"
 fi
 CUDA_DIR="${CUDA_PATH:-/usr/local/cuda}"
+ONEAPI_DIR="${ONEAPI_PATH:-/opt/intel/oneapi}"
 PDFIUM_DIR=""
 JOBS=""
 OUT_DIR="$REPO_ROOT/dist"
@@ -52,20 +59,27 @@ while [ $# -gt 0 ]; do
         --targets|-t)
             shift; TARGETS="$1" ;;
         --cuda)
-            WITH_CUDA="ON"; WITH_HIP="OFF" ;;
+            WITH_CUDA="ON"; WITH_HIP="OFF"; WITH_XPU="OFF" ;;
         --cuda-archs)
-            shift; CUDA_ARCHS="$1"; WITH_CUDA="ON"; WITH_HIP="OFF" ;;
+            shift; CUDA_ARCHS="$1"; WITH_CUDA="ON"; WITH_HIP="OFF"; WITH_XPU="OFF" ;;
         --cuda-path)
             shift; CUDA_DIR="$1" ;;
+        --xpu)
+            WITH_XPU="ON"; WITH_HIP="OFF"; WITH_CUDA="OFF" ;;
+        --xpu-targets)
+            shift; XPU_TARGETS="$1"; WITH_XPU="ON"; WITH_HIP="OFF"; WITH_CUDA="OFF" ;;
+        --oneapi-path)
+            shift; ONEAPI_DIR="$1" ;;
         --preset)
             shift
             case "$1" in
-                smoothllm-gfx1100)        TARGETS="gfx1100"; WITH_HIP="ON"; WITH_CUDA="OFF" ;;
-                smoothllm-gfx1100-gfx906) TARGETS="gfx1100;gfx906"; WITH_HIP="ON"; WITH_CUDA="OFF" ;;
-                smoothllm-rdna3-gfx906)   TARGETS="gfx1100;gfx11-generic;gfx906"; WITH_HIP="ON"; WITH_CUDA="OFF" ;;
-                smoothllm-amd-all)        TARGETS="gfx1100;gfx11-generic;gfx10-3-generic;gfx906"; WITH_HIP="ON"; WITH_CUDA="OFF" ;;
-                smoothllm-cuda)           CUDA_ARCHS="60;61;75;80;86;89;90;120"; WITH_CUDA="ON"; WITH_HIP="OFF" ;;
-                smoothllm-cuda-blackwell) CUDA_ARCHS="120"; WITH_CUDA="ON"; WITH_HIP="OFF" ;;
+                smoothllm-gfx1100)        TARGETS="gfx1100"; WITH_HIP="ON"; WITH_CUDA="OFF"; WITH_XPU="OFF" ;;
+                smoothllm-gfx1100-gfx906) TARGETS="gfx1100;gfx906"; WITH_HIP="ON"; WITH_CUDA="OFF"; WITH_XPU="OFF" ;;
+                smoothllm-rdna3-gfx906)   TARGETS="gfx1100;gfx11-generic;gfx906"; WITH_HIP="ON"; WITH_CUDA="OFF"; WITH_XPU="OFF" ;;
+                smoothllm-amd-all)        TARGETS="gfx1100;gfx11-generic;gfx10-3-generic;gfx906"; WITH_HIP="ON"; WITH_CUDA="OFF"; WITH_XPU="OFF" ;;
+                smoothllm-cuda)           CUDA_ARCHS="60;61;75;80;86;89;90;120"; WITH_CUDA="ON"; WITH_HIP="OFF"; WITH_XPU="OFF" ;;
+                smoothllm-cuda-blackwell) CUDA_ARCHS="120"; WITH_CUDA="ON"; WITH_HIP="OFF"; WITH_XPU="OFF" ;;
+                smoothllm-xpu)            XPU_TARGETS="spir64"; WITH_XPU="ON"; WITH_HIP="OFF"; WITH_CUDA="OFF" ;;
                 *) echo "build-deb.sh: unknown preset '$1'" >&2; exit 2 ;;
             esac ;;
         --no-hip)
@@ -101,7 +115,7 @@ fi
 # one per 3 GB of MemAvailable so bare-metal builds do not trigger OOM kills.
 if [ -z "$JOBS" ]; then
     CORES=$(nproc)
-    if { [ "$WITH_HIP" = "ON" ] || [ "$WITH_CUDA" = "ON" ]; } && [ -r /proc/meminfo ]; then
+    if { [ "$WITH_HIP" = "ON" ] || [ "$WITH_CUDA" = "ON" ] || [ "$WITH_XPU" = "ON" ]; } && [ -r /proc/meminfo ]; then
         BYMEM=$(awk '/^MemAvailable:/ {print int($2 / 3145728)}' /proc/meminfo)
         [ -n "$BYMEM" ] && [ "$BYMEM" -ge 1 ] || BYMEM=1
         if [ "$BYMEM" -lt "$CORES" ]; then
@@ -115,12 +129,22 @@ if [ -z "$JOBS" ]; then
     fi
 fi
 
+if [ "$WITH_XPU" = "ON" ] && ! command -v icpx >/dev/null 2>&1; then
+    if [ -r "$ONEAPI_DIR/setvars.sh" ]; then
+        # shellcheck disable=SC1091
+        . "$ONEAPI_DIR/setvars.sh" --force >/dev/null 2>&1 || true
+    fi
+fi
+
 export ROCM_PATH="$ROCM_DIR"
 export CUDA_PATH="$CUDA_DIR"
+export ONEAPI_PATH="$ONEAPI_DIR"
 export RAD_WITH_HIP="$WITH_HIP"
 export RAD_WITH_CUDA="$WITH_CUDA"
+export RAD_WITH_XPU="$WITH_XPU"
 export RAD_GPU_TARGETS="$TARGETS"
 export RAD_CUDA_ARCHITECTURES="$CUDA_ARCHS"
+export RAD_XPU_TARGETS="$XPU_TARGETS"
 export RAD_WITH_FFMPEG="$WITH_FFMPEG"
 export RAD_BUILD_TESTS="$BUILD_TESTS"
 export RAD_HIP_VOPD_REPEATABLE="$VOPD_REPEATABLE"
@@ -138,6 +162,10 @@ if [ "$WITH_CUDA" = "ON" ]; then
     DPKG_PROFILE_FLAGS="-Pcuda"
     PKG_NAME="smooth-radiance-cuda"
     echo "build-deb.sh: building smooth-radiance-cuda .deb (CUDA=ON, archs=$CUDA_ARCHS, ffmpeg=$WITH_FFMPEG, jobs=$JOBS)"
+elif [ "$WITH_XPU" = "ON" ]; then
+    DPKG_PROFILE_FLAGS="-Pxpu"
+    PKG_NAME="smooth-radiance-xpu"
+    echo "build-deb.sh: building smooth-radiance-xpu .deb (XPU=ON, targets=$XPU_TARGETS, ffmpeg=$WITH_FFMPEG, jobs=$JOBS)"
 else
     echo "build-deb.sh: building smooth-radiance .deb (HIP=$WITH_HIP, targets=$TARGETS, ffmpeg=$WITH_FFMPEG, jobs=$JOBS)"
 fi

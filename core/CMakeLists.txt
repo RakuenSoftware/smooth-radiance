@@ -147,6 +147,18 @@ if(RAD_CUDA_FOUND)
     $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-fPIC>)
 endif()
 
+if(RAD_XPU_FOUND)
+  target_compile_definitions(rad_core PUBLIC RAD_HAVE_XPU=1 RAD_HAVE_DEVICE=1)
+  set(_rad_xpu_core_srcs
+    ${CMAKE_CURRENT_SOURCE_DIR}/device/xpu.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/device/xpu_blit.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/sched/advance_xpu.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/runtime/wtab_xpu.cpp)
+  set_source_files_properties(${_rad_xpu_core_srcs} PROPERTIES
+    COMPILE_OPTIONS "-fsycl;-ffp-contract=off;-fsycl-targets=spir64")
+  target_link_options(rad_core INTERFACE -fsycl -fsycl-targets=spir64)
+endif()
+
 # The engine binary. core/main.cpp is owned by the engine component.
 if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/main.cpp)
   add_executable(radiance main.cpp)

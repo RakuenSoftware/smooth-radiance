@@ -23,6 +23,11 @@ on:
         required: false
         default: "60;61;75;80;86;89;90;120"
         type: string
+      xpu_targets:
+        description: "Semicolon-separated Intel XPU SYCL targets (default: spir64)"
+        required: false
+        default: "spir64"
+        type: string
 
 permissions:
   contents: write
@@ -314,9 +319,127 @@ jobs:
           path: dist/*.deb
           if-no-files-found: error
 
+  build-deb-xpu:
+    name: Build bare-metal smooth-radiance-xpu .deb (Debian Trixie amd64)
+    runs-on: ubuntu-24.04
+    container:
+      image: debian:trixie
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: meta
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == "tag" && "$GITHUB_REF_NAME" == v* ]]; then
+            version="${GITHUB_REF_NAME#v}"
+          else
+            version="2.11.0.${GITHUB_RUN_NUMBER}"
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Debian build dependencies and Intel oneAPI DPC++/oneMKL SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential \
+            ca-certificates \
+            cmake \
+            curl \
+            debhelper \
+            dpkg-dev \
+            fakeroot \
+            g++ \
+            gawk \
+            git \
+            gnupg \
+            gpgv \
+            libavcodec-dev \
+            libavformat-dev \
+            libavutil-dev \
+            libopenblas-dev \
+            libswresample-dev \
+            libswscale-dev \
+            libze-dev \
+            ninja-build \
+            pkg-config
+
+          # Add Intel's signed oneAPI APT repository with pinned primary key fingerprint
+          install -d -m 0755 /usr/share/keyrings
+          curl -fsSL https://apt.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB \
+            | gpg --dearmor -o /usr/share/keyrings/oneapi-archive-keyring.gpg
+          gpg --show-keys --with-colons --with-fingerprint /usr/share/keyrings/oneapi-archive-keyring.gpg \
+            | grep -q '^fpr:::::::::BF4385F91CA5FC005AB39E1C1A8497B11911E097:$'
+          cat > /etc/apt/sources.list.d/oneapi.sources <<'EOF'
+          Types: deb
+          URIs: https://apt.repos.intel.com/oneapi
+          Suites: all
+          Components: main
+          Architectures: amd64
+          Signed-By: /usr/share/keyrings/oneapi-archive-keyring.gpg
+          EOF
+          apt-get -o APT::Key::GPGVCommand=/usr/bin/gpgv update
+          apt-get install -y --no-install-recommends \
+            intel-oneapi-compiler-dpcpp-cpp \
+            intel-oneapi-mkl-sycl-devel
+
+      - name: Stamp Debian changelog version
+        shell: bash
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          now="$(LC_ALL=C date -R)"
+          short_sha="$(printf '%.7s' "$GITHUB_SHA")"
+          {
+            printf 'smooth-radiance (%s) trixie; urgency=medium\n\n' "$VERSION"
+            printf '  * Automated bare-metal SmoothLLM Intel XPU release %s (%s).\n\n' "$VERSION" "$short_sha"
+            printf ' -- Rakuen Software <dev@rakuensoftware.com>  %s\n\n' "$now"
+            cat debian/changelog
+          } > debian/changelog.new
+          mv debian/changelog.new debian/changelog
+
+      - name: Build smooth-radiance-xpu .deb
+        shell: bash
+        env:
+          XPU_TARGETS: ${{ inputs.xpu_targets || 'spir64' }}
+        run: |
+          source /opt/intel/oneapi/setvars.sh --force >/dev/null 2>&1
+          ./scripts/build-deb.sh \
+            --xpu \
+            --xpu-targets "${XPU_TARGETS}" \
+            --oneapi-path /opt/intel/oneapi \
+            -o dist
+
+      - name: Verify built XPU .deb contents
+        shell: bash
+        run: |
+          set -euo pipefail
+          deb="$(ls dist/smooth-radiance-xpu_*_amd64.deb | head -n1)"
+          dpkg-deb --info "$deb"
+          contents="$(dpkg-deb --contents "$deb")"
+          for required in \
+            "/opt/radiance/bin/radiance" \
+            "/opt/radiance/bin/rad-convert" \
+            "/usr/bin/radiance" \
+            "/opt/radiance/share/radiance/kernels/libxpu.so" \
+            "/opt/radiance/share/radiance/kernels/libavx.so"; do
+            if ! grep -Fq "$required" <<< "$contents"; then
+              echo "error: missing expected payload entry: $required" >&2
+              exit 1
+            fi
+          done
+          echo "Verified smooth-radiance-xpu .deb payload successfully: $deb"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: smooth-radiance-xpu-debs
+          path: dist/*.deb
+          if-no-files-found: error
+
   publish:
     name: Attest & publish release for smoothapt ingestion
-    needs: [build-deb, build-deb-cuda]
+    needs: [build-deb, build-deb-cuda, build-deb-xpu]
     if: (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))) || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     steps:
@@ -330,6 +453,12 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: smooth-radiance-cuda-debs
+          path: release-assets
+
+      - name: Download smooth-radiance-xpu .deb artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: smooth-radiance-xpu-debs
           path: release-assets
 
       - name: Generate SHA256SUMS

@@ -115,6 +115,10 @@ endforeach()
 # Sampler outputs are token ids and thresholded candidate masks, where a 1-ulp FMA contraction
 # in `cum += exp(v - mx) * inv` flips a boundary draw (issue #795).
 set_source_files_properties(avx_sample.cpp PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
+if(CMAKE_CXX_COMPILER_ID STREQUAL "IntelLLVM")
+  # Work around an IntelLLVM 2026.3 CodeGenPrepare TLS ICE on avx_sparse_kv.cpp.
+  set_source_files_properties(avx_sparse_kv.cpp PROPERTIES COMPILE_OPTIONS "-O0")
+endif()
 
 # Trellis dots are exact integers. Keep the two scale multiplies and the add in
 # libref's order too, including the scalar tail of a tile.

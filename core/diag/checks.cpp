@@ -58,13 +58,15 @@ bool translated(const Facts& f) {
     return any ? dma : f.host.iommu == "translated";
 }
 
-/* An AMD or NVIDIA GPU with at least 4 GiB of VRAM (or NVIDIA GPU whose sysfs does not expose
- * mem_info_vram_total). Excludes small iGPU carve-outs. */
+/* An AMD, NVIDIA, or Intel GPU with at least 4 GiB of VRAM (or NVIDIA/Intel GPU whose sysfs does
+ * not expose mem_info_vram_total). Excludes small AMD iGPU carve-outs. */
 bool servable_gpu(const CardFacts& c) {
     if (c.vendor == "0x1002" && c.driver == "amdgpu")
         return c.vram_total >= ((int64_t)4 << 30);
     if (c.vendor == "0x10de" && c.driver == "nvidia")
         return c.vram_total <= 0 || c.vram_total >= ((int64_t)4 << 30);
+    if (c.vendor == "0x8086" && (c.driver == "xe" || c.driver == "i915"))
+        return true;
     return false;
 }
 
@@ -347,12 +349,12 @@ void check_engine(const Facts& f, const RunFacts& r, std::vector<Finding>* out) 
         add(out, Finding::Warn, "host-backend",
             "the engine serves on the CPU although this machine has a GPU (" + gpus + ")",
             r.device_build ? "the device runtime found no card it could use, so every op runs on the host"
-                           : "this build has no device runtime (built without HIP or CUDA), so every op runs "
-                             "on the host",
+                           : "this build has no device runtime (built without HIP, CUDA, or XPU), so every op "
+                             "runs on the host",
             r.device_build
                 ? "the device lines at the top of the log say why: check device permissions/driver "
-                  "and HIP_VISIBLE_DEVICES / ROCR_VISIBLE_DEVICES / CUDA_VISIBLE_DEVICES"
-                : "build with ROCm (RAD_WITH_HIP=ON) or CUDA (RAD_WITH_CUDA=ON), or run a GPU package");
+                  "and HIP_VISIBLE_DEVICES / ROCR_VISIBLE_DEVICES / CUDA_VISIBLE_DEVICES / ONEAPI_DEVICE_SELECTOR"
+                : "build with ROCm (RAD_WITH_HIP=ON), CUDA (RAD_WITH_CUDA=ON), or Intel XPU (RAD_WITH_XPU=ON), or run a GPU package");
     for (const std::string& why : r.ignored)
         add(out, Finding::Note, "device-ignored", "a device was left out: " + why,
             "a rank placed on a slower or different card would set the pace of every step",
