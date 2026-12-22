@@ -131,7 +131,8 @@ diag::Facts Engine::hardware_facts(bool serving) const {
 diag::RunFacts Engine::run_facts(bool failed) const {
     diag::RunFacts r;
     r.version         = RAD_VERSION;
-#if (defined(RAD_HAVE_HIP) && RAD_HAVE_HIP) || (defined(RAD_HAVE_CUDA) && RAD_HAVE_CUDA)
+#if (defined(RAD_HAVE_HIP) && RAD_HAVE_HIP) || (defined(RAD_HAVE_CUDA) && RAD_HAVE_CUDA) || \
+    (defined(RAD_HAVE_XPU) && RAD_HAVE_XPU)
     r.device_build    = true;
 #else
     r.device_build    = false;

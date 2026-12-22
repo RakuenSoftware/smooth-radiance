@@ -77,6 +77,12 @@ bool target_covers(const std::string& declared, const char* arch) {
                 const int decl_cc = std::atoi(declared.c_str() + i + 3);
                 if (dev_cc > 0 && decl_cc > 0 && decl_cc <= dev_cc) return true;
             }
+            /* Intel XPU (SYCL) plugins carrying portable SPIR-V (xpu_spir64 / xpu-generic) run
+             * on every Intel Gen12+ / Arc / Battlemage / Lunar Lake / PVC GPU via IGC JIT. */
+            if (arch_len > 4 && std::memcmp(arch, "xpu_", 4) == 0 &&
+                ((n == 10 && declared.compare(i, n, "xpu_spir64") == 0) ||
+                 (n == 11 && declared.compare(i, n, "xpu-generic") == 0)))
+                return true;
         }
         i = e + 1;
     }

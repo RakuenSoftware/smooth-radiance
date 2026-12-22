@@ -67,7 +67,7 @@ endmacro()
 # plugins (never installed, see RAD_PLUGIN_INSTALL) use their own directories.
 function(rad_add_plugin name kind)
   cmake_parse_arguments(P "" ""
-    "SOURCES;HIP_SOURCES;CUDA_SOURCES;GPU_SOURCES;LIBS;INCLUDES;GPU_TARGETS;CUDA_ARCHITECTURES"
+    "SOURCES;HIP_SOURCES;CUDA_SOURCES;XPU_SOURCES;GPU_SOURCES;LIBS;INCLUDES;GPU_TARGETS;CUDA_ARCHITECTURES;XPU_TARGETS"
     ${ARGN})
   if((NOT DEFINED RAD_PLUGIN_INSTALL OR RAD_PLUGIN_INSTALL) AND
      NOT kind MATCHES "^(kernels|architectures|quantizers)$")
@@ -78,6 +78,7 @@ function(rad_add_plugin name kind)
   set(srcs ${P_SOURCES})
   set(_hip_srcs ${P_HIP_SOURCES})
   set(_cuda_srcs ${P_CUDA_SOURCES})
+  set(_xpu_srcs ${P_XPU_SOURCES})
   if(P_GPU_SOURCES)
     if(RAD_HIP_FOUND)
       list(APPEND _hip_srcs ${P_GPU_SOURCES})
@@ -132,6 +133,14 @@ function(rad_add_plugin name kind)
     set_source_files_properties(${_cuda_srcs} PROPERTIES LANGUAGE CUDA)
     list(APPEND srcs ${_cuda_srcs})
   endif()
+  if(_xpu_srcs AND NOT RAD_XPU_FOUND)
+    message(WARNING
+      "rad_add_plugin(${name}) was given XPU_SOURCES but this radiance has no Intel XPU build "
+      "(RAD_XPU_FOUND is OFF), so they are left out.")
+  endif()
+  if(RAD_XPU_FOUND AND _xpu_srcs)
+    list(APPEND srcs ${_xpu_srcs})
+  endif()
   add_library(${name} MODULE ${srcs})
   target_link_libraries(${name} PRIVATE radiance::abi ${P_LIBS})
   target_include_directories(${name} PRIVATE ${P_INCLUDES})
@@ -146,6 +155,9 @@ function(rad_add_plugin name kind)
   endif()
   if(RAD_CUDA_FOUND AND _cuda_srcs)
     rad_cudafy(${name} ${P_CUDA_ARCHITECTURES})
+  endif()
+  if(RAD_XPU_FOUND AND _xpu_srcs)
+    rad_xpuify(${name} ${P_XPU_TARGETS})
   endif()
 
   # The install tree has the same shape, under RAD_DEFAULT_HOME (<prefix>/share/radiance).
@@ -241,6 +253,36 @@ function(rad_cudafy tgt)
     $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-fPIC>)
   target_link_libraries(${tgt} PRIVATE CUDA::cudart_static)
   target_include_directories(${tgt} SYSTEM PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
+endfunction()
+
+# Set a target's Intel XPU / SYCL compile and link flags, mirroring rad_hipify()/rad_cudafy().
+# -ffp-contract=off preserves reference-exact accumulation; -fsycl-targets=spir64 emits portable
+# SPIR-V JIT runnable on every Intel Gen12+ / Arc / Battlemage / Lunar Lake / PVC GPU, while
+# optional non-spir64 targets (e.g. dg2;bmg) additionally emit AOT binaries via spir64_gen.
+function(rad_xpuify tgt)
+  set(xtargets "${ARGN}")
+  if(NOT xtargets)
+    set(xtargets "${RAD_XPU_TARGETS}")
+  endif()
+  if(NOT xtargets)
+    set(xtargets "spir64")
+  endif()
+  set(_aot_devs "")
+  foreach(_t ${xtargets})
+    if(NOT _t STREQUAL "spir64")
+      list(APPEND _aot_devs "${_t}")
+    endif()
+  endforeach()
+  if(_aot_devs)
+    string(JOIN "," _aot_csv ${_aot_devs})
+    set(_sycl_targets "spir64,spir64_gen")
+    target_compile_options(${tgt} PRIVATE -fsycl -ffp-contract=off -fPIC -fsycl-targets=${_sycl_targets})
+    target_link_options(${tgt} PRIVATE -fsycl -fsycl-targets=${_sycl_targets}
+      -Xsycl-target-backend=spir64_gen "-device ${_aot_csv}")
+  else()
+    target_compile_options(${tgt} PRIVATE -fsycl -ffp-contract=off -fPIC -fsycl-targets=spir64)
+    target_link_options(${tgt} PRIVATE -fsycl -fsycl-targets=spir64)
+  endif()
 endfunction()
 
 # Narrow RAD_GPU_TARGETS to the architectures one kernel library serves, given as regular

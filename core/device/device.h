@@ -922,6 +922,12 @@ size_t  aql_code_registered(void);
 const DeviceBackend* cuda_backend_if_present(void);
 #endif
 
+#if defined(RAD_HAVE_XPU) && RAD_HAVE_XPU
+/* Null when the build has Intel XPU (SYCL) but the machine shows no Intel GPU, falling back
+ * cleanly to the host backend. */
+const DeviceBackend* xpu_backend_if_present(void);
+#endif
+
 /* ------------------------------------------------------------------ the error slot */
 /* Both backends write here; rad_dev_last_error() drains it. Thread-local because spec §1 gives each
  * tensor-parallel rank and the mover their own thread, and an error must be reported on the thread

@@ -18,7 +18,10 @@ set(RAD_WITH_HIP "AUTO" CACHE STRING "ON | OFF | AUTO -- build the HIP backend a
 set_property(CACHE RAD_WITH_HIP PROPERTY STRINGS ON OFF AUTO)
 set(RAD_WITH_CUDA "AUTO" CACHE STRING "ON | OFF | AUTO -- build the CUDA backend and NVIDIA device kernels")
 set_property(CACHE RAD_WITH_CUDA PROPERTY STRINGS ON OFF AUTO)
-set(RAD_CUDA_ARCHITECTURES "" CACHE STRING "Semicolon-separated CUDA SM architectures (e.g. 80;86;89;120)")
+set(RAD_CUDA_ARCHITECTURES "" CACHE STRING "Semicolon-separated CUDA SM architectures (e.g. 60;61;75;80;86;89;90;120)")
+set(RAD_WITH_XPU "AUTO" CACHE STRING "ON | OFF | AUTO -- build the Intel XPU/SYCL backend and device kernels")
+set_property(CACHE RAD_WITH_XPU PROPERTY STRINGS ON OFF AUTO)
+set(RAD_XPU_TARGETS "" CACHE STRING "Semicolon-separated Intel XPU targets (e.g. spir64 or dg2;bmg;lnl;mtl;pvc)")
 set(RAD_WITH_FFMPEG "AUTO" CACHE STRING
     "ON | OFF | AUTO -- decode image, video and audio parts with libavformat/libavcodec/libswscale/libswresample")
 set_property(CACHE RAD_WITH_FFMPEG PROPERTY STRINGS ON OFF AUTO)
@@ -44,14 +47,24 @@ option(RAD_HIP_RPATH   "Embed the ROCm runtime path in all executables"   ON)
 #
 # Without ROCm the host backend is built, a supported configuration that exercises everything
 # except device kernels.
-if(RAD_WITH_HIP STREQUAL "ON" AND RAD_WITH_CUDA STREQUAL "ON")
+set(_rad_backends_on 0)
+if(RAD_WITH_HIP STREQUAL "ON")
+  math(EXPR _rad_backends_on "${_rad_backends_on} + 1")
+endif()
+if(RAD_WITH_CUDA STREQUAL "ON")
+  math(EXPR _rad_backends_on "${_rad_backends_on} + 1")
+endif()
+if(RAD_WITH_XPU STREQUAL "ON")
+  math(EXPR _rad_backends_on "${_rad_backends_on} + 1")
+endif()
+if(_rad_backends_on GREATER 1)
   message(FATAL_ERROR
-    "RAD_WITH_HIP=ON and RAD_WITH_CUDA=ON cannot be combined in one build; configure separate "
-    "build directories for AMD HIP and NVIDIA CUDA.")
+    "RAD_WITH_HIP=ON, RAD_WITH_CUDA=ON and RAD_WITH_XPU=ON cannot be combined in one build; "
+    "configure separate build directories for AMD HIP, NVIDIA CUDA and Intel XPU.")
 endif()
 
 set(RAD_HIP_FOUND OFF)
-if(NOT RAD_WITH_HIP STREQUAL "OFF" AND NOT RAD_WITH_CUDA STREQUAL "ON")
+if(NOT RAD_WITH_HIP STREQUAL "OFF" AND NOT RAD_WITH_CUDA STREQUAL "ON" AND NOT RAD_WITH_XPU STREQUAL "ON")
   find_program(RAD_HIPCC hipcc HINTS /opt/rocm/bin /opt/rocm/llvm/bin ENV ROCM_PATH)
   if(RAD_HIPCC)
     execute_process(COMMAND ${RAD_HIPCC} --version OUTPUT_VARIABLE RAD_HIPCC_VER ERROR_QUIET)
@@ -89,7 +102,7 @@ endif()
 
 # ---------------------------------------------------------------- CUDA detection
 set(RAD_CUDA_FOUND OFF)
-if(NOT RAD_HIP_FOUND AND NOT RAD_WITH_CUDA STREQUAL "OFF")
+if(NOT RAD_HIP_FOUND AND NOT RAD_WITH_CUDA STREQUAL "OFF" AND NOT RAD_WITH_XPU STREQUAL "ON")
   find_program(RAD_NVCC nvcc HINTS /usr/local/cuda/bin ENV CUDA_PATH ENV CUDAToolkit_ROOT
                PATH_SUFFIXES bin)
   if(RAD_NVCC)
@@ -202,15 +215,100 @@ if(RAD_CUDA_FOUND)
   message(STATUS "radiance: CUDA backend ON, architectures ${RAD_CUDA_ARCHITECTURES} (${RAD_GPU_TARGETS})")
 endif()
 
+# ---------------------------------------------------------------- Intel XPU (SYCL) detection
+set(RAD_XPU_FOUND OFF)
+set(RAD_XPU_MKL_FOUND OFF)
+if(NOT RAD_HIP_FOUND AND NOT RAD_CUDA_FOUND AND NOT RAD_WITH_XPU STREQUAL "OFF")
+  if(CMAKE_CXX_COMPILER_ID STREQUAL "IntelLLVM")
+    set(RAD_ICPX "${CMAKE_CXX_COMPILER}")
+    set(RAD_XPU_FOUND ON)
+  else()
+    find_program(RAD_ICPX icpx
+                 HINTS /opt/intel/oneapi/compiler/latest/bin ENV ONEAPI_ROOT ENV CMPLR_ROOT
+                 PATH_SUFFIXES bin compiler/latest/bin)
+    if(RAD_WITH_XPU STREQUAL "ON")
+      message(FATAL_ERROR
+        "RAD_WITH_XPU=ON requires Intel oneAPI DPC++ (icpx) as CMAKE_CXX_COMPILER "
+        "(current compiler is ${CMAKE_CXX_COMPILER_ID}: ${CMAKE_CXX_COMPILER}). "
+        "Configure with: source /opt/intel/oneapi/setvars.sh && cmake -DCMAKE_C_COMPILER=icx "
+        "-DCMAKE_CXX_COMPILER=icpx -DRAD_WITH_XPU=ON ...")
+    endif()
+  endif()
+endif()
+
+if(RAD_XPU_FOUND)
+  if(NOT RAD_XPU_TARGETS)
+    if(DEFINED RAD_GPU_TARGETS AND RAD_GPU_TARGETS)
+      set(_xpu_from_gpu "")
+      foreach(_t ${RAD_GPU_TARGETS})
+        if(_t MATCHES "^xpu_(.+)$")
+          list(APPEND _xpu_from_gpu "${CMAKE_MATCH_1}")
+        elseif(_t MATCHES "^(spir64|dg2|bmg|lnl|mtl|arl|pvc|xelp|acm)")
+          list(APPEND _xpu_from_gpu "${_t}")
+        endif()
+      endforeach()
+      if(_xpu_from_gpu)
+        list(REMOVE_DUPLICATES _xpu_from_gpu)
+        set(RAD_XPU_TARGETS "${_xpu_from_gpu}" CACHE STRING "Intel XPU targets" FORCE)
+      endif()
+    endif()
+  endif()
+  if(NOT RAD_XPU_TARGETS)
+    # Portable SPIR-V JIT runs on every Intel Gen12+ / Arc / Battlemage / Lunar Lake / PVC GPU
+    # without requiring ocloc at build time; users can also add AOT targets (e.g. dg2;bmg).
+    set(RAD_XPU_TARGETS "spir64" CACHE STRING "Intel XPU targets" FORCE)
+  endif()
+
+  # Mirror Intel XPU targets into RAD_GPU_TARGETS as xpu_<target> so rad_plugin_gpu_targets()
+  # works uniformly across AMD (^gfx), NVIDIA (^sm_) and Intel (^xpu_) plugins.
+  set(_rad_xpu_gpu_targets "")
+  foreach(_xt ${RAD_XPU_TARGETS})
+    list(APPEND _rad_xpu_gpu_targets "xpu_${_xt}")
+  endforeach()
+  list(REMOVE_DUPLICATES _rad_xpu_gpu_targets)
+  set(RAD_GPU_TARGETS "${_rad_xpu_gpu_targets}")
+
+  # Optional Intel oneMKL SYCL BLAS (accelerated XMX DPAS GEMM on Arc / Battlemage / PVC / Xe).
+  find_path(RAD_MKL_INCLUDE oneapi/mkl/blas.hpp
+            HINTS ENV MKLROOT /opt/intel/oneapi/mkl/latest
+            PATH_SUFFIXES include)
+  find_library(RAD_MKL_SYCL_BLAS mkl_sycl_blas
+               HINTS ENV MKLROOT /opt/intel/oneapi/mkl/latest
+               PATH_SUFFIXES lib lib/intel64)
+  find_library(RAD_MKL_INTEL_LP64 mkl_intel_lp64
+               HINTS ENV MKLROOT /opt/intel/oneapi/mkl/latest
+               PATH_SUFFIXES lib lib/intel64)
+  find_library(RAD_MKL_TBB_THREAD mkl_tbb_thread
+               HINTS ENV MKLROOT /opt/intel/oneapi/mkl/latest
+               PATH_SUFFIXES lib lib/intel64)
+  find_library(RAD_MKL_CORE mkl_core
+               HINTS ENV MKLROOT /opt/intel/oneapi/mkl/latest
+               PATH_SUFFIXES lib lib/intel64)
+  find_library(RAD_TBB_LIB tbb
+               HINTS ENV TBBROOT /opt/intel/oneapi/tbb/latest
+               PATH_SUFFIXES lib lib/intel64/gcc4.8)
+  if(RAD_MKL_INCLUDE AND RAD_MKL_SYCL_BLAS AND RAD_MKL_INTEL_LP64 AND RAD_MKL_TBB_THREAD AND RAD_MKL_CORE)
+    set(RAD_XPU_MKL_FOUND ON)
+    set(RAD_MKL_SYCL_LIBS "${RAD_MKL_SYCL_BLAS}" "${RAD_MKL_INTEL_LP64}" "${RAD_MKL_TBB_THREAD}" "${RAD_MKL_CORE}")
+    if(RAD_TBB_LIB)
+      list(APPEND RAD_MKL_SYCL_LIBS "${RAD_TBB_LIB}")
+    endif()
+    message(STATUS "radiance: Intel oneMKL SYCL BLAS found (${RAD_MKL_SYCL_BLAS})")
+  else()
+    message(STATUS "radiance: Intel oneMKL SYCL BLAS not found -- libxpu will use built-in SYCL GEMM kernels")
+  endif()
+  message(STATUS "radiance: Intel XPU (SYCL) backend ON, targets ${RAD_XPU_TARGETS} (${RAD_GPU_TARGETS})")
+endif()
+
 if(RAD_HIP_FOUND)
   message(STATUS "radiance: HIP backend ON, targets ${RAD_GPU_TARGETS}")
-elseif(RAD_CUDA_FOUND)
+elseif(RAD_CUDA_FOUND OR RAD_XPU_FOUND)
   # Already reported above.
-elseif(RAD_WITH_HIP STREQUAL "OFF" AND RAD_WITH_CUDA STREQUAL "OFF")
+elseif(RAD_WITH_HIP STREQUAL "OFF" AND RAD_WITH_CUDA STREQUAL "OFF" AND RAD_WITH_XPU STREQUAL "OFF")
   message(STATUS "radiance: GPU backends OFF by request -- host backend only")
-elseif(NOT RAD_HIPCC AND NOT RAD_NVCC)
+elseif(NOT RAD_HIPCC AND NOT RAD_NVCC AND NOT RAD_ICPX)
   message(WARNING
-    "radiance: GPU backends OFF -- neither hipcc nor nvcc was found, so this build has no device kernels.\n"
+    "radiance: GPU backends OFF -- none of hipcc, nvcc, or icpx was found, so this build has no device kernels.\n"
     "  Expected on a CPU-only machine, wrong on one with GPUs.")
 endif()
 
@@ -423,6 +521,13 @@ if(RAD_CUDA_FOUND)
   message(STATUS "radiance: CUDA toolkit ${CUDAToolkit_VERSION} at ${CUDAToolkit_LIBRARY_DIR}")
 endif()
 
+if(RAD_XPU_FOUND)
+  target_compile_definitions(rad_abi INTERFACE RAD_HAVE_XPU=1 RAD_HAVE_DEVICE=1)
+  if(RAD_XPU_MKL_FOUND)
+    target_include_directories(rad_abi SYSTEM INTERFACE $<BUILD_INTERFACE:${RAD_MKL_INCLUDE}>)
+  endif()
+endif()
+
 find_package(Threads REQUIRED)
 
 # ---------------------------------------------------------------- media decoding
@@ -478,6 +583,9 @@ if((RAD_HIP_FOUND OR RAD_CUDA_FOUND) AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/libg
 endif()
 if(RAD_CUDA_FOUND AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/libcuda/CMakeLists.txt)
   add_subdirectory(libcuda)
+endif()
+if(RAD_XPU_FOUND AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/libxpu/CMakeLists.txt)
+  add_subdirectory(libxpu)
 endif()
 if(RAD_HIP_FOUND AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/libr4d/CMakeLists.txt)
   add_subdirectory(libr4d)
