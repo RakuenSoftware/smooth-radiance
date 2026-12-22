@@ -20,6 +20,7 @@
  *   5. Pascal (sm_60/61): 64x64 tiled __dp4a fallback.
  */
 #include "cu_args.h"
+#include "cu_common.h"
 #include "cu_cublas.h"
 #include "cu_pdl.h"
 #include "cu_plugin.h"
@@ -3273,9 +3274,10 @@ void cu_gg_launch_one(int cc, cudaStream_t stream,
     if (cc >= 75) {
         if constexpr (!MOE && T == RAD_GG_Q4_K) {
             if (a_q8) {
+                const int dev = cu::device_index();
                 if (cc >= 80 && M >= 128 && (((uintptr_t)w_base & 15u) == 0u) && ((rb & 15u) == 0u)) {
-                    static std::atomic<int> pipe128_ok{0};
-                    int ok = pipe128_ok.load(std::memory_order_relaxed);
+                    static std::atomic<int> pipe128_ok[64]{};
+                    int ok = pipe128_ok[dev].load(std::memory_order_relaxed);
                     if (ok == 0) {
                         cudaError_t e1 = cudaFuncSetAttribute(
                             cu_gg_mma_q4k_pipe128_kernel<OUT_F32>,
@@ -3287,7 +3289,7 @@ void cu_gg_launch_one(int cc, cudaStream_t stream,
                             (int)sizeof(Q4kPipe128Smem));
                         if (e1 != cudaSuccess || e2 != cudaSuccess) (void)cudaGetLastError();
                         ok = (e2 == cudaSuccess) ? 1 : -1;
-                        pipe128_ok.store(ok, std::memory_order_relaxed);
+                        pipe128_ok[dev].store(ok, std::memory_order_relaxed);
                     }
                     if (ok > 0) {
                         const unsigned num_m = (unsigned)((M + 127) / 128);
@@ -3298,8 +3300,8 @@ void cu_gg_launch_one(int cc, cudaStream_t stream,
                         return;
                     }
                 }
-                static std::atomic<bool> carve_done{false};
-                if (!carve_done.exchange(true, std::memory_order_relaxed)) {
+                static std::atomic<bool> carve_done[64]{};
+                if (!carve_done[dev].exchange(true, std::memory_order_relaxed)) {
                     (void)cudaFuncSetAttribute(cu_gg_mma_q4k_kernel<OUT_F32>,
                                                cudaFuncAttributePreferredSharedMemoryCarveout,
                                                cudaSharedmemCarveoutMaxShared);

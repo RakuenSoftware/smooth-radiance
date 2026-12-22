@@ -8,6 +8,8 @@
 #define CU_COMMON_H
 
 #include <cuda_bf16.h>
+#include <atomic>
+#include <cstdlib>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <stdint.h>
@@ -176,20 +178,51 @@ __device__ __forceinline__ int dp4a(int a, int b, int c) {
 #endif
 }
 
-/* Runtime SM compute capability (major * 10 + minor, e.g. 120 for RTX 5080, 89 for Ada, 80 for A100). */
-inline int device_cc() {
+inline int device_index() {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) {
         (void)cudaGetLastError();
         return 0;
     }
+    return (dev >= 0 && dev < 64) ? dev : 0;
+}
+
+/* Runtime SM compute capability (major * 10 + minor, e.g. 120 for RTX 5080, 89 for Ada, 80 for A100).
+ * Cached per device; honors optional RAD_CUDA_FORCE_CC (clamped <= actual_cc) for cross-tier validation. */
+inline int device_cc() {
+    static std::atomic<int> cached[64]{};
+    const int dev = device_index();
+    int v = cached[dev].load(std::memory_order_relaxed);
+    if (v != 0) return v > 0 ? v : 0;
     int maj = 0, min = 0;
     if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
         cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
         (void)cudaGetLastError();
+        cached[dev].store(-1, std::memory_order_relaxed);
         return 0;
     }
-    return maj * 10 + min;
+    int cc = maj * 10 + min;
+    if (const char* env = std::getenv("RAD_CUDA_FORCE_CC")) {
+        const int forced = std::atoi(env);
+        if (forced > 0 && forced < cc) cc = forced;
+    }
+    cached[dev].store(cc > 0 ? cc : -1, std::memory_order_relaxed);
+    return cc;
+}
+
+/* Cached SM count per device (e.g. 28 on RTX 4060, 84 on RTX 5080, 128 on RTX 4090). */
+inline int device_sms() {
+    static std::atomic<int> cached[64]{};
+    const int dev = device_index();
+    int v = cached[dev].load(std::memory_order_relaxed);
+    if (v > 0) return v;
+    int sms = 0;
+    if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || sms <= 0) {
+        (void)cudaGetLastError();
+        sms = 64;
+    }
+    cached[dev].store(sms, std::memory_order_relaxed);
+    return sms;
 }
 
 }  // namespace cu
