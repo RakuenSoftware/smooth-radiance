@@ -99,6 +99,7 @@ struct XpuDevCaps {
     int     max_sub_groups = 32;
     int     simd32_wg_cap = 512;
     bool    has_sg32 = true;
+    bool    has_xmx = false;      /* Intel XMX / DPAS joint_matrix (Arc Alchemist, PVC, Xe2, Xe3) */
     bool    is_xe2_plus = false;
 };
 
@@ -116,15 +117,29 @@ inline XpuDevCaps query_caps_uncached(const sycl::device& dev) {
         }
         c.simd32_wg_cap = std::min(c.max_wg_size, c.max_sub_groups * (c.has_sg32 ? 32 : 16));
         if (c.simd32_wg_cap < 32) c.simd32_wg_cap = 32;
+#ifdef SYCL_EXT_ONEAPI_MATRIX
+        try {
+            const auto combs = dev.get_info<syclexp::info::device::matrix_combinations>();
+            for (const auto& mc : combs) {
+                if (mc.atype == syclexp::matrix::matrix_type::bf16 &&
+                    mc.btype == syclexp::matrix::matrix_type::bf16 &&
+                    mc.ctype == syclexp::matrix::matrix_type::fp32 &&
+                    mc.msize >= 8 && mc.nsize >= 16 && mc.ksize >= 16) {
+                    c.has_xmx = true;
+                    break;
+                }
+            }
+        } catch (...) {}
+#endif
 #ifdef SYCL_EXT_ONEAPI_DEVICE_ARCHITECTURE
-        if (dev.has(sycl::aspect::ext_oneapi_is_integrated_gpu) || true) {
+        try {
             const auto arch = dev.get_info<syclexp::info::device::architecture>();
             c.is_xe2_plus =
                 arch == syclexp::architecture::intel_gpu_bmg_g21 ||
                 arch == syclexp::architecture::intel_gpu_bmg_g31 ||
                 arch == syclexp::architecture::intel_gpu_lnl_m ||
                 arch == syclexp::architecture::intel_gpu_pvc;
-        }
+        } catch (...) {}
 #endif
     } catch (...) {}
     return c;

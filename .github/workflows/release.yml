@@ -382,7 +382,8 @@ jobs:
           apt-get -o APT::Key::GPGVCommand=/usr/bin/gpgv update
           apt-get install -y --no-install-recommends \
             intel-oneapi-compiler-dpcpp-cpp \
-            intel-oneapi-mkl-sycl-devel
+            intel-oneapi-mkl-sycl-devel \
+            intel-oneapi-dnnl-devel
 
       - name: Stamp Debian changelog version
         shell: bash
