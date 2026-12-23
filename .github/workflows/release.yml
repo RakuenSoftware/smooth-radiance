@@ -39,6 +39,66 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  test-host:
+    name: Run host fast-tier unit tests & static kernel audit (Debian Trixie amd64)
+    runs-on: ubuntu-24.04
+    container:
+      image: debian:trixie
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Debian host test build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential \
+            ca-certificates \
+            ccache \
+            cmake \
+            g++ \
+            gawk \
+            git \
+            libavcodec-dev \
+            libavformat-dev \
+            libavutil-dev \
+            libopenblas-dev \
+            libswresample-dev \
+            libswscale-dev \
+            ninja-build \
+            pkg-config \
+            python3
+
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-trixie-host-tests-${{ github.sha }}
+          restore-keys: |
+            ccache-trixie-host-tests-
+
+      - name: Build host suite and run fast-tier CTest guardrails
+        shell: bash
+        env:
+          CCACHE_DIR: ${{ github.workspace }}/.ccache
+          CCACHE_MAXSIZE: 2G
+          CCACHE_COMPRESS: "true"
+        run: |
+          set -euo pipefail
+          ccache -z || true
+          cmake -S . -B build-host -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DRAD_WITH_HIP=OFF \
+            -DRAD_WITH_CUDA=OFF \
+            -DRAD_WITH_XPU=OFF \
+            -DRAD_BUILD_TESTS=ON
+          cmake --build build-host --parallel "$(nproc)"
+          ccache -s || true
+          ctest --test-dir build-host --output-on-failure -L '^fast$' --parallel "$(nproc)"
+
   build-deb:
     name: Build bare-metal smooth-radiance .deb (Debian Trixie amd64)
     runs-on: ubuntu-24.04
@@ -175,6 +235,13 @@ jobs:
             fi
           done
           echo "Verified smooth-radiance .deb payload successfully: $deb"
+          rm -rf /tmp/pkg-check /tmp/kernel_table_selftest
+          dpkg-deb -x "$deb" /tmp/pkg-check
+          sh tests/plugin_symbols.sh /tmp/pkg-check/opt/radiance/share/radiance
+          g++ -std=c++20 -O2 -Iabi tests/kernel_table_selftest.cpp -ldl -o /tmp/kernel_table_selftest
+          LD_LIBRARY_PATH="/opt/rocm/core-10.2/lib:${LD_LIBRARY_PATH:-}" \
+            /tmp/kernel_table_selftest /tmp/pkg-check/opt/radiance/share/radiance/kernels/*.so
+          rm -rf /tmp/pkg-check /tmp/kernel_table_selftest
 
       - uses: actions/upload-artifact@v4
         with:
@@ -312,6 +379,13 @@ jobs:
             fi
           done
           echo "Verified smooth-radiance-cuda .deb payload successfully: $deb"
+          rm -rf /tmp/pkg-check /tmp/kernel_table_selftest
+          dpkg-deb -x "$deb" /tmp/pkg-check
+          sh tests/plugin_symbols.sh /tmp/pkg-check/opt/radiance/share/radiance
+          g++ -std=c++20 -O2 -Iabi tests/kernel_table_selftest.cpp -ldl -o /tmp/kernel_table_selftest
+          LD_LIBRARY_PATH="/usr/local/cuda-12.9/lib64:${LD_LIBRARY_PATH:-}" \
+            /tmp/kernel_table_selftest /tmp/pkg-check/opt/radiance/share/radiance/kernels/*.so
+          rm -rf /tmp/pkg-check /tmp/kernel_table_selftest
 
       - uses: actions/upload-artifact@v4
         with:
@@ -431,6 +505,13 @@ jobs:
             fi
           done
           echo "Verified smooth-radiance-xpu .deb payload successfully: $deb"
+          rm -rf /tmp/pkg-check /tmp/kernel_table_selftest
+          dpkg-deb -x "$deb" /tmp/pkg-check
+          sh tests/plugin_symbols.sh /tmp/pkg-check/opt/radiance/share/radiance
+          g++ -std=c++20 -O2 -Iabi tests/kernel_table_selftest.cpp -ldl -o /tmp/kernel_table_selftest
+          source /opt/intel/oneapi/setvars.sh --force >/dev/null 2>&1
+          /tmp/kernel_table_selftest /tmp/pkg-check/opt/radiance/share/radiance/kernels/*.so
+          rm -rf /tmp/pkg-check /tmp/kernel_table_selftest
 
       - uses: actions/upload-artifact@v4
         with:
@@ -440,7 +521,7 @@ jobs:
 
   publish:
     name: Attest & publish release for smoothapt ingestion
-    needs: [build-deb, build-deb-cuda, build-deb-xpu]
+    needs: [test-host, build-deb, build-deb-cuda, build-deb-xpu]
     if: (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))) || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     steps:
