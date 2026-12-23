@@ -1294,9 +1294,10 @@ extern "C" int xpu_rad_qk_norm_rope(const RadArgs* a, RadStream stream) {
     const auto& caps = dev_caps(*q);
     if (caps.has_sg32) {
         const bool rot_ok = (rot == 0) || (rot == head_dim) ||
-                            (gptj && (rot % (head_dim / 32) == 0)) ||
-                            (!gptj && (rot % (2 * (head_dim / 32)) == 0) &&
-                             (((rot / 2) / (head_dim / 32)) & (((rot / 2) / (head_dim / 32)) - 1)) == 0);
+                            (freq_den == (int)rot &&
+                             ((gptj && (rot % (head_dim / 32) == 0)) ||
+                              (!gptj && (rot % (2 * (head_dim / 32)) == 0) &&
+                               (((rot / 2) / (head_dim / 32)) & (((rot / 2) / (head_dim / 32)) - 1)) == 0)));
         if (rot_ok) {
             if (head_dim == 64)
                 return launch_qk_norm_rope_sg32<64>(*q, qkvp, posp, qwp, kwp, (int)M, ld,
@@ -1351,9 +1352,14 @@ extern "C" int xpu_rad_qk_norm_rope(const RadArgs* a, RadStream stream) {
                 if (!is_v && rot > 0) {
                     const float p = (pos_f32 ? reinterpret_cast<const float*>(posp)[m]
                                              : (float)reinterpret_cast<const int32_t*>(posp)[m]) / div;
-                    const int half = (int)(rot / 2);
+                    const int nfreq = (int)(rot / 2);
+                    const int rot_l = (!gptj && freq_den == (int)head_dim && rot < head_dim)
+                                      ? (int)head_dim : (int)rot;
+                    const int half = rot_l / 2;
                     for (int i = tid; i < half; i += kWg) {
-                        const float ang = p / sycl::pow(theta, (float)(2 * i) / (float)freq_den);
+                        const float ang = (i < nfreq)
+                            ? (p / sycl::pow(theta, (float)(2 * i) / (float)freq_den))
+                            : 0.0f;
                         const float sn = sycl::sin(ang), cs = sycl::cos(ang);
                         const int i0 = gptj ? (2 * i) : i;
                         const int i1 = gptj ? (2 * i + 1) : (i + half);
@@ -1393,7 +1399,13 @@ static int launch_qkv_norm_rope_common(const RadArgs* a, RadStream stream, bool 
     const int vk      = (int)geti_or(a, "v_from_k", 0);
     const int vn      = (int)geti_or(a, "v_norm", 1);
     const char* lad   = gets(a, "ladder");
-    const int den     = (lad && std::strcmp(lad, "head") == 0) ? (int)hd : (int)rot;
+    int den           = (int)rot;
+    if (lad) {
+        if (std::strcmp(lad, "head") == 0) den = (int)hd;
+        else if (std::strcmp(lad, "rotary") != 0) return RAD_E_UNSUPPORTED;
+    }
+    const int nfreq   = (int)(rot / 2);
+    const int rot_l   = (den == (int)hd && rot < hd) ? (int)hd : (int)rot;
     if (hd <= 0 || hd > 512 || nkv <= 0 || nq < 0 || rot < 0 || rot > hd || (rot & 1))
         return RAD_E_SHAPE;
     if (nq > 0 && !qt) return RAD_E_INVAL;
@@ -1411,11 +1423,20 @@ static int launch_qkv_norm_rope_common(const RadArgs* a, RadStream stream, bool 
     const RadTensor *sm = nullptr, *kv = nullptr;
     int64_t bs = 0, nblk = 0, nslot = 0, kv_sb = 0, kv_sh = 0, kv_so = 0;
     float kinv = 1.0f, vinv = 1.0f;
+    auto is_contig = [](const RadTensor* t) -> bool {
+        if (!t || t->rank == 0) return false;
+        int64_t s = 1;
+        for (int d = (int)t->rank - 1; d >= 0; --d) {
+            if (t->shape[d] > 1 && t->stride[d] != s) return false;
+            s *= t->shape[d];
+        }
+        return true;
+    };
     if (store) {
         sm = opt(a, 6);
         kv = opt(a, 7);
         if (!sm || !kv) return RAD_E_INVAL;
-        if ((sm->dtype != RAD_I32 && sm->dtype != RAD_U32) || !contig(sm) || !contig(kv))
+        if ((sm->dtype != RAD_I32 && sm->dtype != RAD_U32) || !is_contig(sm) || !is_contig(kv))
             return RAD_E_STRIDE;
         bs = geti_or(a, "block_size", kv->rank == 4 ? kv->shape[2] : 0);
         if (bs <= 0 || kv->rank != 4 || kv->shape[1] != nkv || kv->shape[2] != bs ||
@@ -1509,9 +1530,11 @@ static int launch_qkv_norm_rope_common(const RadArgs* a, RadStream stream, bool 
                         const int pm = (m < (int)Mp) ? m : ((int)Mp - 1);
                         const float p = (pos_f32 ? reinterpret_cast<const float*>(posp)[pm]
                                                  : (float)reinterpret_cast<const int32_t*>(posp)[pm]) / div;
-                        const int half = (int)(rot / 2);
+                        const int half = rot_l / 2;
                         for (int i = tid; i < half; i += kWg) {
-                            const float ang = p / sycl::pow(theta, (float)(2 * i) / (float)den);
+                            const float ang = (i < nfreq)
+                                ? (p / sycl::pow(theta, (float)(2 * i) / (float)den))
+                                : 0.0f;
                             const float sn = sycl::sin(ang), cs = sycl::cos(ang);
                             const float x0 = sBuf[i], x1 = sBuf[i + half];
                             sBuf[i]        = bf2f(f2bf(x0 * cs - x1 * sn));
