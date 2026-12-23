@@ -2652,6 +2652,11 @@ extern "C" uint32_t rad_plugin_abi_version(void) { return RAD_ABI_VERSION; }
 RAD_PLUGIN_ABI_LAYOUT_EXPORT
 extern "C" const RadPluginInfo* rad_plugin_info(void) { return &kInfo; }
 extern "C" int rad_plugin_generic(void) { return 1; }
+#if defined(RAD_HAVE_CUDA)
+extern "C" int rad_plugin_open(void) {
+    return gen_probe_cuda_device_image() ? RAD_OK : RAD_E_UNSUPPORTED;
+}
+#endif
 extern "C" int rad_kernel_count(void) { return NELEM(kRows); }
 extern "C" const RadKernelInfo* rad_kernel_at(int i) {
     return (i >= 0 && i < NELEM(kRows)) ? &kRows[i] : nullptr;

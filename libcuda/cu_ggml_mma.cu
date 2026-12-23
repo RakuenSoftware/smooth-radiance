@@ -2950,25 +2950,7 @@ cu_gg_embed_kernel(const int32_t* __restrict__ tok,
 /* ================================================================== Host dispatch */
 
 int cu_gg_device_cc() {
-    static std::atomic<int> memo[64]{};
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
-        (void)cudaGetLastError();
-        return 0;
-    }
-    int v = memo[dev].load(std::memory_order_relaxed);
-    if (v == 0) {
-        int maj = 0, min = 0;
-        if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-            cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess) {
-            v = maj * 10 + min;
-        } else {
-            (void)cudaGetLastError();
-            v = -1;
-        }
-        memo[dev].store(v, std::memory_order_relaxed);
-    }
-    return v > 0 ? v : 0;
+    return cu::device_cc();
 }
 
 int cu_gg_resolve(const RadArgs* a, const RadTensor& w, int64_t K, int* ty_out, size_t* rb_out) {
@@ -3271,11 +3253,12 @@ void cu_gg_launch_one(int cc, cudaStream_t stream,
         return;
     }
 
-    if (cc >= 75) {
+    if (cc >= 75 && cu::kernel_ptx_ok((const void*)cu_gg_mma_i8_kernel<T, OUT_F32, MOE>, 75)) {
         if constexpr (!MOE && T == RAD_GG_Q4_K) {
             if (a_q8) {
                 const int dev = cu::device_index();
-                if (cc >= 80 && M >= 128 && (((uintptr_t)w_base & 15u) == 0u) && ((rb & 15u) == 0u)) {
+                if (cc >= 80 && cu::kernel_ptx_ok((const void*)cu_gg_mma_q4k_pipe128_kernel<OUT_F32>, 80) &&
+                    M >= 128 && (((uintptr_t)w_base & 15u) == 0u) && ((rb & 15u) == 0u)) {
                     static std::atomic<int> pipe128_ok[64]{};
                     int ok = pipe128_ok[dev].load(std::memory_order_relaxed);
                     if (ok == 0) {
@@ -3302,9 +3285,10 @@ void cu_gg_launch_one(int cc, cudaStream_t stream,
                 }
                 static std::atomic<bool> carve_done[64]{};
                 if (!carve_done[dev].exchange(true, std::memory_order_relaxed)) {
-                    (void)cudaFuncSetAttribute(cu_gg_mma_q4k_kernel<OUT_F32>,
-                                               cudaFuncAttributePreferredSharedMemoryCarveout,
-                                               cudaSharedmemCarveoutMaxShared);
+                    if (cudaFuncSetAttribute(cu_gg_mma_q4k_kernel<OUT_F32>,
+                                             cudaFuncAttributePreferredSharedMemoryCarveout,
+                                             cudaSharedmemCarveoutMaxShared) != cudaSuccess)
+                        (void)cudaGetLastError();
                 }
                 const dim3 grid((unsigned)((N + 127) / 128), (unsigned)((M + 63) / 64), 1u);
                 cu_gg_mma_q4k_kernel<OUT_F32><<<grid, 256, 0, stream>>>(

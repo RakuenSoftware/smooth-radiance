@@ -19,9 +19,9 @@ on:
         default: "gfx1100;gfx11-generic;gfx10-3-generic;gfx906"
         type: string
       cuda_archs:
-        description: "Semicolon-separated NVIDIA CUDA SM architectures (default: 60;61;75;80;86;89;90;120)"
+        description: "Semicolon-separated NVIDIA CUDA SM architectures (default: 60;61;70;75;80;86;89;90;100;120)"
         required: false
-        default: "60;61;75;80;86;89;90;120"
+        default: "60;61;70;75;80;86;89;90;100;120"
         type: string
       xpu_targets:
         description: "Semicolon-separated Intel XPU SYCL targets (default: spir64)"
@@ -270,14 +270,14 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .ccache
-          key: ccache-trixie-cuda129-${{ inputs.cuda_archs || '60;61;75;80;86;89;90;120' }}-${{ github.sha }}
+          key: ccache-trixie-cuda129-${{ inputs.cuda_archs || '60;61;70;75;80;86;89;90;100;120' }}-${{ github.sha }}
           restore-keys: |
-            ccache-trixie-cuda129-${{ inputs.cuda_archs || '60;61;75;80;86;89;90;120' }}-
+            ccache-trixie-cuda129-${{ inputs.cuda_archs || '60;61;70;75;80;86;89;90;100;120' }}-
 
       - name: Build smooth-radiance-cuda .deb
         shell: bash
         env:
-          CUDA_ARCHS: ${{ inputs.cuda_archs || '60;61;75;80;86;89;90;120' }}
+          CUDA_ARCHS: ${{ inputs.cuda_archs || '60;61;70;75;80;86;89;90;100;120' }}
           CCACHE_DIR: ${{ github.workspace }}/.ccache
           CCACHE_MAXSIZE: 4G
           CCACHE_COMPRESS: "true"

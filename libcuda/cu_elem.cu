@@ -852,8 +852,8 @@ __global__ __launch_bounds__(32) void cu_qk_norm_rope_kernel(
     const void* __restrict__ kw, uint32_t head_dim, uint32_t n_head, uint32_t n_head_kv,
     uint32_t rot, int v_norm, float theta, float eps, float rscale, float wadd, uint32_t ld) {
     constexpr int kMaxE = 16; /* up to head_dim = 512 (32 * 16) */
-    const uint32_t hh   = blockIdx.x;
-    const uint32_t m    = blockIdx.y;
+    const uint32_t m    = blockIdx.x;
+    const uint32_t hh   = blockIdx.y;
     const uint32_t lane = threadIdx.x;
     const uint32_t n_rope = n_head + n_head_kv;
     const uint32_t n_norm = n_rope + (v_norm ? n_head_kv : 0);
@@ -1300,7 +1300,7 @@ extern "C" int cu_rad_qk_norm_rope(const RadArgs* a, RadStream stream) {
     if (ld < 0) return RAD_E_STRIDE;
     const int64_t M = pos ? cu_numel(pos) : Mq;
     if (M <= 0) return RAD_OK;
-    if (Mq < M || M > 65535) return RAD_E_SHAPE;
+    if (Mq < M) return RAD_E_SHAPE;
 
     const int v_norm = (int)cu_geti_or(a, "v_norm", 0);
     const float theta  = (float)rad_args_getf_or(a, "theta", 10000.0);
@@ -1310,8 +1310,9 @@ extern "C" int cu_rad_qk_norm_rope(const RadArgs* a, RadStream stream) {
     const bool wf32    = w0 && w0->dtype == RAD_F32;
     const bool pf32    = pos && pos->dtype == RAD_F32;
     const uint32_t n_norm = (uint32_t)(nh + nkv + (v_norm ? nkv : 0));
+    if (n_norm > 65535u) return RAD_E_SHAPE;
 
-    const dim3 grid(n_norm, (unsigned)M);
+    const dim3 grid((unsigned)M, n_norm);
     const cudaStream_t cs = (cudaStream_t)stream;
 #define CU_QNR(MD, WF, PF)                                                                          \
     launch_pdl(cu_qk_norm_rope_kernel<MD, WF, PF>, grid, dim3(32), 0, cs,                           \
@@ -1747,4 +1748,10 @@ extern "C" int cu_rad_kv_store_fp8(const RadArgs* a, RadStream stream) {
                    (uint32_t)block_size, (uint32_t)n_blocks, (uint32_t)k_ld, (uint32_t)v_ld,
                    inv_ks, inv_vs);
     return cudaGetLastError() == cudaSuccess ? RAD_OK : RAD_E_DEVICE;
+}
+
+/* Probe used by rad_plugin_open() to verify this binary contains a runnable cubin or JIT-able
+ * PTX image for the active NVIDIA GPU (prevents silent accept + mid-inference crash). */
+extern "C" int cu_probe_device_image(void) {
+    return cu::kernel_ptx_ok((const void*)cu_add_bf16_kernel<false, false>, 0) ? 1 : 0;
 }

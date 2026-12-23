@@ -626,8 +626,8 @@ __global__ __launch_bounds__(128) void amp_gemm_mxfp4_decode_kernel(
 /* ================================================================== 5. Ampere MoE Prefill TC (64x64) */
 __global__ __launch_bounds__(128, 4) void amp_moe_fp8a8_tc64_kernel(
     const uint8_t* __restrict__ A, const float* __restrict__ AS, int a_grp,
-    const uint8_t* __restrict__ W0, const void* __restrict__ WS0, uint32_t ws0_dt,
-    const uint8_t* __restrict__ W1, const void* __restrict__ WS1, uint32_t ws1_dt,
+    const uint8_t* __restrict__ W0, const void* __restrict__ WS0, uint32_t ws0_dt, int ws0_rblk,
+    const uint8_t* __restrict__ W1, const void* __restrict__ WS1, uint32_t ws1_dt, int ws1_rblk,
     const int32_t* __restrict__ sorted_tok, const int32_t* __restrict__ expert_off,
     uint16_t* __restrict__ Y, int T, int AR, int N, int N0, int N1, int K0, int K1,
     int parts, int n_expert, int top_k, int sorted_a,
@@ -663,6 +663,7 @@ __global__ __launch_bounds__(128, 4) void amp_moe_fp8a8_tc64_kernel(
     const uint8_t* W   = odd ? W1  : W0;
     const void*    WS  = odd ? WS1 : WS0;
     const uint32_t wdt = odd ? ws1_dt : ws0_dt;
+    const int      wrb = odd ? (ws1_rblk > 0 ? ws1_rblk : 1) : (ws0_rblk > 0 ? ws0_rblk : 1);
     const int64_t  wes = odd ? w1_es  : w0_es;
     const int64_t  wrs = odd ? w1_rs  : w0_rs;
     const int64_t wses = odd ? ws1_es : ws0_es;
@@ -708,7 +709,8 @@ __global__ __launch_bounds__(128, 4) void amp_moe_fp8a8_tc64_kernel(
                     const int jj = col - pp * fy;
                     if (jj < fc) {
                         const int wr_idx = pp * fc + jj;
-                        sb = WS ? amp_ld_scale_dt(WS, (int64_t)ix * wses + (int64_t)wr_idx * wsrs + g, wdt) : 1.0f;
+                        const int ws_row = wr_idx / wrb;
+                        sb = WS ? amp_ld_scale_dt(WS, (int64_t)ix * wses + (int64_t)ws_row * wsrs + g, wdt) : 1.0f;
                     }
                 }
                 sBS[r] = sb;
@@ -1035,6 +1037,348 @@ __global__ __launch_bounds__(128, 4) void amp_moe_mxfp4a8_tc64_kernel(
 #endif
 }
 
+/* ================================================================== 6. Ampere MXFP8A8 (64x64 FP16 TC) */
+__global__ __launch_bounds__(128, 4) void amp_gemm_mxfp8a8_tc64_kernel(
+    const uint8_t* __restrict__ A, const float* __restrict__ AS, int a_grp,
+    const uint8_t* __restrict__ B, const uint8_t* __restrict__ BS, uint16_t* __restrict__ Y,
+    int M, int N, int K, int a_ld, int b_ld, int y_ld, int as_ld, int bs_ld) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    __shared__ __align__(16) uint16_t sA[64 * 64];
+    __shared__ __align__(16) uint16_t sB[64 * 64];
+    __shared__ float sAS[2][64];
+    __shared__ float sBS[2][64];
+
+    const int tid   = (int)threadIdx.x;
+    const int warp  = tid >> 5;
+    const int lane  = tid & 31;
+    const int gid   = lane >> 2;
+    const int tid_g = lane & 3;
+    const int wy    = warp >> 1;
+    const int wx    = warp & 1;
+
+    const int m0 = (int)blockIdx.y * 64;
+    const int n0 = (int)blockIdx.x * 64;
+    const int r_sub = tid >> 3;
+    const int c_8   = (tid & 7) << 3;
+    const int ngrp  = K >> 5;
+
+    float acc[2][4][4];
+#pragma unroll
+    for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt)
+#pragma unroll
+            for (int c = 0; c < 4; ++c) acc[mt][nt][c] = 0.0f;
+
+    /* Process 64 K-elements = 2 MXFP8 groups per outer step (64x64 FP16 SMEM tile). */
+    for (int g0 = 0; g0 < ngrp; g0 += 2) {
+        const int k0 = g0 << 5;
+#pragma unroll
+        for (int r0 = 0; r0 < 64; r0 += 16) {
+            const int r = r0 + r_sub;
+            const int gm = m0 + r;
+            uint4 v = make_uint4(0u, 0u, 0u, 0u);
+            if (gm < M && k0 + c_8 < K) {
+                const uint2 u = *reinterpret_cast<const uint2*>(A + (size_t)gm * a_ld + k0 + c_8);
+                amp_e4m3x4_to_f16x2(u.x, v.x, v.y);
+                amp_e4m3x4_to_f16x2(u.y, v.z, v.w);
+            }
+            *reinterpret_cast<uint4*>(sA + amp_sw64h(r, c_8)) = v;
+        }
+#pragma unroll
+        for (int r0 = 0; r0 < 64; r0 += 16) {
+            const int r = r0 + r_sub;
+            const int gn = n0 + r;
+            uint4 v = make_uint4(0u, 0u, 0u, 0u);
+            if (gn < N && k0 + c_8 < K) {
+                const uint2 u = *reinterpret_cast<const uint2*>(B + (size_t)gn * b_ld + k0 + c_8);
+                amp_e4m3x4_to_f16x2(u.x, v.x, v.y);
+                amp_e4m3x4_to_f16x2(u.y, v.z, v.w);
+            }
+            *reinterpret_cast<uint4*>(sB + amp_sw64h(r, c_8)) = v;
+        }
+        {
+            const int sub_g = tid >> 6;  /* 0..1 */
+            const int idx64 = tid & 63;
+            const int g = g0 + sub_g;
+            const int gm = m0 + idx64;
+            const int gn = n0 + idx64;
+            sAS[sub_g][idx64] = (gm < M && g < ngrp && AS) ? AS[(size_t)gm * as_ld + (g * 32) / a_grp] : 1.0f;
+            sBS[sub_g][idx64] = (gn < N && g < ngrp && BS) ? ue8m0_to_f32(BS[(size_t)gn * bs_ld + g]) : 1.0f;
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int sg = 0; sg < 2; ++sg) {
+            if (g0 + sg >= ngrp) break;
+            float sub[2][4][4];
+#pragma unroll
+            for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+                for (int nt = 0; nt < 4; ++nt)
+#pragma unroll
+                    for (int c = 0; c < 4; ++c) sub[mt][nt][c] = 0.0f;
+#pragma unroll
+            for (int ks = 0; ks < 2; ++ks) {
+                const int kh = sg * 32 + ks * 16;
+                uint32_t a0[2], a1[2], a2[2], a3[2];
+#pragma unroll
+                for (int mt = 0; mt < 2; ++mt) {
+                    const int ar = wy * 32 + mt * 16 + (lane & 15);
+                    const int ac = kh + ((lane >> 4) << 3);
+                    amp_ldsm4(a0[mt], a1[mt], a2[mt], a3[mt], amp_smem_addr(sA + amp_sw64h(ar, ac)));
+                }
+#pragma unroll
+                for (int nt = 0; nt < 4; ++nt) {
+                    const int br = wx * 32 + nt * 8 + (lane & 7);
+                    const int bc = kh + (((lane >> 3) & 1) << 3);
+                    uint32_t b0, b1;
+                    amp_ldsm2(b0, b1, amp_smem_addr(sB + amp_sw64h(br, bc)));
+#pragma unroll
+                    for (int mt = 0; mt < 2; ++mt)
+                        amp_mma_f16(sub[mt][nt][0], sub[mt][nt][1], sub[mt][nt][2], sub[mt][nt][3],
+                                    a0[mt], a1[mt], a2[mt], a3[mt], b0, b1);
+                }
+            }
+#pragma unroll
+            for (int mt = 0; mt < 2; ++mt) {
+                const float sa0 = sAS[sg][wy * 32 + mt * 16 + gid];
+                const float sa1 = sAS[sg][wy * 32 + mt * 16 + gid + 8];
+#pragma unroll
+                for (int nt = 0; nt < 4; ++nt) {
+                    const int nc0 = wx * 32 + nt * 8 + 2 * tid_g;
+                    const float sb0 = sBS[sg][nc0];
+                    const float sb1 = sBS[sg][nc0 + 1];
+                    acc[mt][nt][0] = fmaf(sub[mt][nt][0] * sa0, sb0, acc[mt][nt][0]);
+                    acc[mt][nt][1] = fmaf(sub[mt][nt][1] * sa0, sb1, acc[mt][nt][1]);
+                    acc[mt][nt][2] = fmaf(sub[mt][nt][2] * sa1, sb0, acc[mt][nt][2]);
+                    acc[mt][nt][3] = fmaf(sub[mt][nt][3] * sa1, sb1, acc[mt][nt][3]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int mt = 0; mt < 2; ++mt) {
+        const int gm0 = m0 + wy * 32 + mt * 16 + gid;
+        const int gm1 = gm0 + 8;
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            const int gn0 = n0 + wx * 32 + nt * 8 + 2 * tid_g;
+            const int gn1 = gn0 + 1;
+            if (gm0 < M) {
+                if (gn0 < N) Y[(size_t)gm0 * y_ld + gn0] = f32_to_bf16(acc[mt][nt][0]);
+                if (gn1 < N) Y[(size_t)gm0 * y_ld + gn1] = f32_to_bf16(acc[mt][nt][1]);
+            }
+            if (gm1 < M) {
+                if (gn0 < N) Y[(size_t)gm1 * y_ld + gn0] = f32_to_bf16(acc[mt][nt][2]);
+                if (gn1 < N) Y[(size_t)gm1 * y_ld + gn1] = f32_to_bf16(acc[mt][nt][3]);
+            }
+        }
+    }
+#endif
+}
+
+__global__ __launch_bounds__(128, 4) void amp_moe_mxfp8a8_tc64_kernel(
+    const uint8_t* __restrict__ A, const float* __restrict__ AS, int a_grp,
+    const uint8_t* __restrict__ W0, const uint8_t* __restrict__ WS0,
+    const uint8_t* __restrict__ W1, const uint8_t* __restrict__ WS1,
+    const int32_t* __restrict__ sorted_tok, const int32_t* __restrict__ expert_off,
+    uint16_t* __restrict__ Y, int T, int AR, int N, int N0, int N1, int K0, int K1,
+    int parts, int n_expert, int top_k, int sorted_a,
+    int64_t a_ld, int64_t as_ld, int64_t w0_es, int64_t w0_rs, int64_t ws0_es, int64_t ws0_rs,
+    int64_t w1_es, int64_t w1_rs, int64_t ws1_es, int64_t ws1_rs, int64_t y_ld) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const int e = (int)blockIdx.y;
+    const int row_start = expert_off[e];
+    const int row_end   = expert_off[e + 1];
+    if (row_start >= row_end) return;
+
+    __shared__ __align__(16) uint16_t sA[64 * 64];
+    __shared__ __align__(16) uint16_t sB[64 * 64];
+    __shared__ float sAS[2][64];
+    __shared__ float sBS[2][64];
+    __shared__ int32_t sTok[64];
+
+    const int tid   = (int)threadIdx.x;
+    const int warp  = tid >> 5;
+    const int lane  = tid & 31;
+    const int gid   = lane >> 2;
+    const int tid_g = lane & 3;
+    const int wy    = warp >> 1;
+    const int wx    = warp & 1;
+
+    const int n0  = (int)blockIdx.x * 64;
+    const int odd = e & 1;
+    const int ix  = e >> 1;
+    const int ne  = odd ? N1 : N0;
+    const int ke  = odd ? K1 : K0;
+    const int fy  = N / parts;
+    const int fc  = ne / parts;
+    const uint8_t* W  = odd ? W1  : W0;
+    const uint8_t* WS = odd ? WS1 : WS0;
+    const int64_t  wes = odd ? w1_es  : w0_es;
+    const int64_t  wrs = odd ? w1_rs  : w0_rs;
+    const int64_t wses = odd ? ws1_es : ws0_es;
+    const int64_t wsrs = odd ? ws1_rs : ws0_rs;
+    const int ngrp  = ke >> 5;
+    const int r_sub = tid >> 3;
+    const int c_8   = (tid & 7) << 3;
+
+    for (int m0 = row_start; m0 < row_end; m0 += 64) {
+        const int m_lim = (row_end - m0 < 64) ? (row_end - m0) : 64;
+        if (tid < 64) {
+            int tok = -1;
+            if (tid < m_lim) {
+                const int row = m0 + tid;
+                const int flat = (row < T) ? sorted_tok[row] : -1;
+                if (flat >= 0) {
+                    const int t = sorted_a ? row : (flat / top_k);
+                    if (t >= 0 && t < AR) tok = t;
+                }
+            }
+            sTok[tid] = tok;
+        }
+        __syncthreads();
+
+        float acc[2][4][4];
+#pragma unroll
+        for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt)
+#pragma unroll
+                for (int c = 0; c < 4; ++c) acc[mt][nt][c] = 0.0f;
+
+        for (int g0 = 0; g0 < ngrp; g0 += 2) {
+            const int k0 = g0 << 5;
+#pragma unroll
+            for (int r0 = 0; r0 < 64; r0 += 16) {
+                const int r = r0 + r_sub;
+                const int tok = sTok[r];
+                uint4 v = make_uint4(0u, 0u, 0u, 0u);
+                if (tok >= 0 && k0 + c_8 < ke) {
+                    const uint2 u = *reinterpret_cast<const uint2*>(A + (int64_t)tok * a_ld + k0 + c_8);
+                    amp_e4m3x4_to_f16x2(u.x, v.x, v.y);
+                    amp_e4m3x4_to_f16x2(u.y, v.z, v.w);
+                }
+                *reinterpret_cast<uint4*>(sA + amp_sw64h(r, c_8)) = v;
+            }
+#pragma unroll
+            for (int r0 = 0; r0 < 64; r0 += 16) {
+                const int r = r0 + r_sub;
+                const int col = n0 + r;
+                int wr_idx = -1;
+                if (col < N) {
+                    const int pp = col / fy;
+                    const int jj = col - pp * fy;
+                    if (jj < fc) wr_idx = pp * fc + jj;
+                }
+                uint4 v = make_uint4(0u, 0u, 0u, 0u);
+                if (wr_idx >= 0 && k0 + c_8 < ke) {
+                    const uint2 u = *reinterpret_cast<const uint2*>(
+                        W + (int64_t)ix * wes + (int64_t)wr_idx * wrs + k0 + c_8);
+                    amp_e4m3x4_to_f16x2(u.x, v.x, v.y);
+                    amp_e4m3x4_to_f16x2(u.y, v.z, v.w);
+                }
+                *reinterpret_cast<uint4*>(sB + amp_sw64h(r, c_8)) = v;
+            }
+            {
+                const int sub_g = tid >> 6;
+                const int idx64 = tid & 63;
+                const int g = g0 + sub_g;
+                const int tok = sTok[idx64];
+                sAS[sub_g][idx64] = (tok >= 0 && g < ngrp && AS) ? AS[(int64_t)tok * as_ld + (g * 32) / a_grp] : 1.0f;
+                const int col = n0 + idx64;
+                float sb = 0.0f;
+                if (col < N && g < ngrp) {
+                    const int pp = col / fy;
+                    const int jj = col - pp * fy;
+                    if (jj < fc) {
+                        const int wr_idx = pp * fc + jj;
+                        sb = WS ? ue8m0_to_f32(WS[(int64_t)ix * wses + (int64_t)wr_idx * wsrs + g]) : 1.0f;
+                    }
+                }
+                sBS[sub_g][idx64] = sb;
+            }
+            __syncthreads();
+
+#pragma unroll
+            for (int sg = 0; sg < 2; ++sg) {
+                if (g0 + sg >= ngrp) break;
+                float sub[2][4][4];
+#pragma unroll
+                for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+                    for (int nt = 0; nt < 4; ++nt)
+#pragma unroll
+                        for (int c = 0; c < 4; ++c) sub[mt][nt][c] = 0.0f;
+#pragma unroll
+                for (int ks = 0; ks < 2; ++ks) {
+                    const int kh = sg * 32 + ks * 16;
+                    uint32_t a0[2], a1[2], a2[2], a3[2];
+#pragma unroll
+                    for (int mt = 0; mt < 2; ++mt) {
+                        const int ar = wy * 32 + mt * 16 + (lane & 15);
+                        const int ac = kh + ((lane >> 4) << 3);
+                        amp_ldsm4(a0[mt], a1[mt], a2[mt], a3[mt], amp_smem_addr(sA + amp_sw64h(ar, ac)));
+                    }
+#pragma unroll
+                    for (int nt = 0; nt < 4; ++nt) {
+                        const int br = wx * 32 + nt * 8 + (lane & 7);
+                        const int bc = kh + (((lane >> 3) & 1) << 3);
+                        uint32_t b0, b1;
+                        amp_ldsm2(b0, b1, amp_smem_addr(sB + amp_sw64h(br, bc)));
+#pragma unroll
+                        for (int mt = 0; mt < 2; ++mt)
+                            amp_mma_f16(sub[mt][nt][0], sub[mt][nt][1], sub[mt][nt][2], sub[mt][nt][3],
+                                        a0[mt], a1[mt], a2[mt], a3[mt], b0, b1);
+                    }
+                }
+#pragma unroll
+                for (int mt = 0; mt < 2; ++mt) {
+                    const float sa0 = sAS[sg][wy * 32 + mt * 16 + gid];
+                    const float sa1 = sAS[sg][wy * 32 + mt * 16 + gid + 8];
+#pragma unroll
+                    for (int nt = 0; nt < 4; ++nt) {
+                        const int nc0 = wx * 32 + nt * 8 + 2 * tid_g;
+                        const float sb0 = sBS[sg][nc0];
+                        const float sb1 = sBS[sg][nc0 + 1];
+                        acc[mt][nt][0] = fmaf(sub[mt][nt][0] * sa0, sb0, acc[mt][nt][0]);
+                        acc[mt][nt][1] = fmaf(sub[mt][nt][1] * sa0, sb1, acc[mt][nt][1]);
+                        acc[mt][nt][2] = fmaf(sub[mt][nt][2] * sa1, sb0, acc[mt][nt][2]);
+                        acc[mt][nt][3] = fmaf(sub[mt][nt][3] * sa1, sb1, acc[mt][nt][3]);
+                    }
+                }
+            }
+            __syncthreads();
+        }
+
+#pragma unroll
+        for (int mt = 0; mt < 2; ++mt) {
+            const int mr0 = wy * 32 + mt * 16 + gid;
+            const int mr1 = mr0 + 8;
+            const bool v0 = (mr0 < m_lim) && (sTok[mr0] >= 0);
+            const bool v1 = (mr1 < m_lim) && (sTok[mr1] >= 0);
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                const int nc0 = n0 + wx * 32 + nt * 8 + 2 * tid_g;
+                const int nc1 = nc0 + 1;
+                if (mr0 < m_lim) {
+                    if (nc0 < N) Y[(int64_t)(m0 + mr0) * y_ld + nc0] = v0 ? f32_to_bf16(acc[mt][nt][0]) : 0;
+                    if (nc1 < N) Y[(int64_t)(m0 + mr0) * y_ld + nc1] = v0 ? f32_to_bf16(acc[mt][nt][1]) : 0;
+                }
+                if (mr1 < m_lim) {
+                    if (nc0 < N) Y[(int64_t)(m0 + mr1) * y_ld + nc0] = v1 ? f32_to_bf16(acc[mt][nt][2]) : 0;
+                    if (nc1 < N) Y[(int64_t)(m0 + mr1) * y_ld + nc1] = v1 ? f32_to_bf16(acc[mt][nt][3]) : 0;
+                }
+            }
+        }
+        __syncthreads();
+    }
+#endif
+}
+
 __global__ __launch_bounds__(256) void amp_moe_zero_tail_kernel(
     const int32_t* __restrict__ expert_off, uint16_t* __restrict__ Y,
     int T, int N, int n_expert, int64_t y_ld) {
@@ -1079,11 +1423,26 @@ int cu_amp_launch_gemm_fp8a8(
     return 1;
 }
 
+int cu_amp_launch_gemm_mxfp8a8(
+    cudaStream_t cs,
+    const uint8_t* A, const float* AS, int a_grp,
+    const uint8_t* B, const uint8_t* BS, uint16_t* Y,
+    int M, int N, int K, int a_ld, int b_ld, int y_ld, int as_ld, int bs_ld) {
+    if (M <= 16 || (K & 31) != 0 || (AS && (a_grp < 32 || (a_grp & 31) != 0))) return 0;
+    const bool align8 = ((((uintptr_t)A | (uintptr_t)B) & 7u) == 0u) && (((a_ld | b_ld) & 7) == 0);
+    if (!align8) return 0;
+    const dim3 grid((unsigned)((N + 63) / 64), (unsigned)((M + 63) / 64));
+    amp_gemm_mxfp8a8_tc64_kernel<<<grid, 128, 0, cs>>>(
+        A, AS, a_grp, B, BS, Y, M, N, K, a_ld, b_ld, y_ld, as_ld, bs_ld);
+    return 1;
+}
+
 int cu_amp_launch_gemm_mxfp4a8(
     cudaStream_t cs,
     const void* A, uint32_t a_dt, const float* AS, int a_grp,
     const uint8_t* B, const uint8_t* BS, uint16_t* Y,
     int M, int N, int K, int a_ld, int b_row_bytes, int y_ld, int as_ld, int bs_ld) {
+    if (AS && (a_grp < 32 || (a_grp & 31) != 0)) return 0;
     const bool b_aln16 = (((uintptr_t)B & 15u) == 0u) && ((b_row_bytes & 15) == 0);
     const bool a_aln16 = (a_dt == RAD_F8E4M3)
         ? ((((uintptr_t)A & 15u) == 0u) && ((a_ld & 15) == 0))
@@ -1123,21 +1482,47 @@ int cu_amp_launch_gemm_mxfp4a8(
 int cu_amp_launch_moe_gemm_fp8a8(
     cudaStream_t cs,
     const uint8_t* A, const float* AS, int a_grp,
-    const uint8_t* W0, const void* WS0, uint32_t ws0_dt,
-    const uint8_t* W1, const void* WS1, uint32_t ws1_dt,
+    const uint8_t* W0, const void* WS0, uint32_t ws0_dt, int ws0_rblk,
+    const uint8_t* W1, const void* WS1, uint32_t ws1_dt, int ws1_rblk,
     const int32_t* sorted_tok, const int32_t* expert_off,
     uint16_t* Y, int T, int AR, int N, int N0, int N1, int K0, int K1,
     int parts, int n_expert, int top_k, int sorted_a,
     int64_t a_ld, int64_t as_ld, int64_t w0_es, int64_t w0_rs, int64_t ws0_es, int64_t ws0_rs,
     int64_t w1_es, int64_t w1_rs, int64_t ws1_es, int64_t ws1_rs, int64_t y_ld) {
-    if (T <= n_expert * 8 || (K0 & 127) != 0 || (K1 & 127) != 0 || a_grp < 128 || (a_grp & 127) != 0)
+    if (T <= n_expert * 4 || (K0 & 127) != 0 || (K1 & 127) != 0 || a_grp < 128 || (a_grp & 127) != 0)
         return 0;
     if ((((uintptr_t)A | (uintptr_t)W0 | (uintptr_t)W1) & 15u) != 0u ||
         ((a_ld | w0_es | w0_rs | w1_es | w1_rs) & 15) != 0)
         return 0;
     const dim3 grid((unsigned)((N + 63) / 64), (unsigned)n_expert);
     amp_moe_fp8a8_tc64_kernel<<<grid, 128, 0, cs>>>(
-        A, AS, a_grp, W0, WS0, ws0_dt, W1, WS1, ws1_dt, sorted_tok, expert_off, Y,
+        A, AS, a_grp, W0, WS0, ws0_dt, ws0_rblk, W1, WS1, ws1_dt, ws1_rblk,
+        sorted_tok, expert_off, Y, T, AR, N, N0, N1, K0, K1, parts, n_expert, top_k, sorted_a,
+        a_ld, as_ld, w0_es, w0_rs, ws0_es, ws0_rs, w1_es, w1_rs, ws1_es, ws1_rs, y_ld);
+    amp_moe_zero_tail_kernel<<<(unsigned)(((int64_t)T * N + 255) / 256), 256, 0, cs>>>(
+        expert_off, Y, T, N, n_expert, y_ld);
+    return 1;
+}
+
+int cu_amp_launch_moe_gemm_mxfp8a8(
+    cudaStream_t cs,
+    const uint8_t* A, const float* AS, int a_grp,
+    const uint8_t* W0, const uint8_t* WS0,
+    const uint8_t* W1, const uint8_t* WS1,
+    const int32_t* sorted_tok, const int32_t* expert_off,
+    uint16_t* Y, int T, int AR, int N, int N0, int N1, int K0, int K1,
+    int parts, int n_expert, int top_k, int sorted_a,
+    int64_t a_ld, int64_t as_ld, int64_t w0_es, int64_t w0_rs, int64_t ws0_es, int64_t ws0_rs,
+    int64_t w1_es, int64_t w1_rs, int64_t ws1_es, int64_t ws1_rs, int64_t y_ld) {
+    if (T <= n_expert * 4 || (K0 & 31) != 0 || (K1 & 31) != 0 ||
+        (AS && (a_grp < 32 || (a_grp & 31) != 0)))
+        return 0;
+    if ((((uintptr_t)A | (uintptr_t)W0 | (uintptr_t)W1) & 7u) != 0u ||
+        ((a_ld | w0_es | w0_rs | w1_es | w1_rs) & 7) != 0)
+        return 0;
+    const dim3 grid((unsigned)((N + 63) / 64), (unsigned)n_expert);
+    amp_moe_mxfp8a8_tc64_kernel<<<grid, 128, 0, cs>>>(
+        A, AS, a_grp, W0, WS0, W1, WS1, sorted_tok, expert_off, Y,
         T, AR, N, N0, N1, K0, K1, parts, n_expert, top_k, sorted_a,
         a_ld, as_ld, w0_es, w0_rs, ws0_es, ws0_rs, w1_es, w1_rs, ws1_es, ws1_rs, y_ld);
     amp_moe_zero_tail_kernel<<<(unsigned)(((int64_t)T * N + 255) / 256), 256, 0, cs>>>(
@@ -1155,7 +1540,8 @@ int cu_amp_launch_moe_gemm_mxfp4a8(
     int parts, int n_expert, int top_k, int sorted_a,
     int64_t a_ld, int64_t as_ld, int64_t w0_es, int64_t w0_rs, int64_t ws0_es, int64_t ws0_rs,
     int64_t w1_es, int64_t w1_rs, int64_t ws1_es, int64_t ws1_rs, int64_t y_ld) {
-    if (T <= n_expert * 8 || (K0 & 31) != 0 || (K1 & 31) != 0) return 0;
+    if (T <= n_expert * 4 || (K0 & 31) != 0 || (K1 & 31) != 0 ||
+        (AS && (a_grp < 32 || (a_grp & 31) != 0))) return 0;
     const bool a_aln = (a_dt == RAD_F8E4M3)
         ? ((((uintptr_t)A & 15u) == 0u) && ((a_ld & 15) == 0))
         : ((((uintptr_t)A & 15u) == 0u) && ((a_ld & 7) == 0));

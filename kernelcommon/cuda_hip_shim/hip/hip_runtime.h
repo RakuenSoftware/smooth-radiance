@@ -14,6 +14,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <stdint.h>
 
 /* ---- Runtime types and status codes ---- */
@@ -50,16 +51,88 @@ static inline hipError_t hipMemcpy2DAsync(void* dst, size_t dpitch, const void* 
 static inline hipError_t hipMemsetAsync(void* dst, int v, size_t n, hipStream_t s) {
     return cudaMemsetAsync(dst, v, n, s);
 }
+/* Opt-in dynamic shared memory > 48 KiB on Volta+ (sm_70+); Pascal (sm_60/61) caps at 48 KiB
+ * and cleanly returns cudaErrorInvalidValue without leaking a sticky error. Lock-free per-(fn,dev)
+ * cache avoids repeating cudaFuncSetAttribute on hot launches. */
+static inline cudaError_t rad_cuda_ensure_smem(const void* fn, size_t shared) {
+    if (shared <= 49152u) return cudaSuccess;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) {
+        (void)cudaGetLastError();
+        return cudaErrorInvalidDevice;
+    }
+    constexpr size_t kSlots = 256;
+    struct SmemSlot {
+        std::atomic<uintptr_t> key{0};
+        std::atomic<int>       cap{0};
+    };
+    static SmemSlot tbl[kSlots]{};
+    const uintptr_t k = (reinterpret_cast<uintptr_t>(fn) ^ (static_cast<uintptr_t>(dev + 1) * 0x9e3779b97f4a7c15ULL)) | 1ULL;
+    const size_t base = (k ^ (k >> 16)) & (kSlots - 1);
+    size_t slot = kSlots;
+    for (size_t probe = 0; probe < 16; ++probe) {
+        const size_t s = (base + probe) & (kSlots - 1);
+        const uintptr_t cur = tbl[s].key.load(std::memory_order_acquire);
+        if (cur == k) {
+            const int cur_cap = tbl[s].cap.load(std::memory_order_acquire);
+            if (cur_cap >= (int)shared) return cudaSuccess;
+            if (cur_cap < 0) return cudaErrorInvalidValue;
+            slot = s;
+            break;
+        }
+        if (cur == 0) { slot = s; break; }
+    }
+    int max_optin = 49152;
+    if (cudaDeviceGetAttribute(&max_optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess) {
+        (void)cudaGetLastError();
+        max_optin = 49152;
+    }
+    if ((int)shared > max_optin) {
+        if (slot < kSlots) {
+            uintptr_t expected = 0;
+            (void)tbl[slot].key.compare_exchange_strong(expected, k, std::memory_order_acq_rel);
+            if (tbl[slot].key.load(std::memory_order_acquire) == k)
+                tbl[slot].cap.store(-1, std::memory_order_release);
+        }
+        return cudaErrorInvalidValue;
+    }
+    cudaError_t err = cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)shared);
+    if (err != cudaSuccess) {
+        (void)cudaGetLastError();
+        return err;
+    }
+    if (slot < kSlots) {
+        uintptr_t expected = 0;
+        (void)tbl[slot].key.compare_exchange_strong(expected, k, std::memory_order_acq_rel);
+        if (tbl[slot].key.load(std::memory_order_acquire) == k) {
+            int prev = tbl[slot].cap.load(std::memory_order_relaxed);
+            while (prev >= 0 && prev < (int)shared &&
+                   !tbl[slot].cap.compare_exchange_weak(prev, (int)shared, std::memory_order_release)) {}
+        }
+    }
+    return cudaSuccess;
+}
+
 static inline hipError_t hipLaunchKernel(const void* fn, dim3 grid, dim3 block, void** args,
                                          size_t shared, hipStream_t s) {
+    if (shared > 49152u) {
+        cudaError_t e = rad_cuda_ensure_smem(fn, shared);
+        if (e != cudaSuccess) return e;
+    }
     return cudaLaunchKernel(fn, grid, block, args, shared, s);
 }
 
 /* ---- Launch macro ----
  * hipLaunchKernelGGL(kernel, grid, block, shared, stream, ...args)
  * Uses ##__VA_ARGS__ (supported by nvcc/GCC/Clang) so zero-argument kernels also compile. */
-#define hipLaunchKernelGGL(kern, grid, block, shmem, stream, ...) \
-    (kern)<<<(grid), (block), (shmem), (stream)>>>(__VA_ARGS__)
+#define hipLaunchKernelGGL(kern, grid, block, shmem, stream, ...)                  \
+    do {                                                                           \
+        const size_t _rad_shm = (size_t)(shmem);                                   \
+        if (_rad_shm <= 49152u ||                                                  \
+            rad_cuda_ensure_smem((const void*)(kern), _rad_shm) == cudaSuccess) {  \
+            (kern)<<<(grid), (block), _rad_shm, (stream)>>>(__VA_ARGS__);          \
+        }                                                                          \
+    } while (0)
 
 /* ---- BF16 / FP16 typedefs ---- */
 using __hip_bfloat16  = __nv_bfloat16;

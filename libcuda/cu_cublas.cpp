@@ -12,6 +12,7 @@
 #include <dlfcn.h>
 
 #include <cstdio>
+#include <cstdlib>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -123,7 +124,12 @@ DevHandle* get_dev_handle() {
     }
     auto* dh = new DevHandle();
     dh->h = h;
-    dh->cc = maj * 10 + min;
+    int cc = maj * 10 + min;
+    if (const char* env = std::getenv("RAD_CUDA_FORCE_CC")) {
+        const int forced = std::atoi(env);
+        if (forced > 0 && forced < cc) cc = forced;
+    }
+    dh->cc = cc;
     g_handles[dev] = dh;
     return dh;
 }

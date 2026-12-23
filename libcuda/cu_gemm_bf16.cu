@@ -195,24 +195,28 @@ __global__ __launch_bounds__(256) void gemm_tiled_kernel(
     store_one(m0 + ty + 16, n0 + tx + 16, c11);
 }
 
-/* Epilogue applied in-place to Y after cuBLAS computes Y = A * B^T (when res != Y). */
+/* Epilogue applied in-place to Y after cuBLAS or decode GEMV computes Y = A * B^T (when res != Y). */
 __global__ __launch_bounds__(256) void gemm_bias_epilogue_kernel(
     uint16_t* __restrict__ Y, const void* __restrict__ bias, int bias_f32,
     const uint16_t* __restrict__ res, int res_ld, int act, int M, int N, int ldy) {
     const int n = blockIdx.x * 256 + threadIdx.x;
-    const int m = blockIdx.y;
-    if (m >= M || n >= N) return;
-    float v = cu::bf16_to_f32(Y[(size_t)m * ldy + n]);
-    if (bias) {
-        v += bias_f32 ? ((const float*)bias)[n] : cu::bf16_to_f32(((const uint16_t*)bias)[n]);
-        v = cu::bf16_to_f32(cu::f32_to_bf16(v));
+    if (n >= N) return;
+    const float bv = bias ? (bias_f32 ? ((const float*)bias)[n]
+                                      : cu::bf16_to_f32(((const uint16_t*)bias)[n]))
+                          : 0.0f;
+    for (int m = (int)blockIdx.y; m < M; m += (int)gridDim.y) {
+        float v = cu::bf16_to_f32(Y[(size_t)m * ldy + n]);
+        if (bias) {
+            v += bv;
+            v = cu::bf16_to_f32(cu::f32_to_bf16(v));
+        }
+        if (act != ACT_NONE) {
+            v = apply_act(v, act);
+            v = cu::bf16_to_f32(cu::f32_to_bf16(v));
+        }
+        if (res) v += cu::bf16_to_f32(res[(size_t)m * res_ld + n]);
+        Y[(size_t)m * ldy + n] = cu::f32_to_bf16(v);
     }
-    if (act != ACT_NONE) {
-        v = apply_act(v, act);
-        v = cu::bf16_to_f32(cu::f32_to_bf16(v));
-    }
-    if (res) v += cu::bf16_to_f32(res[(size_t)m * res_ld + n]);
-    Y[(size_t)m * ldy + n] = cu::f32_to_bf16(v);
 }
 
 template <bool IS_F16>
@@ -247,6 +251,7 @@ int gemm_plain_run(const RadArgs* a, RadStream stream) {
             : rad_cu_cublas_gemm_bf16(A->data, (int)lda, B->data, (int)ldb, Y->data, (int)ldy,
                                       (int)M, (int)N, (int)K, st);
         if (rc == RAD_OK) return RAD_OK;
+        (void)cudaGetLastError();
     }
 
     if (M <= 8) {
@@ -331,12 +336,36 @@ extern "C" int cu_rad_gemm_nt_bias(const RadArgs* a, RadStream stream) {
     const cudaStream_t st = reinterpret_cast<cudaStream_t>(stream);
     const bool alias = res_p && (res_p == (const uint16_t*)Y->data);
 
-    /* Fast path: when res does not alias Y and M > 8, run cuBLAS Tensor Cores + fused epilogue. */
+    /* Fast path: when res does not alias Y, use cuBLAS (M > 8) or coalesced decode GEMV (M <= 8) + epilogue. */
+    const bool need_epi = (Bias && Bias->data) || act != ACT_NONE || res_p;
+    if (!alias && M <= 8) {
+        const unsigned grid = (unsigned)((N + 7) / 8);
+        if (M == 1)
+            cu::launch_pdl(gemm_decode_kernel<false, 1>, dim3(grid), dim3(256), 0, st,
+                           (const uint16_t*)A->data, (const uint16_t*)B->data, (uint16_t*)Y->data,
+                           (int)M, (int)N, (int)K, (int)lda, (int)ldb, (int)ldy, 0);
+        else if (M <= 4)
+            cu::launch_pdl(gemm_decode_kernel<false, 4>, dim3(grid), dim3(256), 0, st,
+                           (const uint16_t*)A->data, (const uint16_t*)B->data, (uint16_t*)Y->data,
+                           (int)M, (int)N, (int)K, (int)lda, (int)ldb, (int)ldy, 0);
+        else
+            cu::launch_pdl(gemm_decode_kernel<false, 8>, dim3(grid), dim3(256), 0, st,
+                           (const uint16_t*)A->data, (const uint16_t*)B->data, (uint16_t*)Y->data,
+                           (int)M, (int)N, (int)K, (int)lda, (int)ldb, (int)ldy, 0);
+        if (need_epi) {
+            const dim3 eg((unsigned)((N + 255) / 256), (unsigned)M);
+            gemm_bias_epilogue_kernel<<<eg, 256, 0, st>>>(
+                (uint16_t*)Y->data, (Bias && Bias->data) ? Bias->data : nullptr, bias_f32,
+                res_p, (int)res_ld, act, (int)M, (int)N, (int)ldy);
+        }
+        return cudaGetLastError() == cudaSuccess ? RAD_OK : RAD_E_DEVICE;
+    }
     if (M > 8 && !alias && rad_cu_cublas_available()) {
         if (rad_cu_cublas_gemm_bf16(A->data, (int)lda, B->data, (int)ldb, Y->data, (int)ldy,
                                     (int)M, (int)N, (int)K, st) == RAD_OK) {
-            if ((Bias && Bias->data) || act != ACT_NONE || res_p) {
-                const dim3 eg((unsigned)((N + 255) / 256), (unsigned)M);
+            if (need_epi) {
+                const unsigned gy = (unsigned)(M < 65535 ? M : 65535);
+                const dim3 eg((unsigned)((N + 255) / 256), gy);
                 gemm_bias_epilogue_kernel<<<eg, 256, 0, st>>>(
                     (uint16_t*)Y->data, (Bias && Bias->data) ? Bias->data : nullptr, bias_f32,
                     res_p, (int)res_ld, act, (int)M, (int)N, (int)ldy);
@@ -344,6 +373,7 @@ extern "C" int cu_rad_gemm_nt_bias(const RadArgs* a, RadStream stream) {
             }
             return RAD_OK;
         }
+        (void)cudaGetLastError();
     }
 
     const dim3 grid((unsigned)((N + kTn - 1) / kTn), (unsigned)((M + kTm - 1) / kTm));

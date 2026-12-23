@@ -737,9 +737,11 @@ int launch_gemm_i8a8h(const RadArgs* a, RadStream stream) {
         else             CU_I8_DEC(16);
 #undef CU_I8_DEC
     } else {
-        if (align16 && device_cc() >= 80 && (K & 127) == 0) {
-            static std::atomic<int> i8_smem_ok{0};
-            int ok = i8_smem_ok.load(std::memory_order_relaxed);
+        if (align16 && device_cc() >= 80 &&
+            kernel_ptx_ok((const void*)gemm_i8_mma128_kernel<GRP>, 80) && (K & 127) == 0) {
+            static std::atomic<int> i8_smem_ok[64]{};
+            const int dev = device_index();
+            int ok = i8_smem_ok[dev].load(std::memory_order_relaxed);
             if (ok == 0) {
                 cudaError_t e1 = cudaFuncSetAttribute(gemm_i8_mma128_kernel<GRP>,
                                                       cudaFuncAttributePreferredSharedMemoryCarveout,
@@ -749,7 +751,7 @@ int launch_gemm_i8a8h(const RadArgs* a, RadStream stream) {
                                                       (int)sizeof(I8Tc128x64Smem));
                 if (e1 != cudaSuccess || e2 != cudaSuccess) (void)cudaGetLastError();
                 ok = (e2 == cudaSuccess) ? 1 : -1;
-                i8_smem_ok.store(ok, std::memory_order_relaxed);
+                i8_smem_ok[dev].store(ok, std::memory_order_relaxed);
             }
             if (ok > 0) {
                 const unsigned num_m = (unsigned)((M + 127) / 128);
@@ -927,41 +929,195 @@ __global__ __launch_bounds__(128) void gemm_mxfp4_kernel(
     const int kl   = lane & (kKL - 1);
 
     const int n = (int)blockIdx.x * 16 + wave * 4 + wr;
-    const int m = (int)blockIdx.y;
-    if (n >= N || m >= M) return;
+    if (n >= N) return;
 
     const int ngrp = K / 32;
     const uint8_t* brow = B + (size_t)n * b_row_bytes;
-    float acc = 0.0f;
 
-    for (int g = 0; g < ngrp; ++g) {
-        const int k0 = g * 32 + kl * 4;
-        const uint8_t p0 = brow[k0 >> 1];
-        const uint8_t p1 = brow[(k0 >> 1) + 1];
-        const float b0 = e2m1_to_f32(p0 & 0xfu);
-        const float b1 = e2m1_to_f32(p0 >> 4);
-        const float b2 = e2m1_to_f32(p1 & 0xfu);
-        const float b3 = e2m1_to_f32(p1 >> 4);
+    for (int m = (int)blockIdx.y; m < M; m += (int)gridDim.y) {
+        float acc = 0.0f;
+        for (int g = 0; g < ngrp; ++g) {
+            const int k0 = g * 32 + kl * 4;
+            const uint8_t p0 = brow[k0 >> 1];
+            const uint8_t p1 = brow[(k0 >> 1) + 1];
+            const float b0 = e2m1_to_f32(p0 & 0xfu);
+            const float b1 = e2m1_to_f32(p0 >> 4);
+            const float b2 = e2m1_to_f32(p1 & 0xfu);
+            const float b3 = e2m1_to_f32(p1 >> 4);
 
-        float a0, a1, a2, a3;
-        if (a_dt == RAD_F8E4M3) {
-            const uint8_t* ap = reinterpret_cast<const uint8_t*>(A) + (size_t)m * a_ld + k0;
-            a0 = e4m3_to_f32(ap[0]); a1 = e4m3_to_f32(ap[1]);
-            a2 = e4m3_to_f32(ap[2]); a3 = e4m3_to_f32(ap[3]);
-        } else {
-            const uint16_t* ap = reinterpret_cast<const uint16_t*>(A) + (size_t)m * a_ld + k0;
-            a0 = bf16_to_f32(ap[0]); a1 = bf16_to_f32(ap[1]);
-            a2 = bf16_to_f32(ap[2]); a3 = bf16_to_f32(ap[3]);
+            float a0, a1, a2, a3;
+            if (a_dt == RAD_F8E4M3) {
+                const uint8_t* ap = reinterpret_cast<const uint8_t*>(A) + (size_t)m * a_ld + k0;
+                a0 = e4m3_to_f32(ap[0]); a1 = e4m3_to_f32(ap[1]);
+                a2 = e4m3_to_f32(ap[2]); a3 = e4m3_to_f32(ap[3]);
+            } else {
+                const uint16_t* ap = reinterpret_cast<const uint16_t*>(A) + (size_t)m * a_ld + k0;
+                a0 = bf16_to_f32(ap[0]); a1 = bf16_to_f32(ap[1]);
+                a2 = bf16_to_f32(ap[2]); a3 = bf16_to_f32(ap[3]);
+            }
+            float sub = a0 * b0 + a1 * b1 + a2 * b2 + a3 * b3;
+            sub = xor_sum<kKL>(sub);
+            if (kl == 0) {
+                const float sb = ue8m0_to_f32(BS[(size_t)n * bs_ld + g]);
+                const float sa = AS ? AS[(size_t)m * as_ld + (g * 32) / a_grp] : 1.0f;
+                acc += (sub * sa) * sb;
+            }
         }
-        float sub = a0 * b0 + a1 * b1 + a2 * b2 + a3 * b3;
-        sub = xor_sum<kKL>(sub);
-        if (kl == 0) {
-            const float sb = ue8m0_to_f32(BS[(size_t)n * bs_ld + g]);
-            const float sa = AS ? AS[(size_t)m * as_ld + (g * 32) / a_grp] : 1.0f;
-            acc += (sub * sa) * sb;
+        if (kl == 0) Y[(size_t)m * y_ld + n] = f32_to_bf16(acc);
+    }
+}
+
+/* ================================================================== nvfp4a8 (E2M1 + F32 blk-16) */
+__device__ __forceinline__ void q_e4m3x2_to_f32(uint16_t p, float& f0, float& f1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    uint32_t h2;
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2) : "h"(p));
+    f0 = f16_to_f32((uint16_t)(h2 & 0xFFFFu));
+    f1 = f16_to_f32((uint16_t)(h2 >> 16));
+#else
+    f0 = e4m3_to_f32(p & 0xFFu);
+    f1 = e4m3_to_f32(p >> 8);
+#endif
+}
+
+template <int MT, bool A_FP8>
+__global__ __launch_bounds__(128) void gemm_nvfp4_decode_wpr_kernel(
+    const void* __restrict__ A, const float* __restrict__ AS, int a_grp,
+    const uint8_t* __restrict__ B, const float* __restrict__ BS, uint16_t* __restrict__ Y,
+    int M, int N, int K, int a_ld, int b_row_bytes, int y_ld, int as_ld, int bs_ld) {
+    /* 4 warps = 128 threads -> 4 output rows/CTA, 1 lane per 32 elements = 2 blk-16 groups (16B load). */
+    const int tid  = (int)threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int n    = (int)blockIdx.x * 4 + warp;
+    const bool live = (n < N);
+    const int n32  = K >> 5;
+
+    uint4 pre_w = make_uint4(0u, 0u, 0u, 0u);
+    if (live && lane < n32)
+        pre_w = ld_cs_u4(B + (size_t)n * b_row_bytes + (size_t)lane * 16u);
+    pdl_wait();
+    if (!live) {
+        pdl_launch_dependents();
+        return;
+    }
+
+    float acc[MT];
+#pragma unroll
+    for (int m = 0; m < MT; ++m) acc[m] = 0.0f;
+
+    const uint8_t* brow = B + (size_t)n * b_row_bytes;
+    const float*   srow = BS + (size_t)n * bs_ld;
+
+    for (int g32 = lane; g32 < n32; g32 += 32) {
+        const uint4 w4 = (g32 == lane) ? pre_w : ld_cs_u4(brow + (size_t)g32 * 16u);
+        const float sb0 = srow[g32 * 2 + 0];
+        const float sb1 = srow[g32 * 2 + 1];
+        const uint32_t ww[4] = { w4.x, w4.y, w4.z, w4.w };
+        float bv[32];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t u = ww[i];
+            bv[8 * i + 0] = e2m1_to_f32((u >>  0) & 0xFu);
+            bv[8 * i + 1] = e2m1_to_f32((u >>  4) & 0xFu);
+            bv[8 * i + 2] = e2m1_to_f32((u >>  8) & 0xFu);
+            bv[8 * i + 3] = e2m1_to_f32((u >> 12) & 0xFu);
+            bv[8 * i + 4] = e2m1_to_f32((u >> 16) & 0xFu);
+            bv[8 * i + 5] = e2m1_to_f32((u >> 20) & 0xFu);
+            bv[8 * i + 6] = e2m1_to_f32((u >> 24) & 0xFu);
+            bv[8 * i + 7] = e2m1_to_f32((u >> 28) & 0xFu);
+        }
+        const int k0 = g32 << 5;
+        const int ag0 = k0 / a_grp;
+        const int ag1 = (k0 + 16) / a_grp;
+#pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            if (m < M) {
+                float d0 = 0.0f, d1 = 0.0f;
+                if constexpr (A_FP8) {
+                    const uint8_t* ap = reinterpret_cast<const uint8_t*>(A) + (size_t)m * a_ld + k0;
+                    const uint4 a0 = *reinterpret_cast<const uint4*>(ap);
+                    const uint4 a1 = *reinterpret_cast<const uint4*>(ap + 16);
+                    const uint32_t aw0[4] = { a0.x, a0.y, a0.z, a0.w };
+                    const uint32_t aw1[4] = { a1.x, a1.y, a1.z, a1.w };
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        float f0, f1, f2, f3;
+                        q_e4m3x2_to_f32((uint16_t)(aw0[i] & 0xFFFFu), f0, f1);
+                        q_e4m3x2_to_f32((uint16_t)(aw0[i] >> 16),     f2, f3);
+                        d0 = fmaf(f0, bv[4 * i + 0], d0); d0 = fmaf(f1, bv[4 * i + 1], d0);
+                        d0 = fmaf(f2, bv[4 * i + 2], d0); d0 = fmaf(f3, bv[4 * i + 3], d0);
+                        q_e4m3x2_to_f32((uint16_t)(aw1[i] & 0xFFFFu), f0, f1);
+                        q_e4m3x2_to_f32((uint16_t)(aw1[i] >> 16),     f2, f3);
+                        d1 = fmaf(f0, bv[16 + 4 * i + 0], d1); d1 = fmaf(f1, bv[16 + 4 * i + 1], d1);
+                        d1 = fmaf(f2, bv[16 + 4 * i + 2], d1); d1 = fmaf(f3, bv[16 + 4 * i + 3], d1);
+                    }
+                } else {
+                    const uint16_t* ap = reinterpret_cast<const uint16_t*>(A) + (size_t)m * a_ld + k0;
+#pragma unroll
+                    for (int i = 0; i < 16; ++i) d0 = fmaf(bf16_to_f32(ap[i]), bv[i], d0);
+#pragma unroll
+                    for (int i = 0; i < 16; ++i) d1 = fmaf(bf16_to_f32(ap[16 + i]), bv[16 + i], d1);
+                }
+                const float sa0 = AS ? AS[(size_t)m * as_ld + ag0] : 1.0f;
+                const float sa1 = AS ? AS[(size_t)m * as_ld + ag1] : 1.0f;
+                acc[m] += (d0 * sa0) * sb0 + (d1 * sa1) * sb1;
+            }
         }
     }
-    if (kl == 0) Y[(size_t)m * y_ld + n] = f32_to_bf16(acc);
+
+#pragma unroll
+    for (int m = 0; m < MT; ++m) acc[m] = wave_sum(acc[m]);
+    pdl_launch_dependents();
+    if (lane == 0) {
+#pragma unroll
+        for (int m = 0; m < MT; ++m)
+            if (m < M) Y[(size_t)m * y_ld + n] = f32_to_bf16(acc[m]);
+    }
+}
+
+__global__ __launch_bounds__(128) void gemm_nvfp4_kernel(
+    const void* __restrict__ A, uint32_t a_dt, const float* __restrict__ AS, int a_grp,
+    const uint8_t* __restrict__ B, const float* __restrict__ BS, uint16_t* __restrict__ Y,
+    int M, int N, int K, int a_ld, int b_row_bytes, int y_ld, int as_ld, int bs_ld) {
+    /* 1 warp = 4 output rows, 8 lanes/row; each lane processes 2 elements per blk-16 group. */
+    constexpr int kKL = 8;
+    const int tid  = (int)threadIdx.x;
+    const int lane = tid & 31;
+    const int wave = tid >> 5;
+    const int wr   = lane / kKL;
+    const int kl   = lane & (kKL - 1);
+
+    const int n = (int)blockIdx.x * 16 + wave * 4 + wr;
+    if (n >= N) return;
+
+    const int ngrp = K / 16;
+    const uint8_t* brow = B + (size_t)n * b_row_bytes;
+
+    for (int m = (int)blockIdx.y; m < M; m += (int)gridDim.y) {
+        float acc = 0.0f;
+        for (int g = 0; g < ngrp; ++g) {
+            const int k0 = g * 16 + kl * 2;
+            const uint8_t pk = brow[k0 >> 1];
+            const float b0 = e2m1_to_f32(pk & 0xfu);
+            const float b1 = e2m1_to_f32(pk >> 4);
+            float a0, a1;
+            if (a_dt == RAD_F8E4M3) {
+                const uint8_t* ap = reinterpret_cast<const uint8_t*>(A) + (size_t)m * a_ld + k0;
+                a0 = e4m3_to_f32(ap[0]); a1 = e4m3_to_f32(ap[1]);
+            } else {
+                const uint16_t* ap = reinterpret_cast<const uint16_t*>(A) + (size_t)m * a_ld + k0;
+                a0 = bf16_to_f32(ap[0]); a1 = bf16_to_f32(ap[1]);
+            }
+            float sub = xor_sum<kKL>(a0 * b0 + a1 * b1);
+            if (kl == 0) {
+                const float sb = BS[(size_t)n * bs_ld + g];
+                const float sa = AS ? AS[(size_t)m * as_ld + (g * 16) / a_grp] : 1.0f;
+                acc += (sub * sa) * sb;
+            }
+        }
+        if (kl == 0) Y[(size_t)m * y_ld + n] = f32_to_bf16(acc);
+    }
 }
 
 }  // namespace
@@ -1015,19 +1171,27 @@ extern "C" int cu_rad_gemm_fp8a8(const RadArgs* a, RadStream stream) {
             bs_dt != RAD_E8M0 && bs_dt != RAD_U8) return RAD_E_DTYPE;
         const int64_t bs_rows = BS->rank >= 2 ? BS->shape[BS->rank - 2] : (cu_numel(BS) / ng);
         if (bs_rows <= 0) return RAD_E_SHAPE;
-        bs_rblk = (int)((N + bs_rows - 1) / bs_rows);
+        bs_rblk = (int)grid_block(N, bs_rows);
         if (bs_rblk < 1) bs_rblk = 1;
         if (!cu_row_pitch(BS, ng, bs_rows, &bs_ld)) return RAD_E_STRIDE;
     }
 
+    const bool is_mxfp8 = (G == 32) && (bs_rblk == 1) && (bs_dt == RAD_E8M0 || bs_dt == RAD_U8);
     const bool tc_fp8_ok = (G == 128) && (a_grp == 128) &&
                            (bs_dt == RAD_F32 || bs_dt == RAD_BF16 || bs_dt == RAD_F16);
     cudaStream_t cs = (cudaStream_t)stream;
     const int cc = device_cc();
-#ifdef CU_HAVE_SM120A
-    /* sm_120a cubins are architecture-locked to exact sm_120; newer/unlisted sm_121+/sm_130+
-     * fall cleanly through to PTX-JITtable cu_ada_tc below. */
-    if (tc_fp8_ok && cc == 120 &&
+#if defined(CU_HAVE_BW_TC) || defined(CU_HAVE_SM120A) || defined(CU_HAVE_SM121A)
+    /* Architecture-locked sm_120a / sm_121a cubins match exact SM; unlisted/future SMs fall
+     * cleanly through to PTX-JITtable cu_ada_tc below. */
+    if (is_mxfp8 && cu_bw_tc_supported(cc) &&
+        cu_bw_launch_gemm_mxfp8a8(cs, (const uint8_t*)A->data, (const float*)AS->data, (int)a_grp,
+                                  (const uint8_t*)B->data, (const uint8_t*)BS->data,
+                                  (uint16_t*)Y->data, (int)M, (int)N, (int)K,
+                                  (int)a_ld, (int)b_ld, (int)y_ld, (int)as_ld, (int)bs_ld)) {
+        return cudaGetLastError() == cudaSuccess ? RAD_OK : RAD_E_DEVICE;
+    }
+    if (tc_fp8_ok && cu_bw_tc_supported(cc) &&
         cu_bw_launch_gemm_fp8a8(cs, (const uint8_t*)A->data, (const float*)AS->data,
                                 (const uint8_t*)B->data, BS->data, bs_dt, bs_rblk,
                                 (uint16_t*)Y->data, (int)M, (int)N, (int)K, (int)G,
@@ -1036,7 +1200,7 @@ extern "C" int cu_rad_gemm_fp8a8(const RadArgs* a, RadStream stream) {
     }
 #endif
 #ifdef CU_HAVE_SM89
-    if (G == 32 && bs_rblk == 1 && (bs_dt == RAD_E8M0 || bs_dt == RAD_U8) && cc >= 89 &&
+    if (is_mxfp8 && cc >= 89 &&
         cu_ada_launch_gemm_mxfp8a8(cs, (const uint8_t*)A->data, (const float*)AS->data, (int)a_grp,
                                    (const uint8_t*)B->data, (const uint8_t*)BS->data,
                                    (uint16_t*)Y->data, (int)M, (int)N, (int)K,
@@ -1052,6 +1216,13 @@ extern "C" int cu_rad_gemm_fp8a8(const RadArgs* a, RadStream stream) {
     }
 #endif
 #ifdef CU_HAVE_SM80
+    if (is_mxfp8 && cc >= 80 &&
+        cu_amp_launch_gemm_mxfp8a8(cs, (const uint8_t*)A->data, (const float*)AS->data, (int)a_grp,
+                                   (const uint8_t*)B->data, (const uint8_t*)BS->data,
+                                   (uint16_t*)Y->data, (int)M, (int)N, (int)K,
+                                   (int)a_ld, (int)b_ld, (int)y_ld, (int)as_ld, (int)bs_ld)) {
+        return cudaGetLastError() == cudaSuccess ? RAD_OK : RAD_E_DEVICE;
+    }
     if (tc_fp8_ok && cc >= 80 &&
         cu_amp_launch_gemm_fp8a8(cs, (const uint8_t*)A->data, (const float*)AS->data,
                                  (const uint8_t*)B->data, BS->data, bs_dt, bs_rblk,
@@ -1099,7 +1270,7 @@ extern "C" int cu_rad_gemm_mxfp4a8(const RadArgs* a, RadStream stream) {
     if (!A->data || !B->data || !BS->data || !Y->data) return RAD_E_INVAL;
     if (cu_opt(a, 5)) return RAD_E_UNSUPPORTED;
     if ((A->dtype != RAD_F8E4M3 && A->dtype != RAD_BF16) || B->dtype != RAD_FP4E2M1 ||
-        BS->dtype != RAD_U8 || Y->dtype != RAD_BF16)
+        (BS->dtype != RAD_U8 && BS->dtype != RAD_E8M0) || Y->dtype != RAD_BF16)
         return RAD_E_DTYPE;
 
     const int64_t K = cu_geti_or(a, "K", B->rank >= 2 ? B->shape[B->rank - 1] : 0);
@@ -1147,8 +1318,8 @@ extern "C" int cu_rad_gemm_mxfp4a8(const RadArgs* a, RadStream stream) {
         const uint8_t* b_ptr = (const uint8_t*)B->data + (size_t)n0 * b_row_bytes;
         const uint8_t* bs_ptr = (const uint8_t*)BS->data + (size_t)n0 * bs_ld;
         uint16_t* y_ptr = (uint16_t*)Y->data + (size_t)n0;
-#ifdef CU_HAVE_SM120A
-        if (cc == 120 &&
+#if defined(CU_HAVE_BW_TC) || defined(CU_HAVE_SM120A) || defined(CU_HAVE_SM121A)
+        if (cu_bw_tc_supported(cc) &&
             cu_bw_launch_gemm_mxfp4a8(cs, a_ptr, A->dtype, as_ptr, a_grp, b_ptr, bs_ptr, y_ptr,
                                       (int)M, (int)pn, (int)K, (int)a_ld, (int)b_row_bytes,
                                       (int)y_ld, (int)as_ld, (int)bs_ld)) {
@@ -1171,8 +1342,96 @@ extern "C" int cu_rad_gemm_mxfp4a8(const RadArgs* a, RadStream stream) {
             continue;
         }
 #endif
-        const dim3 grid((unsigned)((pn + 15) / 16), (unsigned)M);
+        const unsigned gy = (unsigned)(M < 65535 ? M : 65535);
+        const dim3 grid((unsigned)((pn + 15) / 16), gy);
         gemm_mxfp4_kernel<<<grid, 128, 0, cs>>>(
+            a_ptr, A->dtype, as_ptr, a_grp, b_ptr, bs_ptr, y_ptr,
+            (int)M, (int)pn, (int)K, (int)a_ld, (int)b_row_bytes, (int)y_ld, (int)as_ld, (int)bs_ld);
+    }
+    return cudaGetLastError() == cudaSuccess ? RAD_OK : RAD_E_DEVICE;
+}
+
+extern "C" int cu_rad_gemm_nvfp4a8(const RadArgs* a, RadStream stream) {
+    if (!a || !a->t || a->n_t < 5) return RAD_E_INVAL;
+    const RadTensor *A = &a->t[0], *AS = &a->t[1], *B = &a->t[2], *BS = &a->t[3], *Y = &a->t[4];
+    if (!A->data || !B->data || !BS->data || !Y->data) return RAD_E_INVAL;
+    if (cu_opt(a, 5)) return RAD_E_UNSUPPORTED;
+    if ((A->dtype != RAD_F8E4M3 && A->dtype != RAD_BF16) || B->dtype != RAD_FP4E2M1 ||
+        BS->dtype != RAD_F32 || Y->dtype != RAD_BF16)
+        return RAD_E_DTYPE;
+
+    const int64_t K = cu_geti_or(a, "K", B->rank >= 2 ? B->shape[B->rank - 1] : 0);
+    const int64_t N = cu_geti_or(a, "N", B->rank >= 2 ? B->shape[B->rank - 2] : 0);
+    if (K <= 0 || N <= 0 || (K % 16) != 0) return RAD_E_SHAPE;
+    const int64_t M = cu_numel(Y) / N;
+    if (M <= 0 || cu_numel(B) < N * K) return RAD_E_SHAPE;
+
+    const int64_t pb1 = cu_geti_or(a, "pb1", 0), pb2 = cu_geti_or(a, "pb2", 0);
+    const int64_t e1 = pb1 > 0 ? (pb1 < N ? pb1 : N) : N;
+    const int64_t e2 = pb2 > 0 ? (pb2 < N ? (pb2 > e1 ? pb2 : e1) : N) : N;
+    const int64_t bound[4] = { 0, e1, e2, N };
+    const int64_t parts = e2 < N ? 3 : (e1 < N ? 2 : 1);
+
+    const int64_t acols = parts * K;
+    int64_t a_ld = 0, y_ld = 0, bs_ld = 0;
+    if (!cu_row_pitch(A, acols, M, &a_ld) || !cu_row_pitch(Y, N, M, &y_ld) ||
+        !cu_row_pitch(BS, K / 16, N, &bs_ld))
+        return RAD_E_STRIDE;
+
+    int64_t as_ld = 0;
+    int a_grp = (int)K;
+    int64_t as_part = 0;
+    if (AS->data) {
+        if (AS->dtype != RAD_F32) return RAD_E_DTYPE;
+        const int64_t as_cols = AS->rank >= 2 ? AS->shape[AS->rank - 1] : (cu_numel(AS) / M);
+        if (as_cols <= 0 || (as_cols % parts) != 0) return RAD_E_SHAPE;
+        as_part = as_cols / parts;
+        if ((K % as_part) != 0) return RAD_E_SHAPE;
+        a_grp = (int)(K / as_part);
+        if (!cu_row_pitch(AS, as_cols, M, &as_ld)) return RAD_E_STRIDE;
+    }
+
+    const int64_t b_row_bytes = K / 2;
+    const size_t a_eb = A->dtype == RAD_F8E4M3 ? 1 : 2;
+    cudaStream_t cs = (cudaStream_t)stream;
+
+    for (int p = 0; p < 3; ++p) {
+        const int64_t n0 = bound[p], n1 = bound[p + 1];
+        if (n1 <= n0) continue;
+        const int64_t pn = n1 - n0;
+        const void* a_ptr = (const uint8_t*)A->data + (size_t)p * K * a_eb;
+        const float* as_ptr = AS->data ? ((const float*)AS->data + (size_t)p * as_part) : nullptr;
+        const uint8_t* b_ptr = (const uint8_t*)B->data + (size_t)n0 * b_row_bytes;
+        const float* bs_ptr = (const float*)BS->data + (size_t)n0 * bs_ld;
+        uint16_t* y_ptr = (uint16_t*)Y->data + (size_t)n0;
+
+        const bool b_aln16 = (((uintptr_t)b_ptr & 15u) == 0u) && ((b_row_bytes & 15) == 0);
+        const bool a_aln16 = (A->dtype == RAD_F8E4M3)
+            ? ((((uintptr_t)a_ptr & 15u) == 0u) && ((a_ld & 15) == 0))
+            : ((((uintptr_t)a_ptr & 15u) == 0u) && ((a_ld & 7) == 0));
+        if (M <= 16 && (K & 31) == 0 && b_aln16 && a_aln16 && (!AS->data || (a_grp >= 16 && (a_grp & 15) == 0))) {
+            const dim3 grid((unsigned)((pn + 3) / 4));
+#define CU_NV4_DEC(MT, FP8)                                                                         \
+    launch_pdl(gemm_nvfp4_decode_wpr_kernel<MT, FP8>, grid, dim3(128), 0, cs,                       \
+               a_ptr, as_ptr, a_grp, b_ptr, bs_ptr, y_ptr, (int)M, (int)pn, (int)K,                 \
+               (int)a_ld, (int)b_row_bytes, (int)y_ld, (int)as_ld, (int)bs_ld)
+            if (A->dtype == RAD_F8E4M3) {
+                if (M == 1)      CU_NV4_DEC(1, true);
+                else if (M <= 4) CU_NV4_DEC(4, true);
+                else if (M <= 8) CU_NV4_DEC(8, true);
+                else             CU_NV4_DEC(16, true);
+            } else {
+                if (M == 1)      CU_NV4_DEC(1, false);
+                else if (M <= 4) CU_NV4_DEC(4, false);
+                else if (M <= 8) CU_NV4_DEC(8, false);
+                else             CU_NV4_DEC(16, false);
+            }
+#undef CU_NV4_DEC
+            continue;
+        }
+        const unsigned gy = (unsigned)(M < 65535 ? M : 65535);
+        const dim3 grid((unsigned)((pn + 15) / 16), gy);
+        gemm_nvfp4_kernel<<<grid, 128, 0, cs>>>(
             a_ptr, A->dtype, as_ptr, a_grp, b_ptr, bs_ptr, y_ptr,
             (int)M, (int)pn, (int)K, (int)a_ld, (int)b_row_bytes, (int)y_ld, (int)as_ld, (int)bs_ld);
     }
@@ -1645,7 +1904,8 @@ extern "C" int cu_rad_gemm_w4a16_asym(const RadArgs* a, RadStream stream) {
         const uint8_t*  b_ptr = (const uint8_t*)B->data + (size_t)n0 * b_row_bytes;
         const uint32_t* bs_ptr = (const uint32_t*)BS->data + (size_t)n0 * bs_ld;
         uint16_t* y_ptr = (uint16_t*)Y->data + (size_t)n0;
-        if (M <= 16) {
+        const bool b_aln8 = (((uintptr_t)b_ptr & 7u) == 0u) && ((b_row_bytes & 7) == 0);
+        if (M <= 16 && b_aln8) {
             const unsigned grid = (unsigned)((pn + 15) / 16);
 #define CU_W4A16_DEC(MT, BF)                                                                        \
     launch_pdl(gemm_w4a16_asym_decode_kernel<MT, BF>, dim3(grid), dim3(128), 0, cs,                 \
@@ -1720,7 +1980,9 @@ extern "C" int cu_rad_gemm_w4a8i8_asym(const RadArgs* a, RadStream stream) {
         const uint8_t*  b_ptr = (const uint8_t*)B->data + (size_t)n0 * b_row_bytes;
         const uint32_t* bs_ptr = (const uint32_t*)BS->data + (size_t)n0 * bs_ld;
         uint16_t* y_ptr = (uint16_t*)Y->data + (size_t)n0;
-        if (M <= 16) {
+        const bool ab_aln = (((uintptr_t)a_ptr & 15u) == 0u) && ((a_ld & 15) == 0) &&
+                            (((uintptr_t)b_ptr & 7u) == 0u) && ((b_row_bytes & 7) == 0);
+        if (M <= 16 && ab_aln) {
             const unsigned grid = (unsigned)((pn + 15) / 16);
 #define CU_W4A8_DEC(MT)                                                                             \
     launch_pdl(gemm_w4a8i8_asym_decode_kernel<MT>, dim3(grid), dim3(128), 0, cs,                    \

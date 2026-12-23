@@ -1693,3 +1693,19 @@ extern "C" int gen_rad_gdn_recurrent_update(const RadArgs* a, RadStream stream) 
     return GEN_REC(0);
 #undef GEN_REC
 }
+
+#if defined(__CUDACC__)
+extern "C" int gen_probe_cuda_device_image(void) {
+    int n = 0;
+    if (cudaGetDeviceCount(&n) != cudaSuccess || n <= 0) {
+        (void)cudaGetLastError();
+        return 0;
+    }
+    cudaFuncAttributes fa{};
+    if (cudaFuncGetAttributes(&fa, (const void*)gen_gemm_nt_tile64_kernel<false, false>) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return 0;
+    }
+    return 1;
+}
+#endif

@@ -207,27 +207,8 @@ __device__ __forceinline__ void cu_mma_m16n8k16_bf16(
 #endif
 }
 
-bool cu_attn_has_bf16_mma() {
-    static std::atomic<signed char> memo[64]{};
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
-        (void)cudaGetLastError();
-        return false;
-    }
-    signed char v = memo[dev].load(std::memory_order_relaxed);
-    if (v == 0) {
-        int maj = 0, min = 0;
-        bool ok = false;
-        if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-            cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess) {
-            ok = (maj * 10 + min) >= 80;
-        } else {
-            (void)cudaGetLastError();
-        }
-        v = ok ? 2 : 1;
-        memo[dev].store(v, std::memory_order_relaxed);
-    }
-    return v == 2;
+bool cu_attn_has_bf16_mma(const void* probe_kernel) {
+    return device_cc() >= 80 && kernel_ptx_ok(probe_kernel, 80);
 }
 
 /* ================================================================== 1. Split-KV FlashDecoding
@@ -250,8 +231,8 @@ __global__ __launch_bounds__(128) void attn_paged_decode_splitkv_kernel(
     int64_t q_rs, int64_t q_hs, int64_t o_rs, int64_t o_hs,
     int64_t bt_rs, int64_t bt_cs, int64_t sb, int64_t sh, int64_t so) {
     constexpr int kHD = EPL * 32;
-    const int split_id = (int)blockIdx.x;
-    const int grp_idx  = (int)blockIdx.y;
+    const int grp_idx  = (int)blockIdx.x;
+    const int split_id = (int)blockIdx.y;
     const int lane     = (int)threadIdx.x & 31;
     const int warp     = (int)threadIdx.x >> 5;
 
@@ -721,6 +702,7 @@ __global__ __launch_bounds__(128, (HD >= 256 ? 1 : 2)) void attn_paged_flash_pre
     for (int64_t j0 = blk_jlo; j0 < blk_jhi; j0 += kBN) {
         /* Stage kBN keys of K into sK[k][d] and V transposed into sVT[d][k]. */
         bool local_all_valid = true;
+        bool local_bad_v = false;
         #pragma unroll
         for (int kb = 0; kb < kBN; kb += kKpb) {
             const int k = kb + k_local;
@@ -749,8 +731,11 @@ __global__ __launch_bounds__(128, (HD >= 256 ? 1 : 2)) void attn_paged_flash_pre
                     const uint32_t vw[4] = { vv4.x, vv4.y, vv4.z, vv4.w };
                     #pragma unroll
                     for (int i = 0; i < 4; ++i) {
-                        sVT[d8 + 2 * i + 0][k] = (uint16_t)(vw[i] & 0xFFFFu);
-                        sVT[d8 + 2 * i + 1][k] = (uint16_t)(vw[i] >> 16);
+                        const uint16_t v0 = (uint16_t)(vw[i] & 0xFFFFu);
+                        const uint16_t v1 = (uint16_t)(vw[i] >> 16);
+                        if (((v0 & 0x7F80u) == 0x7F80u) || ((v1 & 0x7F80u) == 0x7F80u)) local_bad_v = true;
+                        sVT[d8 + 2 * i + 0][k] = v0;
+                        sVT[d8 + 2 * i + 1][k] = v1;
                     }
                 } else if constexpr (FORM == KV_FP8) {
                     const uint2 ku = *reinterpret_cast<const uint2*>(kv_bytes + row_base + d8);
@@ -765,6 +750,7 @@ __global__ __launch_bounds__(128, (HD >= 256 ? 1 : 2)) void attn_paged_flash_pre
                         *reinterpret_cast<uint32_t*>(&sK[k][d8 + w * 4 + 2]) = pack_bf16x2(f2, f3);
                         attn_e4m3x2_to_f32((uint16_t)(vw[w] & 0xFFFFu), f0, f1);
                         attn_e4m3x2_to_f32((uint16_t)(vw[w] >> 16),     f2, f3);
+                        if (!isfinite(f0) || !isfinite(f1) || !isfinite(f2) || !isfinite(f3)) local_bad_v = true;
                         sVT[d8 + w * 4 + 0][k] = f32_to_bf16(f0);
                         sVT[d8 + w * 4 + 1][k] = f32_to_bf16(f1);
                         sVT[d8 + w * 4 + 2][k] = f32_to_bf16(f2);
@@ -774,6 +760,7 @@ __global__ __launch_bounds__(128, (HD >= 256 ? 1 : 2)) void attn_paged_flash_pre
                     const uint32_t sw_pk = *reinterpret_cast<const uint32_t*>(kv_bytes + row_base + 2 * HD);
                     const float ks = f16_to_f32((uint16_t)(sw_pk & 0xFFFFu));
                     const float vs = f16_to_f32((uint16_t)(sw_pk >> 16));
+                    if (!isfinite(vs)) local_bad_v = true;
                     const uint32_t k0 = *reinterpret_cast<const uint32_t*>(kv_bytes + row_base + d8);
                     const uint32_t k1 = *reinterpret_cast<const uint32_t*>(kv_bytes + row_base + d8 + 4);
                     const uint32_t v0 = *reinterpret_cast<const uint32_t*>(kv_bytes + row_base + HD + d8);
@@ -803,6 +790,7 @@ __global__ __launch_bounds__(128, (HD >= 256 ? 1 : 2)) void attn_paged_flash_pre
             (!causal || (j0 + kBN - 1 <= blk_min_pos)) &&
             (window <= 0 || (j0 >= blk_max_pos - window + 1 &&
                              (causal || j0 + kBN - 1 < blk_min_pos + window)));
+        const bool bad_v = __syncthreads_or(local_bad_v) && !tile_all_valid;
 
         /* S = Q @ K^T (16x32 per warp = 4x m16n8 tiles). */
         float sc[4][4];
@@ -950,21 +938,56 @@ __global__ __launch_bounds__(128, (HD >= 256 ? 1 : 2)) void attn_paged_flash_pre
         m0 = nm0;
         m1 = nm1;
 
-        /* O += P @ V via Tensor Core MMA (P is already in exact A-fragment layout!). */
-        #pragma unroll
-        for (int kp = 0; kp < 2; ++kp) {
-            const int k_off0 = kp * 16 + 2 * tid_g;
-            const int k_off1 = k_off0 + 8;
+        /* O += P @ V via Tensor Core MMA (guarded fallback only if masked tile has NaN/Inf V). */
+        if (!bad_v) {
             #pragma unroll
-            for (int dt = 0; dt < kDt; ++dt) {
-                const int d_row = dt * 8 + gid;
-                const uint32_t vb0 = *reinterpret_cast<const uint32_t*>(&sVT[d_row][k_off0]);
-                const uint32_t vb1 = *reinterpret_cast<const uint32_t*>(&sVT[d_row][k_off1]);
-                cu_mma_m16n8k16_bf16(
-                    acc[dt][0], acc[dt][1], acc[dt][2], acc[dt][3],
-                    p_reg[kp][0], p_reg[kp][1], p_reg[kp][2], p_reg[kp][3],
-                    vb0, vb1,
-                    acc[dt][0], acc[dt][1], acc[dt][2], acc[dt][3]);
+            for (int kp = 0; kp < 2; ++kp) {
+                const int k_off0 = kp * 16 + 2 * tid_g;
+                const int k_off1 = k_off0 + 8;
+                #pragma unroll
+                for (int dt = 0; dt < kDt; ++dt) {
+                    const int d_row = dt * 8 + gid;
+                    const uint32_t vb0 = *reinterpret_cast<const uint32_t*>(&sVT[d_row][k_off0]);
+                    const uint32_t vb1 = *reinterpret_cast<const uint32_t*>(&sVT[d_row][k_off1]);
+                    cu_mma_m16n8k16_bf16(
+                        acc[dt][0], acc[dt][1], acc[dt][2], acc[dt][3],
+                        p_reg[kp][0], p_reg[kp][1], p_reg[kp][2], p_reg[kp][3],
+                        vb0, vb1,
+                        acc[dt][0], acc[dt][1], acc[dt][2], acc[dt][3]);
+                }
+            }
+        } else {
+            const int base_lane = gid * 4;
+            auto ok_k = [&](int kk, int64_t pos) -> bool {
+                if (sValid[kk] == 0u) return false;
+                const int64_t j = j0 + kk;
+                if (causal && j > pos) return false;
+                if (window > 0) {
+                    if (j < pos - window + 1) return false;
+                    if (!causal && j >= pos + window) return false;
+                }
+                return true;
+            };
+            for (int kk = 0; kk < kBN; ++kk) {
+                const int kp = kk >> 4;
+                const int kl = kk & 15;
+                const int src = base_lane + ((kl & 7) >> 1);
+                const uint32_t pk0 = __shfl_sync(0xFFFFFFFFu, (kl < 8) ? p_reg[kp][0] : p_reg[kp][2], src);
+                const uint32_t pk1 = __shfl_sync(0xFFFFFFFFu, (kl < 8) ? p_reg[kp][1] : p_reg[kp][3], src);
+                const float pr0 = bf16_to_f32((uint16_t)((kl & 1) ? (pk0 >> 16) : (pk0 & 0xFFFFu)));
+                const float pr1 = bf16_to_f32((uint16_t)((kl & 1) ? (pk1 >> 16) : (pk1 & 0xFFFFu)));
+                const bool k0_ok = ok_k(kk, pos0);
+                const bool k1_ok = ok_k(kk, pos1);
+                if (k0_ok || k1_ok) {
+                    #pragma unroll
+                    for (int dt = 0; dt < kDt; ++dt) {
+                        const int d0 = dt * 8 + 2 * tid_g;
+                        const float vd0 = bf16_to_f32(sVT[d0][kk]);
+                        const float vd1 = bf16_to_f32(sVT[d0 + 1][kk]);
+                        if (k0_ok) { acc[dt][0] = fmaf(pr0, vd0, acc[dt][0]); acc[dt][1] = fmaf(pr0, vd1, acc[dt][1]); }
+                        if (k1_ok) { acc[dt][2] = fmaf(pr1, vd0, acc[dt][2]); acc[dt][3] = fmaf(pr1, vd1, acc[dt][3]); }
+                    }
+                }
             }
         }
         __syncthreads();
@@ -1570,11 +1593,11 @@ void launch_splitkv_epl(cudaStream_t cs,
                         int causal, int window, float scale, int n_seq, int q_len, int64_t jcap,
                         int64_t q_rs, int64_t q_hs, int64_t o_rs, int64_t o_hs,
                         int64_t bt_rs, int64_t bt_cs, int64_t sb, int64_t sh, int64_t so) {
-    const dim3 g_qh ((unsigned)num_splits, (unsigned)(qrows * qh),  1u);
+    const dim3 g_qh ((unsigned)(qrows * qh), (unsigned)num_splits, 1u);
     bool launched = false;
     if constexpr (EPL <= 4) {
         if ((gqa % 8) == 0) {
-            const dim3 g_g8((unsigned)num_splits, (unsigned)(qrows * (qh / 8)), 1u);
+            const dim3 g_g8((unsigned)(qrows * (qh / 8)), (unsigned)num_splits, 1u);
             launch_pdl(attn_paged_decode_splitkv_kernel<EPL, 8, FORM>, g_g8, dim3(128), 0, cs,
                        q, kv, bt, su, kdes, vdes, cus, out, partials, num_splits,
                        qrows, qh, kvh, gqa, hd, bs, causal, window, scale, n_seq, q_len, jcap,
@@ -1583,14 +1606,14 @@ void launch_splitkv_epl(cudaStream_t cs,
         }
     }
     if (!launched && (gqa % 4) == 0) {
-        const dim3 g_g4((unsigned)num_splits, (unsigned)(qrows * (qh / 4)), 1u);
+        const dim3 g_g4((unsigned)(qrows * (qh / 4)), (unsigned)num_splits, 1u);
         launch_pdl(attn_paged_decode_splitkv_kernel<EPL, 4, FORM>, g_g4, dim3(128), 0, cs,
                    q, kv, bt, su, kdes, vdes, cus, out, partials, num_splits,
                    qrows, qh, kvh, gqa, hd, bs, causal, window, scale, n_seq, q_len, jcap,
                    q_rs, q_hs, o_rs, o_hs, bt_rs, bt_cs, sb, sh, so);
         launched = true;
     } else if (!launched && (gqa % 2) == 0) {
-        const dim3 g_g2((unsigned)num_splits, (unsigned)(qrows * (qh / 2)), 1u);
+        const dim3 g_g2((unsigned)(qrows * (qh / 2)), (unsigned)num_splits, 1u);
         launch_pdl(attn_paged_decode_splitkv_kernel<EPL, 2, FORM>, g_g2, dim3(128), 0, cs,
                    q, kv, bt, su, kdes, vdes, cus, out, partials, num_splits,
                    qrows, qh, kvh, gqa, hd, bs, causal, window, scale, n_seq, q_len, jcap,
@@ -1717,9 +1740,13 @@ int launch_attn_paged(const RadArgs* a, RadStream stream) {
     }
 
     /* Path 2: BF16 Tensor Core FlashAttention-2 prefill (sm_80+, head_dim 64/128/256/512). */
-    const bool kv_align16 = (FORM != KV_BF16) ||
-        ((((uintptr_t)KV->data & 15u) == 0u) && (((KV->stride[0] | KV->stride[1] | KV->stride[2]) & 7) == 0));
-    if (cu_attn_has_bf16_mma() && (hd == 64 || hd == 128 || hd == 256 || hd == 512) && kv_align16 &&
+    const bool kv_align = (FORM == KV_BF16)
+        ? ((((uintptr_t)KV->data & 15u) == 0u) && (((KV->stride[0] | KV->stride[1] | KV->stride[2]) & 7) == 0))
+        : (FORM == KV_FP8)
+            ? ((((uintptr_t)KV->data & 7u) == 0u) && (((KV->stride[0] | KV->stride[1] | KV->stride[2]) & 7) == 0))
+            : ((((uintptr_t)KV->data & 3u) == 0u) && (((KV->stride[0] | KV->stride[1] | KV->stride[2]) & 3) == 0));
+    if (cu_attn_has_bf16_mma((const void*)attn_paged_flash_prefill_kernel<128, FORM>) &&
+        (hd == 64 || hd == 128 || hd == 256 || hd == 512) && kv_align &&
         (((uintptr_t)Q->data & 3u) == 0u)) {
         const int64_t max_q = CUS ? qrows : q_len;
         if (hd == 512) {

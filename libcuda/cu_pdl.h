@@ -16,15 +16,14 @@
 #ifndef CU_PDL_H
 #define CU_PDL_H
 
+#include "cu_common.h"
 #include <cuda_runtime.h>
+#include <atomic>
 #include <stdint.h>
 #include <cstdlib>
 
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 12030
 #  define CU_PDL_LAUNCH 1
-#  include <map>
-#  include <mutex>
-#  include <utility>
 #endif
 
 namespace cu {
@@ -75,31 +74,43 @@ inline bool pdl_enabled() {
 #if defined(CU_PDL_LAUNCH)
 inline bool pdl_kernel_ok(const void* func) {
     if (!pdl_enabled()) return false;
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess) {
+    if (device_cc() < 90) return false;
+    const int dev = device_index();
+    constexpr size_t kSlots = 512;
+    struct Slot {
+        std::atomic<uintptr_t> key{0};
+        std::atomic<int8_t>    val{0};  /* 1 = ok, -1 = no */
+    };
+    static Slot tbl[kSlots]{};
+    const uintptr_t k = (reinterpret_cast<uintptr_t>(func) ^ (static_cast<uintptr_t>(dev + 1) * 0x9e3779b97f4a7c15ULL)) | 1ULL;
+    const size_t base = (k ^ (k >> 16)) & (kSlots - 1);
+    for (size_t probe = 0; probe < 16; ++probe) {
+        const size_t s = (base + probe) & (kSlots - 1);
+        const uintptr_t cur = tbl[s].key.load(std::memory_order_acquire);
+        if (cur == k) {
+            const int8_t v = tbl[s].val.load(std::memory_order_acquire);
+            if (v != 0) return v > 0;
+        } else if (cur == 0) {
+            cudaFuncAttributes fa{};
+            bool ok = false;
+            if (cudaFuncGetAttributes(&fa, func) != cudaSuccess) {
+                (void)cudaGetLastError();
+            } else {
+                ok = (fa.ptxVersion >= 90 && fa.binaryVersion >= 90);
+            }
+            uintptr_t expected = 0;
+            if (tbl[s].key.compare_exchange_strong(expected, k, std::memory_order_acq_rel)) {
+                tbl[s].val.store(ok ? 1 : -1, std::memory_order_release);
+            }
+            return ok;
+        }
+    }
+    cudaFuncAttributes fa{};
+    if (cudaFuncGetAttributes(&fa, func) != cudaSuccess) {
         (void)cudaGetLastError();
         return false;
     }
-    static std::mutex mu;
-    static std::map<std::pair<const void*, int>, bool> cache;
-    std::lock_guard<std::mutex> lock(mu);
-    const auto key = std::make_pair(func, dev);
-    const auto it = cache.find(key);
-    if (it != cache.end()) return it->second;
-    int major = 0;
-    bool ok = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-              major >= 9;
-    if (ok) {
-        cudaFuncAttributes fa{};
-        if (cudaFuncGetAttributes(&fa, func) != cudaSuccess) {
-            (void)cudaGetLastError();
-            ok = false;
-        } else {
-            ok = (fa.ptxVersion >= 90 && fa.binaryVersion >= 90);
-        }
-    }
-    cache[key] = ok;
-    return ok;
+    return (fa.ptxVersion >= 90 && fa.binaryVersion >= 90);
 }
 #endif
 
