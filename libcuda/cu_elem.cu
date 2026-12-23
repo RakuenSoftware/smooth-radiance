@@ -900,13 +900,14 @@ __global__ __launch_bounds__(32) void cu_qk_norm_rope_kernel(
         const float div = rscale != 0.0f ? rscale : 1.0f;
         const float p = (POS_F32 ? reinterpret_cast<const float*>(pos)[m]
                                  : (float)reinterpret_cast<const int32_t*>(pos)[m]) / div;
+        const float neg_log2_step = -log2f(theta) * (2.0f / (float)rot);
         const uint32_t half = rot >> 1;
         if constexpr (MODE == 1) {
 #pragma unroll
             for (int j = 0; j < kMaxE; j += 2) {
                 const uint32_t i = at(j) >> 1;
                 if (j < E && i < half) {
-                    const float inv = 1.0f / powf(theta, (float)(2u * i) / (float)rot);
+                    const float inv = exp2f(neg_log2_step * (float)i);
                     float sn, cs;
                     sincosf(p * inv, &sn, &cs);
                     const float x0 = x[j], x1 = x[j + 1];
@@ -920,7 +921,7 @@ __global__ __launch_bounds__(32) void cu_qk_norm_rope_kernel(
             for (int j = 0; j < kMaxE / 2; ++j) {
                 if (j < hj) {
                     const uint32_t i = lane + 32u * (uint32_t)j;
-                    const float inv = 1.0f / powf(theta, (float)(2u * i) / (float)rot);
+                    const float inv = exp2f(neg_log2_step * (float)i);
                     float sn, cs;
                     sincosf(p * inv, &sn, &cs);
                     const float x0 = x[j], x1 = x[j + hj];
@@ -1934,6 +1935,7 @@ __global__ __launch_bounds__(32) void cu_qkv_norm_rope_kv_kernel(
     if (m < n_pos && rot_l > 0u) {
         const float div = rscale != 0.0f ? rscale : 1.0f;
         const float p0  = (float)pos[m] / div;
+        const float neg_log2_step = -log2f(theta) * (2.0f / (float)den);
         const uint32_t half = rot_l >> 1;
         if ((rot_l & 63u) == 0u) {
             const int hj = (int)(half >> 5);
@@ -1944,7 +1946,7 @@ __global__ __launch_bounds__(32) void cu_qkv_norm_rope_kv_kernel(
             for (int j = 0; j < kMaxE / 2; ++j) {
                 if (j < hj) {
                     const uint32_t i = lane + 32u * (uint32_t)j;
-                    const float inv = (i < nfreq) ? (1.0f / powf(theta, (float)(2u * i) / (float)den)) : 0.0f;
+                    const float inv = (i < nfreq) ? exp2f(neg_log2_step * (float)i) : 0.0f;
                     float sn, cs;
                     sincosf(p0 * inv, &sn, &cs);
                     const float x0 = bf16_to_f32(nb[j]);
@@ -1959,7 +1961,7 @@ __global__ __launch_bounds__(32) void cu_qkv_norm_rope_kv_kernel(
                 if (j < E) s_nb[lane + 32u * (uint32_t)j] = nb[j];
             __syncwarp();
             for (uint32_t i = lane; i < half; i += 32u) {
-                const float inv = (i < nfreq) ? (1.0f / powf(theta, (float)(2u * i) / (float)den)) : 0.0f;
+                const float inv = (i < nfreq) ? exp2f(neg_log2_step * (float)i) : 0.0f;
                 float sn, cs;
                 sincosf(p0 * inv, &sn, &cs);
                 const float x0 = bf16_to_f32(s_nb[i]);
