@@ -569,7 +569,8 @@ static int gemm_ntq_impl(const RadArgs* a, bool bias_operand) {
 
     const bool mx = B->dtype == RAD_FP4E2M1 ||
                     (bs_ && (bs_->dtype == RAD_E8M0 || bs_->dtype == RAD_U8));
-    Scales SA = make_scales(as_, M, K, false);
+    const bool as_mx = as_ && (as_->dtype == RAD_E8M0 || as_->dtype == RAD_U8);
+    Scales SA = make_scales(as_, M, K, as_mx);
     Scales SB = make_scales(bs_, N, K, mx);
     /* `group` is what the selector matches on; the loop uses the group the scale stream implies,
      * which describes the bytes. A disagreement is refused. */

@@ -34,12 +34,20 @@ int cu_bw_launch_gemm_fp8a8(
     int M, int N, int K, int G, int a_ld, int b_ld, int y_ld, int as_ld, int bs_ld);
 
 /* Blackwell sm_120a/121a native MXFP8 (E4M3 x E4M3 + hardware UE8M0[1x32] mxf8f6f4) GEMM:
- *   - M > 8 (K%128==0): 128x64 2-stage cp.async + full-rate HW block-scaled TC (2 CTAs/SM)
- *   - M <= 8: 1-warp-per-row 16B streaming decode GEMV with HW cvt + PDL2 */
+ *   - M > 16 (K%128==0): 128x64 2-stage cp.async + full-rate HW block-scaled TC (2 CTAs/SM)
+ *   - M <= 16: 4-warp split-K HW UE8M0 TC decode + PDL2 */
 int cu_bw_launch_gemm_mxfp8a8(
     cudaStream_t cs,
     const uint8_t* A, const float* AS, int a_grp,
     const uint8_t* B, const uint8_t* BS, uint16_t* Y,
+    int M, int N, int K, int a_ld, int b_ld, int y_ld, int as_ld, int bs_ld);
+
+/* Blackwell sm_120a/121a native OCP MXFP8xMXFP8 (BOTH A and B UE8M0[1x32] in HW mxf8f6f4):
+ *   - Direct accumulate into acc (zero FP32 scale FMAs, 1-barrier 2-CTA/SM prefill & PDL2 decode) */
+int cu_bw_launch_gemm_mxfp8_ocp(
+    cudaStream_t cs,
+    const uint8_t* A, const uint8_t* AS_u8,
+    const uint8_t* B, const uint8_t* BS_u8, uint16_t* Y,
     int M, int N, int K, int a_ld, int b_ld, int y_ld, int as_ld, int bs_ld);
 
 /* Blackwell sm_120a/121a MXFP4 (E4M3 x E2M1 + UE8M0 -> FP32 native mxf8f6f4 block_scale) GEMM:

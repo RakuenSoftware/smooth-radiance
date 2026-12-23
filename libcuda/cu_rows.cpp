@@ -43,6 +43,22 @@ static const RadConstraint cCuQkNormRope[] = {
     C_GE("head_dim", 32), C_LE("head_dim", 512), C_DIV("head_dim", 32),
     C_IN("mode", "neox gptj"),
 };
+static const RadConstraint cCuQkvNormRope[] = {
+    C_GE("head_dim", 32), C_LE("head_dim", 512), C_DIV("head_dim", 32),
+    C_IN("mode", "neox"), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cCuQkvNormRopeKvBf16[] = {
+    C_GE("head_dim", 32), C_LE("head_dim", 512), C_DIV("head_dim", 32),
+    C_IN("mode", "neox"), C_IN("dtype", "bf16"), C_GE("block_size", 1), C_IN("kv_dtype", "bf16"),
+};
+static const RadConstraint cCuQkvNormRopeKvI8[] = {
+    C_GE("head_dim", 32), C_LE("head_dim", 512), C_DIV("head_dim", 32),
+    C_IN("mode", "neox"), C_IN("dtype", "bf16"), C_GE("block_size", 1), C_IN("kv_dtype", "i8"),
+};
+static const RadConstraint cCuQkvNormRopeKvFp8[] = {
+    C_GE("head_dim", 32), C_LE("head_dim", 512), C_DIV("head_dim", 32),
+    C_IN("mode", "neox"), C_IN("dtype", "bf16"), C_GE("block_size", 1), C_IN("kv_dtype", "fp8_e4m3"),
+};
 static const RadConstraint cCuNormAddNorm[] = {
     C_GE("n", 1), C_LE("n", 6144), C_IN("dtype", "bf16"),
 };
@@ -341,6 +357,26 @@ static const RadKernelInfo kKernels[] = {
                    "CUDA parallel 1-warp-per-head PDL Q/K RMSNorm + RoPE (optional V norm)",
                    "head_dim 32..512 (mult 32), mode neox/gptj", "bf16 qkv, bf16/f32 gains, i32/f32 pos",
                    CU_PRIO + 10, cCuQkNormRope, cu_rad_qk_norm_rope),
+    ROW_DEV_NOTUNE("cu_qkv_norm_rope_bf16", "qkv_norm_rope", "attn",
+                   "CUDA parallel 1-warp-per-head PDL separate Q/K/V RMSNorm + NeoX RoPE",
+                   "head_dim 32..512 (mult 32), mode neox, dtype bf16", "bf16 q/k/v, bf16/f32 gains, i32 pos",
+                   CU_PRIO + 10, cCuQkvNormRope, cu_rad_qkv_norm_rope, nullptr, nullptr, nullptr,
+                   cu_shape_qkv_norm_rope),
+    ROW_DEV_NOTUNE("cu_qkv_norm_rope_kv_store_bf16", "qkv_norm_rope_kv_store", "attn",
+                   "CUDA parallel 1-warp-per-head PDL Q/K/V RMSNorm + NeoX RoPE + BF16 paged KV store",
+                   "head_dim 32..512 (mult 32), mode neox, kv_dtype bf16", "bf16 q/k/v/cache, i32 pos/slots",
+                   CU_PRIO + 10, cCuQkvNormRopeKvBf16, cu_rad_qkv_norm_rope_kv_store, nullptr, nullptr, nullptr,
+                   cu_shape_qkv_norm_rope_kv_store),
+    ROW_DEV_NOTUNE("cu_qkv_norm_rope_kv_store_i8", "qkv_norm_rope_kv_store", "attn",
+                   "CUDA parallel 1-warp-per-head PDL Q/K/V RMSNorm + NeoX RoPE + int8 paged KV store",
+                   "head_dim 32..512 (mult 32), mode neox, kv_dtype i8", "bf16 q/k/v, i8 cache, i32 pos/slots",
+                   CU_PRIO + 10, cCuQkvNormRopeKvI8, cu_rad_qkv_norm_rope_kv_store, nullptr, nullptr, nullptr,
+                   cu_shape_qkv_norm_rope_kv_store),
+    ROW_DEV_NOTUNE("cu_qkv_norm_rope_kv_store_fp8", "qkv_norm_rope_kv_store", "attn",
+                   "CUDA parallel 1-warp-per-head PDL Q/K/V RMSNorm + NeoX RoPE + FP8 E4M3 paged KV store",
+                   "head_dim 32..512 (mult 32), mode neox, kv_dtype fp8_e4m3", "bf16 q/k/v, fp8 cache, i32 pos/slots",
+                   CU_PRIO + 10, cCuQkvNormRopeKvFp8, cu_rad_qkv_norm_rope_kv_store, nullptr, nullptr, nullptr,
+                   cu_shape_qkv_norm_rope_kv_store),
     ROW_DEV_NOTUNE("cu_norm_add_norm_bf16", "norm_add_norm", "norm",
                    "CUDA vectorized 128-bit PDL fused post-norm + residual add + pre-norm",
                    "dtype=bf16, n <= 6144", "bf16 a/x/y, f32 gains",
