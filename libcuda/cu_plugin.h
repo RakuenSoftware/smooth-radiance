@@ -29,6 +29,7 @@ int cu_rad_gemm_i8a8h_g256(const RadArgs*, RadStream);
 int cu_rad_gemm_i8a8h_g128(const RadArgs*, RadStream);
 int cu_rad_gemm_fp8a8(const RadArgs*, RadStream);
 int cu_rad_gemm_mxfp4a8(const RadArgs*, RadStream);
+int cu_rad_gemm_nvfp4a8(const RadArgs*, RadStream);
 int cu_rad_gemm_w4a16_asym(const RadArgs*, RadStream);
 int cu_rad_gemm_w4a8i8_asym(const RadArgs*, RadStream);
 int cu_layout_iq8r(const RadParam*, int, int, const RadEncoding*, const int*,
@@ -130,6 +131,7 @@ int cu_rad_norm_add_norm(const RadArgs*, RadStream);
 int cu_rad_act_mul(const RadArgs*, RadStream);
 int cu_rad_add(const RadArgs*, RadStream);
 int cu_rad_mul_weight(const RadArgs*, RadStream);
+int cu_probe_device_image(void);
 
 /* --- Operand shape hooks (cu_shapes.cpp) --- */
 int cu_shape_add_rmsnorm(const RadParam*, int, int, RadOpdDesc*);

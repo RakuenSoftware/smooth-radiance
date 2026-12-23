@@ -608,7 +608,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                         std::strcmp(q, "compressed-tensors") == 0 ||
                         std::strcmp(q, "awq") == 0 || std::strcmp(q, "gptq") == 0 ||
                         std::strcmp(q, "auto-round") == 0 || std::strcmp(q, "fbgemm_fp8") == 0 ||
-                        std::strcmp(q, "modelopt") == 0 || std::strcmp(q, "quark") == 0;
+                        std::strcmp(q, "modelopt") == 0 || std::strcmp(q, "quark") == 0 ||
+                        std::strcmp(q, "mxfp8") == 0;
     if (*q && std::strncmp(q, "gguf_", 5) != 0 && !vllm_q) {
         fprintf(stderr, "radiance: gemma4 serves a container converted from the bf16 checkpoint "
                         "(google/gemma-4-*-it), a vLLM-quantised checkpoint, or GGUF, "

@@ -18,7 +18,7 @@
 #include <vector>
 
 #ifndef CU_BUILD_TARGETS
-#  define CU_BUILD_TARGETS "sm_60 sm_61 sm_75 sm_80 sm_86 sm_89 sm_90 sm_120"
+#  define CU_BUILD_TARGETS "sm_60 sm_61 sm_70 sm_75 sm_80 sm_86 sm_89 sm_90 sm_100 sm_120"
 #endif
 
 static constexpr int CU_PRIO = 100;
@@ -72,6 +72,9 @@ static const RadConstraint cGemmMxfp8a8[] = {
 };
 static const RadConstraint cGemmMxfp4a8[] = {
     C_IN("dtype", "mxfp4a8"), C_EQ("group", 32), C_DIV("K", 32), C_GE("M", 1), C_GE("N", 1),
+};
+static const RadConstraint cGemmNvfp4a8[] = {
+    C_IN("dtype", "nvfp4a8"), C_IN("group", "16 128"), C_DIV("K", 16), C_GE("M", 1), C_GE("N", 1),
 };
 static const RadConstraint cGemmW4a16Asym[] = {
     C_IN("dtype", "w4a16_asym"), C_EQ("group", 128), C_DIV("K", 128), C_GE("M", 1), C_GE("N", 1),
@@ -160,23 +163,23 @@ static const RadConstraint cQuantFp8[] = {
 
 static const RadConstraint cMoeGemmBf16[] = {
     C_IN("dtype", "bf16"), C_GE("M", 1), C_GE("N", 1), C_GE("K", 1),
-    C_GE("n_expert", 1), C_LE("n_expert", 65536), C_GE("top_k", 1),
+    C_GE("n_expert", 1), C_LE("n_expert", 65535), C_GE("top_k", 1),
 };
 static const RadConstraint cMoeGemmI8a8h[] = {
     C_IN("dtype", "i8a8h"), C_IN("group", "128 256"), C_GE("M", 1), C_GE("N", 1), C_GE("K", 1),
-    C_GE("n_expert", 1), C_LE("n_expert", 65536), C_GE("top_k", 1),
+    C_GE("n_expert", 1), C_LE("n_expert", 65535), C_GE("top_k", 1),
 };
 static const RadConstraint cMoeGemmFp8a8[] = {
     C_IN("dtype", "fp8a8 fp8a8f32"), C_EQ("group", 128), C_GE("M", 1), C_GE("N", 1), C_GE("K", 1),
-    C_GE("n_expert", 1), C_LE("n_expert", 65536), C_GE("top_k", 1),
+    C_GE("n_expert", 1), C_LE("n_expert", 65535), C_GE("top_k", 1),
 };
 static const RadConstraint cMoeGemmMxfp8a8[] = {
     C_IN("dtype", "mxfp8a8"), C_IN("group", "32 128"), C_GE("M", 1), C_GE("N", 1), C_GE("K", 1),
-    C_GE("n_expert", 1), C_LE("n_expert", 65536), C_GE("top_k", 1),
+    C_GE("n_expert", 1), C_LE("n_expert", 65535), C_GE("top_k", 1),
 };
 static const RadConstraint cMoeGemmMxfp4a8[] = {
     C_IN("dtype", "mxfp4a8"), C_EQ("group", 32), C_GE("M", 1), C_GE("N", 1), C_GE("K", 1),
-    C_GE("n_expert", 1), C_LE("n_expert", 65536), C_GE("top_k", 1),
+    C_GE("n_expert", 1), C_LE("n_expert", 65535), C_GE("top_k", 1),
 };
 static const RadConstraint cRouterGemmTopkScatter[] = {
     C_IN("dtype", "bf16"), C_GE("M", 1), C_LE("M", 64), C_GE("K", 1),
@@ -400,8 +403,12 @@ static const RadKernelInfo kKernels[] = {
                    CU_PRIO, cGemmMxfp8a8, cu_rad_gemm_fp8a8),
     ROW_DEV_NOTUNE("cu_gemm_mxfp4a8", "gemm_nt_q", "gemm",
                    "CUDA OCP MXFP4 E2M1 + UE8M0 GEMM (group 32, optional ParoQuant parts)",
-                   "dtype=mxfp4a8, group=32, K%32==0", "fp8/bf16 a, fp4 b, u8 b_scale -> bf16 y",
+                   "dtype=mxfp4a8, group=32, K%32==0", "fp8/bf16 a, fp4 b, u8/e8m0 b_scale -> bf16 y",
                    CU_PRIO, cGemmMxfp4a8, cu_rad_gemm_mxfp4a8),
+    ROW_DEV_NOTUNE("cu_gemm_nvfp4a8", "gemm_nt_q", "gemm",
+                   "CUDA NVFP4 E2M1 + F32 block-16 GEMM (optional ParoQuant parts)",
+                   "dtype=nvfp4a8, group=16/128, K%16==0", "fp8/bf16 a, fp4 b, f32 b_scale -> bf16 y",
+                   CU_PRIO, cGemmNvfp4a8, cu_rad_gemm_nvfp4a8),
     ROW_DEV_NOTUNE("cu_gemm_w4a16_asym", "gemm_nt_q", "gemm",
                    "CUDA 4-bit asymmetric GEMM (w4a16_asym: AWQ/GPTQ/CT-INT4, group 128)",
                    "dtype=w4a16_asym, group=128, K%128==0",
@@ -877,11 +884,11 @@ extern "C" const RadKernelInfo* rad_kernel_at(int i) {
 
 extern "C" int rad_plugin_open(void) {
     int n = 0;
-    if (cudaGetDeviceCount(&n) != cudaSuccess) {
+    if (cudaGetDeviceCount(&n) != cudaSuccess || n <= 0) {
         (void)cudaGetLastError();
         return RAD_E_UNSUPPORTED;
     }
-    return n > 0 ? RAD_OK : RAD_E_UNSUPPORTED;
+    return cu_probe_device_image() ? RAD_OK : RAD_E_UNSUPPORTED;
 }
 
 extern "C" void rad_plugin_close(void) {

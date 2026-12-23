@@ -544,7 +544,10 @@ std::mutex                         g_stream_meta_mu;
 cudaStream_t                       g_primary_stream[kMaxCudaDevices] = {};
 cudaStream_t                       g_dma_stream[kMaxCudaDevices]     = {};
 uint64_t*                          g_link_gate[kMaxCudaDevices]      = {};
+uint64_t*                          g_link_gate_host[kMaxCudaDevices] = {};
+bool                               g_link_held[kMaxCudaDevices]      = {};
 std::unordered_map<RadStream, int> g_stream_dev;
+std::unordered_map<RadStream, int> g_stream_link_hold;
 
 int stream_device(RadStream s) {
     std::lock_guard<std::mutex> lk(g_stream_meta_mu);
@@ -578,16 +581,17 @@ cudaStream_t dma_stream_for(int dev) {
     return st;
 }
 
-uint64_t* link_gate_for(int dev) {
+uint64_t* link_gate_for(int dev, bool host_ptr = false) {
     if (dev < 0 || dev >= kMaxCudaDevices) return nullptr;
     std::lock_guard<std::mutex> lk(g_stream_meta_mu);
-    if (g_link_gate[dev]) return g_link_gate[dev];
+    if (g_link_gate[dev]) return host_ptr ? g_link_gate_host[dev] : g_link_gate[dev];
     void* mem = nullptr;
     if (cudaHostAlloc(&mem, 64, cudaHostAllocPortable | cudaHostAllocMapped) != cudaSuccess || !mem) {
         (void)cudaGetLastError();
         return nullptr;
     }
     *reinterpret_cast<uint64_t*>(mem) = 0ull;
+    g_link_gate_host[dev] = reinterpret_cast<uint64_t*>(mem);
     void* dptr = nullptr;
     if (cudaHostGetDevicePointer(&dptr, mem, 0) == cudaSuccess && dptr) {
         g_link_gate[dev] = reinterpret_cast<uint64_t*>(dptr);
@@ -595,7 +599,7 @@ uint64_t* link_gate_for(int dev) {
         (void)cudaGetLastError();
         g_link_gate[dev] = reinterpret_cast<uint64_t*>(mem);
     }
-    return g_link_gate[dev];
+    return host_ptr ? g_link_gate_host[dev] : g_link_gate[dev];
 }
 
 int c_stream_create(RadStream* out, int high_priority) {
@@ -632,13 +636,20 @@ void c_stream_destroy(RadStream s) {
     }
     {
         std::lock_guard<std::mutex> lk(g_stream_meta_mu);
+        int dev = -1;
         auto it = g_stream_dev.find(s);
         if (it != g_stream_dev.end()) {
-            const int dev = it->second;
+            dev = it->second;
             if (dev >= 0 && dev < kMaxCudaDevices &&
                 g_primary_stream[dev] == reinterpret_cast<cudaStream_t>(s))
                 g_primary_stream[dev] = nullptr;
             g_stream_dev.erase(it);
+        }
+        auto hit = g_stream_link_hold.find(s);
+        if (hit != g_stream_link_hold.end()) {
+            if (hit->second == 1 && dev >= 0 && dev < kMaxCudaDevices)
+                g_link_held[dev] = false;
+            g_stream_link_hold.erase(hit);
         }
     }
     CUDA_NOTE(cudaStreamDestroy(reinterpret_cast<cudaStream_t>(s)));
@@ -659,22 +670,55 @@ int c_stream_sync(RadStream s) {
     return RAD_OK;
 }
 
+/* Event-guarded pinned gate-word pool: avoids leaking an OS pinned page per c_stream_gate() call
+ * while guaranteeing the prior rad_cuda_gate_wait spin kernel has exited before reusing a word. */
+struct RetiredGateWord {
+    void*       mem = nullptr;
+    cudaEvent_t ev  = nullptr;
+};
+static std::mutex                   g_gate_pool_mu;
+static std::vector<RetiredGateWord> g_gate_pool;
+
 int c_stream_gate(RadStream s, void** gate) {
     RAD_TRY(check_stream(s, "rad_stream_gate"));
     if (!gate) return RAD_E_INVAL;
     *gate = nullptr;
     void* mem = nullptr;
-    CUDA_TRY(cudaHostAlloc(&mem, 64, cudaHostAllocPortable | cudaHostAllocMapped));
+    {
+        std::lock_guard<std::mutex> lk(g_gate_pool_mu);
+        for (size_t i = 0; i < g_gate_pool.size(); ++i) {
+            cudaEvent_t ev = g_gate_pool[i].ev;
+            if (!ev) continue;
+            cudaError_t q = cudaEventQuery(ev);
+            if (q == cudaSuccess) {
+                mem = g_gate_pool[i].mem;
+                (void)cudaEventDestroy(ev);
+                g_gate_pool.erase(g_gate_pool.begin() + (ptrdiff_t)i);
+                break;
+            }
+            if (q != cudaErrorNotReady) (void)cudaGetLastError();
+        }
+    }
+    if (!mem) {
+        CUDA_TRY(cudaHostAlloc(&mem, 64, cudaHostAllocPortable | cudaHostAllocMapped));
+    }
     auto* flag = reinterpret_cast<volatile uint32_t*>(mem);
-    *flag = 0u;
-    if (rad_cuda_gate_wait(flag, (void*)s) != 0) {
+    __atomic_store_n(const_cast<uint32_t*>(flag), 0u, __ATOMIC_RELEASE);
+    void* dptr = nullptr;
+    volatile uint32_t* dflag = flag;
+    if (cudaHostGetDevicePointer(&dptr, mem, 0) == cudaSuccess && dptr) {
+        dflag = reinterpret_cast<volatile uint32_t*>(dptr);
+    } else {
+        (void)cudaGetLastError();
+    }
+    if (rad_cuda_gate_wait(dflag, (void*)s) != 0) {
         cudaError_t e = cudaGetLastError();
         (void)cudaFreeHost(mem);
         return cuda_fail(e, "rad_cuda_gate_wait");
     }
     auto* g = new (std::nothrow) CudaGate{ flag, s };
     if (!g) {
-        *flag = 1u;
+        __atomic_store_n(const_cast<uint32_t*>(flag), 1u, __ATOMIC_RELEASE);
         (void)cudaStreamSynchronize(reinterpret_cast<cudaStream_t>(s));
         (void)cudaFreeHost(mem);
         return RAD_E_NOMEM;
@@ -698,14 +742,20 @@ int c_gate_open(void* gate) {
         }
     }
     __atomic_store_n(const_cast<uint32_t*>(g->flag), 1u, __ATOMIC_RELEASE);
-    /* Wait briefly for the spin kernel to observe the release or let the pinned word drain via a
-     * lightweight host callback; synchronize would stall queued work behind the gate, so keep a
-     * small deferred-free ring to recycle gate words safely once unused. */
-    static std::mutex g_free_mu;
-    static std::vector<void*> g_retired;
+    cudaEvent_t done_ev = nullptr;
+    if (cudaEventCreateWithFlags(&done_ev, cudaEventDisableTiming) == cudaSuccess) {
+        if (cudaEventRecord(done_ev, reinterpret_cast<cudaStream_t>(g->stream)) != cudaSuccess) {
+            (void)cudaGetLastError();
+            (void)cudaEventDestroy(done_ev);
+            done_ev = nullptr;
+        }
+    } else {
+        (void)cudaGetLastError();
+        done_ev = nullptr;
+    }
     {
-        std::lock_guard<std::mutex> lk(g_free_mu);
-        g_retired.push_back(const_cast<uint32_t*>(g->flag));
+        std::lock_guard<std::mutex> lk(g_gate_pool_mu);
+        g_gate_pool.push_back(RetiredGateWord{ const_cast<uint32_t*>(g->flag), done_ev });
     }
     delete g;
     return RAD_OK;
@@ -943,19 +993,55 @@ int c_memcpy_list_event(const RadCopySeg* segs, int n, unsigned flags, const Rad
 int c_link_hold(RadStream s, int on) {
     RAD_TRY(check_stream(s, "rad_link_hold"));
     if (on < 0 || on > 2) return RAD_E_INVAL;
-    if (on == 2) return RAD_OK; /* already early-released by the collective kernel */
+    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(reinterpret_cast<cudaStream_t>(s), &cap_st) == cudaSuccess &&
+        cap_st != cudaStreamCaptureStatusNone) {
+        return RAD_OK;
+    }
     const int dev = stream_device(s);
+    if (dev < 0 || dev >= kMaxCudaDevices) return RAD_E_INVAL;
     uint64_t* gate = link_gate_for(dev);
     if (!gate) return RAD_E_NOMEM;
-    const int64_t delta = (on == 1) ? 1ll : -1ll;
-    if (rad_cuda_link_gate_add(gate, delta, (void*)s) != 0)
-        return cuda_fail(cudaGetLastError(), "rad_cuda_link_gate_add");
+    std::lock_guard<std::mutex> lk(g_stream_meta_mu);
+    int& shold = g_stream_link_hold[s];
+    if (on == 1) {
+        if (shold != 0) {
+            device_set_error("rad_link_hold: card %d's link is already held by this stream", dev);
+            return RAD_E_STATE;
+        }
+        /* The card's gate is a single parity word (odd while held) that collectives may also
+         * decrement. If another stream already owns the gate, piggyback without touching the
+         * parity word and return > 0 so the caller skips passing link_gate to the launch. */
+        if (g_link_held[dev]) {
+            shold = 2;
+            return 1;
+        }
+        if (rad_cuda_link_gate_add(gate, 1ll, (void*)s) != 0)
+            return cuda_fail(cudaGetLastError(), "rad_cuda_link_gate_add");
+        g_link_held[dev] = true;
+        shold = 1;
+        return RAD_OK;
+    }
+    if (shold == 0) {
+        device_set_error("rad_link_hold: card %d's link is not held", dev);
+        return RAD_E_STATE;
+    }
+    if (shold == 2) {
+        shold = 0;
+        return RAD_OK;
+    }
+    if (on != 2) {
+        if (rad_cuda_link_gate_add(gate, -1ll, (void*)s) != 0)
+            return cuda_fail(cudaGetLastError(), "rad_cuda_link_gate_add");
+    }
+    shold = 0;
+    g_link_held[dev] = false;
     return RAD_OK;
 }
 
 void* c_link_gate(RadStream s) {
     if (!s) return nullptr;
-    return link_gate_for(stream_device(s));
+    return link_gate_for(stream_device(s), /*host_ptr=*/true);
 }
 
 int c_dma_lane(int device, char* out, int cap) {

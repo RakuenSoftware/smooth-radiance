@@ -417,57 +417,96 @@ __global__ __launch_bounds__(128) void moe_gemm_bf16_kernel(
     const int wr   = lane / kKL;
     const int kl   = lane & (kKL - 1);
 
-    const int row = (int)blockIdx.y;
-    const int n   = (int)blockIdx.x * 16 + wave * 4 + wr;
-    if (row >= T || n >= N) return;
+    const int n = (int)blockIdx.x * 16 + wave * 4 + wr;
+    pdl_wait();
+    if (n >= N) {
+        pdl_launch_dependents();
+        return;
+    }
 
     const int row_lo = expert_off[0];
     const int row_hi = expert_off[n_expert];
-    if (row < row_lo) return;
 
-    const int flat = sorted_tok[row];
-    if (flat < 0 || row >= row_hi) {
-        if (kl == 0) Y[(int64_t)row * y_ld + n] = 0;
-        return;
+    for (int row = (int)blockIdx.y; row < T; row += (int)gridDim.y) {
+        if (row < row_lo) continue;
+
+        const int flat = sorted_tok[row];
+        if (flat < 0 || row >= row_hi) {
+            if (kl == 0) Y[(int64_t)row * y_ld + n] = 0;
+            continue;
+        }
+
+        /* Binary search expert_off[0..n_expert] to find expert e owning `row`. */
+        int lo = 0, hi = n_expert;
+        while (lo + 1 < hi) {
+            const int mid = (lo + hi) >> 1;
+            if (expert_off[mid] <= row) lo = mid;
+            else                        hi = mid;
+        }
+        const int e = lo;
+        const int tok = sorted_a ? row : (flat / top_k);
+        if (tok < 0 || tok >= AR) {
+            if (kl == 0) Y[(int64_t)row * y_ld + n] = 0;
+            continue;
+        }
+
+        const uint16_t* a_row = A + (int64_t)tok * a_ld;
+        const uint16_t* w_row = W + (int64_t)e * w_es + (int64_t)n * w_rs;
+        const bool vec8 = (((uintptr_t)a_row | (uintptr_t)w_row) & 15u) == 0u;
+
+        float sum = 0.0f;
+        int k = 0;
+        if (vec8 && K >= kKL * 8) {
+            for (k = kl * 8; k + 7 < K; k += kKL * 8) {
+                const uint4 av = *reinterpret_cast<const uint4*>(a_row + k);
+                const uint4 wv = ld_cs_u4(w_row + k);
+                const uint32_t au[4] = { av.x, av.y, av.z, av.w };
+                const uint32_t wu[4] = { wv.x, wv.y, wv.z, wv.w };
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    sum = fmaf(bf16_to_f32((uint16_t)(au[i] & 0xFFFFu)), bf16_to_f32((uint16_t)(wu[i] & 0xFFFFu)), sum);
+                    sum = fmaf(bf16_to_f32((uint16_t)(au[i] >> 16)),     bf16_to_f32((uint16_t)(wu[i] >> 16)),     sum);
+                }
+            }
+            const int rem_base = (K / (kKL * 8)) * (kKL * 8);
+            for (int kk = rem_base + kl; kk < K; kk += kKL)
+                sum = fmaf(bf16_to_f32(a_row[kk]), bf16_to_f32(w_row[kk]), sum);
+        } else {
+            for (k = kl * 4; k + 3 < K; k += kKL * 4) {
+                sum += bf16_to_f32(a_row[k + 0]) * bf16_to_f32(w_row[k + 0]);
+                sum += bf16_to_f32(a_row[k + 1]) * bf16_to_f32(w_row[k + 1]);
+                sum += bf16_to_f32(a_row[k + 2]) * bf16_to_f32(w_row[k + 2]);
+                sum += bf16_to_f32(a_row[k + 3]) * bf16_to_f32(w_row[k + 3]);
+            }
+            const int rem_base = (K / (kKL * 4)) * (kKL * 4);
+            for (int kk = rem_base + kl; kk < K; kk += kKL)
+                sum += bf16_to_f32(a_row[kk]) * bf16_to_f32(w_row[kk]);
+        }
+
+        sum = xor_sum<kKL>(sum);
+        if (kl == 0) Y[(int64_t)row * y_ld + n] = f32_to_bf16(sum);
     }
+    pdl_launch_dependents();
+}
 
-    /* Binary search expert_off[0..n_expert] to find expert e owning `row`. */
-    int lo = 0, hi = n_expert;
-    while (lo + 1 < hi) {
-        const int mid = (lo + hi) >> 1;
-        if (expert_off[mid] <= row) lo = mid;
-        else                        hi = mid;
-    }
-    const int e = lo;
-    const int tok = sorted_a ? row : (flat / top_k);
-    if (tok < 0 || tok >= AR) {
-        if (kl == 0) Y[(int64_t)row * y_ld + n] = 0;
-        return;
-    }
-
-    const uint16_t* a_row = A + (int64_t)tok * a_ld;
-    const uint16_t* w_row = W + (int64_t)e * w_es + (int64_t)n * w_rs;
-
-    float sum = 0.0f;
-    int k = kl * 4;
-    for (; k + 3 < K; k += kKL * 4) {
-        sum += bf16_to_f32(a_row[k + 0]) * bf16_to_f32(w_row[k + 0]);
-        sum += bf16_to_f32(a_row[k + 1]) * bf16_to_f32(w_row[k + 1]);
-        sum += bf16_to_f32(a_row[k + 2]) * bf16_to_f32(w_row[k + 2]);
-        sum += bf16_to_f32(a_row[k + 3]) * bf16_to_f32(w_row[k + 3]);
-    }
-    for (int kk = k; kk < K; ++kk) sum += bf16_to_f32(a_row[kk]) * bf16_to_f32(w_row[kk]);
-
-    sum = xor_sum<kKL>(sum);
-    if (kl == 0) Y[(int64_t)row * y_ld + n] = f32_to_bf16(sum);
+__device__ __forceinline__ void moe_e4m3x2_to_f32(uint16_t p, float& f0, float& f1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    uint32_t h2;
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2) : "h"(p));
+    f0 = f16_to_f32((uint16_t)(h2 & 0xFFFFu));
+    f1 = f16_to_f32((uint16_t)(h2 >> 16));
+#else
+    f0 = e4m3_to_f32(p & 0xFFu);
+    f1 = e4m3_to_f32(p >> 8);
+#endif
 }
 
 /* ================================================================== moe_gemm_q (i8a8h / fp8a8 / mxfp4a8) */
-template <int MODE> /* 0 = i8a8h, 1 = fp8a8, 2 = mxfp4a8 */
+template <int MODE> /* 0 = i8a8h, 1 = fp8a8/mxfp8a8, 2 = mxfp4a8 */
 __global__ __launch_bounds__(128) void moe_gemm_q_kernel(
     const void* __restrict__ A, uint32_t a_dt, const float* __restrict__ AS, int a_grp,
-    const void* __restrict__ W0, const void* __restrict__ WS0, uint32_t ws0_dt,
-    const void* __restrict__ W1, const void* __restrict__ WS1, uint32_t ws1_dt,
+    const void* __restrict__ W0, const void* __restrict__ WS0, uint32_t ws0_dt, int ws0_rblk,
+    const void* __restrict__ W1, const void* __restrict__ WS1, uint32_t ws1_dt, int ws1_rblk,
     const int32_t* __restrict__ sorted_tok, const int32_t* __restrict__ expert_off,
     uint16_t* __restrict__ Y, int T, int AR, int N, int N0, int N1, int K0, int K1,
     int parts, int w_grp, int n_expert, int top_k, int sorted_a,
@@ -480,133 +519,190 @@ __global__ __launch_bounds__(128) void moe_gemm_q_kernel(
     const int wr   = lane / kKL;
     const int kl   = lane & (kKL - 1);
 
-    const int row = (int)blockIdx.y;
     const int col = (int)blockIdx.x * 16 + wave * 4 + wr;
-    if (row >= T || col >= N) return;
+    pdl_wait();
+    if (col >= N) {
+        pdl_launch_dependents();
+        return;
+    }
 
     const int row_lo = expert_off[0];
     const int row_hi = expert_off[n_expert];
-    if (row < row_lo) return;
 
-    const int flat = sorted_tok[row];
-    if (flat < 0 || row >= row_hi) {
-        if (kl == 0) Y[(int64_t)row * y_ld + col] = 0;
-        return;
-    }
+    for (int row = (int)blockIdx.y; row < T; row += (int)gridDim.y) {
+        if (row < row_lo) continue;
 
-    int lo = 0, hi = n_expert;
-    while (lo + 1 < hi) {
-        const int mid = (lo + hi) >> 1;
-        if (expert_off[mid] <= row) lo = mid;
-        else                        hi = mid;
-    }
-    const int e = lo;
-    const int tok = sorted_a ? row : (flat / top_k);
-    if (tok < 0 || tok >= AR) {
-        if (kl == 0) Y[(int64_t)row * y_ld + col] = 0;
-        return;
-    }
+        const int flat = sorted_tok[row];
+        if (flat < 0 || row >= row_hi) {
+            if (kl == 0) Y[(int64_t)row * y_ld + col] = 0;
+            continue;
+        }
 
-    const int odd = e & 1;
-    const int ix  = e >> 1;
-    const int ne  = odd ? N1 : N0;
-    const int ke  = odd ? K1 : K0;
-    const int fy  = N / parts;
-    const int fc  = ne / parts;
-    const int pp  = col / fy;
-    const int jj  = col - pp * fy;
-    if (jj >= fc) {
-        if (kl == 0) Y[(int64_t)row * y_ld + col] = 0;
-        return;
-    }
-    const int wr_idx = pp * fc + jj;
+        int lo = 0, hi = n_expert;
+        while (lo + 1 < hi) {
+            const int mid = (lo + hi) >> 1;
+            if (expert_off[mid] <= row) lo = mid;
+            else                        hi = mid;
+        }
+        const int e = lo;
+        const int tok = sorted_a ? row : (flat / top_k);
+        if (tok < 0 || tok >= AR) {
+            if (kl == 0) Y[(int64_t)row * y_ld + col] = 0;
+            continue;
+        }
 
-    const void* W  = odd ? W1  : W0;
-    const void* WS = odd ? WS1 : WS0;
-    const uint32_t ws_dt = odd ? ws1_dt : ws0_dt;
-    const int64_t w_es  = odd ? w1_es  : w0_es;
-    const int64_t w_rs  = odd ? w1_rs  : w0_rs;
-    const int64_t ws_es = odd ? ws1_es : ws0_es;
-    const int64_t ws_rs = odd ? ws1_rs : ws0_rs;
+        const int odd = e & 1;
+        const int ix  = e >> 1;
+        const int ne  = odd ? N1 : N0;
+        const int ke  = odd ? K1 : K0;
+        const int fy  = N / parts;
+        const int fc  = ne / parts;
+        const int pp  = col / fy;
+        const int jj  = col - pp * fy;
+        if (jj >= fc) {
+            if (kl == 0) Y[(int64_t)row * y_ld + col] = 0;
+            continue;
+        }
+        const int wr_idx = pp * fc + jj;
 
-    const int ngrp = ke / w_grp;
-    float acc = 0.0f;
+        const void* W  = odd ? W1  : W0;
+        const void* WS = odd ? WS1 : WS0;
+        const uint32_t ws_dt = odd ? ws1_dt : ws0_dt;
+        const int      wrb   = odd ? (ws1_rblk > 0 ? ws1_rblk : 1) : (ws0_rblk > 0 ? ws0_rblk : 1);
+        const int ws_row     = wr_idx / wrb;
+        const int64_t w_es  = odd ? w1_es  : w0_es;
+        const int64_t w_rs  = odd ? w1_rs  : w0_rs;
+        const int64_t ws_es = odd ? ws1_es : ws0_es;
+        const int64_t ws_rs = odd ? ws1_rs : ws0_rs;
 
-    auto ld_ws = [&](int g) -> float {
-        if (!WS) return 1.0f;
-        const int64_t idx = (int64_t)ix * ws_es + (int64_t)wr_idx * ws_rs + g;
-        if (ws_dt == RAD_F32)  return reinterpret_cast<const float*>(WS)[idx];
-        if (ws_dt == RAD_BF16) return bf16_to_f32(reinterpret_cast<const uint16_t*>(WS)[idx]);
-        if (ws_dt == RAD_F16)  return f16_to_f32(reinterpret_cast<const uint16_t*>(WS)[idx]);
-        if (ws_dt == RAD_U8 || ws_dt == RAD_E8M0) return ue8m0_to_f32(reinterpret_cast<const uint8_t*>(WS)[idx]);
-        return 1.0f;
-    };
+        const int ngrp = ke / w_grp;
+        float acc = 0.0f;
 
-    for (int g = 0; g < ngrp; ++g) {
-        const int k0 = g * w_grp;
-        if constexpr (MODE == 0) {
-            /* i8a8h: __dp4a int32 sub-sum */
-            const int8_t* a_row = reinterpret_cast<const int8_t*>(A) + (int64_t)tok * a_ld + k0;
-            const int8_t* w_row = reinterpret_cast<const int8_t*>(W) + (int64_t)ix * w_es + (int64_t)wr_idx * w_rs + k0;
-            int32_t sub = 0;
-            for (int k = kl * 4; k < w_grp; k += kKL * 4) {
-                int av = (int)(uint8_t)a_row[k] | ((int)(uint8_t)a_row[k + 1] << 8) |
-                         ((int)(uint8_t)a_row[k + 2] << 16) | ((int)(uint8_t)a_row[k + 3] << 24);
-                int wv = (int)(uint8_t)w_row[k] | ((int)(uint8_t)w_row[k + 1] << 8) |
-                         ((int)(uint8_t)w_row[k + 2] << 16) | ((int)(uint8_t)w_row[k + 3] << 24);
-                sub = dp4a(av, wv, sub);
-            }
-            sub = xor_sum_i32<kKL>(sub);
-            if (kl == 0) {
-                const float sa = AS ? AS[(int64_t)tok * as_ld + k0 / a_grp] : 1.0f;
-                const float sb = ld_ws(g);
-                acc += ((float)sub * sa) * sb;
-            }
-        } else if constexpr (MODE == 1) {
-            /* fp8a8 */
-            const uint8_t* a_row = reinterpret_cast<const uint8_t*>(A) + (int64_t)tok * a_ld + k0;
-            const uint8_t* w_row = reinterpret_cast<const uint8_t*>(W) + (int64_t)ix * w_es + (int64_t)wr_idx * w_rs + k0;
-            float sub = 0.0f;
-            for (int k = kl * 4; k < w_grp; k += kKL * 4) {
-                sub += e4m3_to_f32(a_row[k + 0]) * e4m3_to_f32(w_row[k + 0]) +
-                       e4m3_to_f32(a_row[k + 1]) * e4m3_to_f32(w_row[k + 1]) +
-                       e4m3_to_f32(a_row[k + 2]) * e4m3_to_f32(w_row[k + 2]) +
-                       e4m3_to_f32(a_row[k + 3]) * e4m3_to_f32(w_row[k + 3]);
-            }
-            sub = xor_sum<kKL>(sub);
-            if (kl == 0) {
-                const float sa = AS ? AS[(int64_t)tok * as_ld + k0 / a_grp] : 1.0f;
-                const float sb = ld_ws(g);
-                acc += (sub * sa) * sb;
-            }
-        } else {
-            /* mxfp4a8: w_grp == 32, packed nibbles */
-            const uint8_t* w_row = reinterpret_cast<const uint8_t*>(W) + (int64_t)ix * w_es + (int64_t)wr_idx * w_rs;
-            const int k = k0 + kl * 4;
-            const uint8_t p0 = w_row[k >> 1];
-            const uint8_t p1 = w_row[(k >> 1) + 1];
-            float b0 = e2m1_to_f32(p0 & 0xfu), b1 = e2m1_to_f32(p0 >> 4);
-            float b2 = e2m1_to_f32(p1 & 0xfu), b3 = e2m1_to_f32(p1 >> 4);
-            float a0, a1, a2, a3;
-            if (a_dt == RAD_F8E4M3) {
-                const uint8_t* ap = reinterpret_cast<const uint8_t*>(A) + (int64_t)tok * a_ld + k;
-                a0 = e4m3_to_f32(ap[0]); a1 = e4m3_to_f32(ap[1]);
-                a2 = e4m3_to_f32(ap[2]); a3 = e4m3_to_f32(ap[3]);
+        auto ld_ws = [&](int g) -> float {
+            if (!WS) return 1.0f;
+            const int64_t idx = (int64_t)ix * ws_es + (int64_t)ws_row * ws_rs + g;
+            if (ws_dt == RAD_F32)  return reinterpret_cast<const float*>(WS)[idx];
+            if (ws_dt == RAD_BF16) return bf16_to_f32(reinterpret_cast<const uint16_t*>(WS)[idx]);
+            if (ws_dt == RAD_F16)  return f16_to_f32(reinterpret_cast<const uint16_t*>(WS)[idx]);
+            if (ws_dt == RAD_U8 || ws_dt == RAD_E8M0) return ue8m0_to_f32(reinterpret_cast<const uint8_t*>(WS)[idx]);
+            return 1.0f;
+        };
+
+        for (int g = 0; g < ngrp; ++g) {
+            const int k0 = g * w_grp;
+            if constexpr (MODE == 0) {
+                /* i8a8h: vectorized 16B __dp4a when aligned, safe scalar fallback otherwise. */
+                const int8_t* a_row = reinterpret_cast<const int8_t*>(A) + (int64_t)tok * a_ld + k0;
+                const int8_t* w_row = reinterpret_cast<const int8_t*>(W) + (int64_t)ix * w_es + (int64_t)wr_idx * w_rs + k0;
+                int32_t sub = 0;
+                if ((w_grp & 127) == 0 && (((uintptr_t)a_row | (uintptr_t)w_row) & 15u) == 0u) {
+                    for (int k = kl * 16; k < w_grp; k += kKL * 16) {
+                        const uint4 av = *reinterpret_cast<const uint4*>(a_row + k);
+                        const uint4 wv = ld_cs_u4(w_row + k);
+                        sub = dp4a((int)av.x, (int)wv.x, sub);
+                        sub = dp4a((int)av.y, (int)wv.y, sub);
+                        sub = dp4a((int)av.z, (int)wv.z, sub);
+                        sub = dp4a((int)av.w, (int)wv.w, sub);
+                    }
+                } else {
+                    for (int k = kl * 4; k < w_grp; k += kKL * 4) {
+                        int av = (int)(uint8_t)a_row[k] | ((int)(uint8_t)a_row[k + 1] << 8) |
+                                 ((int)(uint8_t)a_row[k + 2] << 16) | ((int)(uint8_t)a_row[k + 3] << 24);
+                        int wv = (int)(uint8_t)w_row[k] | ((int)(uint8_t)w_row[k + 1] << 8) |
+                                 ((int)(uint8_t)w_row[k + 2] << 16) | ((int)(uint8_t)w_row[k + 3] << 24);
+                        sub = dp4a(av, wv, sub);
+                    }
+                }
+                sub = xor_sum_i32<kKL>(sub);
+                if (kl == 0) {
+                    const float sa = AS ? AS[(int64_t)tok * as_ld + k0 / a_grp] : 1.0f;
+                    const float sb = ld_ws(g);
+                    acc += ((float)sub * sa) * sb;
+                }
+            } else if constexpr (MODE == 1) {
+                /* fp8a8 / mxfp8a8: vectorized 16B/4B streaming loads + HW cvt.rn.f16x2.e4m3x2. */
+                const uint8_t* a_row = reinterpret_cast<const uint8_t*>(A) + (int64_t)tok * a_ld + k0;
+                const uint8_t* w_row = reinterpret_cast<const uint8_t*>(W) + (int64_t)ix * w_es + (int64_t)wr_idx * w_rs + k0;
+                float sub = 0.0f;
+                if ((w_grp & 127) == 0 && (((uintptr_t)a_row | (uintptr_t)w_row) & 15u) == 0u) {
+                    for (int k = kl * 16; k < w_grp; k += kKL * 16) {
+                        const uint4 av = *reinterpret_cast<const uint4*>(a_row + k);
+                        const uint4 wv = ld_cs_u4(w_row + k);
+                        const uint32_t au[4] = { av.x, av.y, av.z, av.w };
+                        const uint32_t wu[4] = { wv.x, wv.y, wv.z, wv.w };
+#pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+                            float a0, a1, a2, a3, w0v, w1v, w2v, w3v;
+                            moe_e4m3x2_to_f32((uint16_t)(au[i] & 0xFFFFu), a0, a1);
+                            moe_e4m3x2_to_f32((uint16_t)(wu[i] & 0xFFFFu), w0v, w1v);
+                            moe_e4m3x2_to_f32((uint16_t)(au[i] >> 16),     a2, a3);
+                            moe_e4m3x2_to_f32((uint16_t)(wu[i] >> 16),     w2v, w3v);
+                            sub = fmaf(a0, w0v, sub); sub = fmaf(a1, w1v, sub);
+                            sub = fmaf(a2, w2v, sub); sub = fmaf(a3, w3v, sub);
+                        }
+                    }
+                } else if ((((uintptr_t)a_row | (uintptr_t)w_row) & 3u) == 0u) {
+                    for (int k = kl * 4; k < w_grp; k += kKL * 4) {
+                        const uint32_t au = *reinterpret_cast<const uint32_t*>(a_row + k);
+                        const uint32_t wu = ld_cs_u32(w_row + k);
+                        float a0, a1, a2, a3, w0v, w1v, w2v, w3v;
+                        moe_e4m3x2_to_f32((uint16_t)(au & 0xFFFFu), a0, a1);
+                        moe_e4m3x2_to_f32((uint16_t)(wu & 0xFFFFu), w0v, w1v);
+                        moe_e4m3x2_to_f32((uint16_t)(au >> 16),     a2, a3);
+                        moe_e4m3x2_to_f32((uint16_t)(wu >> 16),     w2v, w3v);
+                        sub = fmaf(a0, w0v, sub); sub = fmaf(a1, w1v, sub);
+                        sub = fmaf(a2, w2v, sub); sub = fmaf(a3, w3v, sub);
+                    }
+                } else {
+                    for (int k = kl * 4; k < w_grp; k += kKL * 4) {
+                        sub += e4m3_to_f32(a_row[k + 0]) * e4m3_to_f32(w_row[k + 0]) +
+                               e4m3_to_f32(a_row[k + 1]) * e4m3_to_f32(w_row[k + 1]) +
+                               e4m3_to_f32(a_row[k + 2]) * e4m3_to_f32(w_row[k + 2]) +
+                               e4m3_to_f32(a_row[k + 3]) * e4m3_to_f32(w_row[k + 3]);
+                    }
+                }
+                sub = xor_sum<kKL>(sub);
+                if (kl == 0) {
+                    const float sa = AS ? AS[(int64_t)tok * as_ld + k0 / a_grp] : 1.0f;
+                    const float sb = ld_ws(g);
+                    acc += (sub * sa) * sb;
+                }
             } else {
-                const uint16_t* ap = reinterpret_cast<const uint16_t*>(A) + (int64_t)tok * a_ld + k;
-                a0 = bf16_to_f32(ap[0]); a1 = bf16_to_f32(ap[1]);
-                a2 = bf16_to_f32(ap[2]); a3 = bf16_to_f32(ap[3]);
-            }
-            float sub = a0 * b0 + a1 * b1 + a2 * b2 + a3 * b3;
-            sub = xor_sum<kKL>(sub);
-            if (kl == 0) {
-                const float sa = AS ? AS[(int64_t)tok * as_ld + k0 / a_grp] : 1.0f;
-                const float sb = ld_ws(g);
-                acc += (sub * sa) * sb;
+                /* mxfp4a8: w_grp == 32, packed nibbles */
+                const uint8_t* w_row = reinterpret_cast<const uint8_t*>(W) + (int64_t)ix * w_es + (int64_t)wr_idx * w_rs;
+                const int k = k0 + kl * 4;
+                const uint8_t p0 = w_row[k >> 1];
+                const uint8_t p1 = w_row[(k >> 1) + 1];
+                float b0 = e2m1_to_f32(p0 & 0xfu), b1 = e2m1_to_f32(p0 >> 4);
+                float b2 = e2m1_to_f32(p1 & 0xfu), b3 = e2m1_to_f32(p1 >> 4);
+                float a0, a1, a2, a3;
+                if (a_dt == RAD_F8E4M3) {
+                    const uint8_t* ap = reinterpret_cast<const uint8_t*>(A) + (int64_t)tok * a_ld + k;
+                    if (((uintptr_t)ap & 3u) == 0u) {
+                        const uint32_t au = *reinterpret_cast<const uint32_t*>(ap);
+                        moe_e4m3x2_to_f32((uint16_t)(au & 0xFFFFu), a0, a1);
+                        moe_e4m3x2_to_f32((uint16_t)(au >> 16),     a2, a3);
+                    } else {
+                        a0 = e4m3_to_f32(ap[0]); a1 = e4m3_to_f32(ap[1]);
+                        a2 = e4m3_to_f32(ap[2]); a3 = e4m3_to_f32(ap[3]);
+                    }
+                } else {
+                    const uint16_t* ap = reinterpret_cast<const uint16_t*>(A) + (int64_t)tok * a_ld + k;
+                    a0 = bf16_to_f32(ap[0]); a1 = bf16_to_f32(ap[1]);
+                    a2 = bf16_to_f32(ap[2]); a3 = bf16_to_f32(ap[3]);
+                }
+                float sub = a0 * b0 + a1 * b1 + a2 * b2 + a3 * b3;
+                sub = xor_sum<kKL>(sub);
+                if (kl == 0) {
+                    const float sa = AS ? AS[(int64_t)tok * as_ld + k0 / a_grp] : 1.0f;
+                    const float sb = ld_ws(g);
+                    acc += (sub * sa) * sb;
+                }
             }
         }
+        if (kl == 0) Y[(int64_t)row * y_ld + col] = f32_to_bf16(acc);
     }
-    if (kl == 0) Y[(int64_t)row * y_ld + col] = f32_to_bf16(acc);
+    pdl_launch_dependents();
 }
 
 /* ================================================================== router_gemm_topk_scatter
@@ -777,7 +873,7 @@ extern "C" int cu_rad_moe_gemm_bf16(const RadArgs* a, RadStream stream) {
     const int64_t K = cu_geti_or(a, "K", W->rank >= 3 ? W->shape[2] : 0);
     const int64_t n_expert = cu_geti_or(a, "n_expert", W->rank >= 3 ? W->shape[0] : 0);
     const int64_t top_k = cu_geti_or(a, "top_k", 1);
-    if (N <= 0 || K <= 0 || n_expert <= 0 || n_expert > 65536 || top_k <= 0) return RAD_E_SHAPE;
+    if (N <= 0 || K <= 0 || n_expert <= 0 || n_expert > 65535 || top_k <= 0) return RAD_E_SHAPE;
 
     const int64_t T = cu_numel(Y) / N;
     const int64_t M = T / top_k;
@@ -792,7 +888,8 @@ extern "C" int cu_rad_moe_gemm_bf16(const RadArgs* a, RadStream stream) {
     if (!cu_row_pitch(A, K, AR, &a_ld) || !cu_row_pitch(Y, N, T, &y_ld)) return RAD_E_STRIDE;
 
     cudaStream_t cs = (cudaStream_t)stream;
-    if (T > n_expert * 8 && device_cc() >= 80) {
+    if (T > n_expert * 4 && device_cc() >= 80 &&
+        kernel_ptx_ok((const void*)moe_gemm_bf16_tc_kernel, 80)) {
         const dim3 grid((unsigned)((N + 127) / 128), (unsigned)n_expert);
         moe_gemm_bf16_tc_kernel<<<grid, 256, 0, cs>>>(
             (const uint16_t*)A->data, (const uint16_t*)W->data,
@@ -804,12 +901,13 @@ extern "C" int cu_rad_moe_gemm_bf16(const RadArgs* a, RadStream stream) {
         return cudaGetLastError() == cudaSuccess ? RAD_OK : RAD_E_DEVICE;
     }
 
-    const dim3 grid((unsigned)((N + 15) / 16), (unsigned)T);
-    moe_gemm_bf16_kernel<<<grid, 128, 0, cs>>>(
-        (const uint16_t*)A->data, (const uint16_t*)W->data,
-        (const int32_t*)ST->data, (const int32_t*)OFF->data, (uint16_t*)Y->data,
-        (int)T, (int)AR, (int)N, (int)K, (int)n_expert, (int)top_k, sorted_a,
-        a_ld, W->stride[0], W->stride[1], y_ld);
+    const unsigned gy = (unsigned)(T < 65535 ? T : 65535);
+    const dim3 grid((unsigned)((N + 15) / 16), gy);
+    launch_pdl(moe_gemm_bf16_kernel, grid, dim3(128), 0, cs,
+               (const uint16_t*)A->data, (const uint16_t*)W->data,
+               (const int32_t*)ST->data, (const int32_t*)OFF->data, (uint16_t*)Y->data,
+               (int)T, (int)AR, (int)N, (int)K, (int)n_expert, (int)top_k, sorted_a,
+               a_ld, W->stride[0], W->stride[1], y_ld);
     return cudaGetLastError() == cudaSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 
@@ -841,13 +939,18 @@ static int launch_moe_gemm_q(const RadArgs* a, RadStream stream, int mode) {
     const int64_t top_k = cu_geti_or(a, "top_k", 1);
     int64_t w_grp = cu_geti_or(a, "group", mode == 2 ? 32 : 128);
     int64_t a_grp = cu_geti_or(a, "a_group", w_grp);
-    if (mode == 1 && WS0 && (WS0->dtype == RAD_E8M0 || WS0->dtype == RAD_U8)) {
-        const int64_t ws_cols = WS0->rank >= 3 ? WS0->shape[2] : 0;
-        if (ws_cols > 0 && K0 > 0 && (K0 % ws_cols) == 0) w_grp = K0 / ws_cols;
+    const bool ws0_u8 = WS0 && (WS0->dtype == RAD_E8M0 || WS0->dtype == RAD_U8);
+    const bool ws1_u8 = WS1 && (WS1->dtype == RAD_E8M0 || WS1->dtype == RAD_U8);
+    if (mode == 1 && (ws0_u8 || ws1_u8)) {
+        const RadTensor* ref_ws = ws0_u8 ? WS0 : WS1;
+        const int64_t ref_k = ws0_u8 ? K0 : K1;
+        const int64_t ws_cols = ref_ws->rank >= 3 ? ref_ws->shape[2] : 0;
+        if (ws_cols > 0 && ref_k > 0 && (ref_k % ws_cols) == 0) w_grp = ref_k / ws_cols;
         else w_grp = 32;
     }
-    if (N0 <= 0 || K0 <= 0 || N1 <= 0 || K1 <= 0 || parts <= 0 || n_expert <= 0 || top_k <= 0 ||
-        w_grp <= 0 || a_grp <= 0 || (K0 % w_grp) != 0 || (K1 % w_grp) != 0)
+    if (N0 <= 0 || K0 <= 0 || N1 <= 0 || K1 <= 0 || parts <= 0 || n_expert <= 0 ||
+        n_expert > 65535 || top_k <= 0 || w_grp <= 0 || a_grp <= 0 ||
+        (K0 % w_grp) != 0 || (K1 % w_grp) != 0)
         return RAD_E_SHAPE;
 
     const int64_t N = N0 > N1 ? N0 : N1;
@@ -882,20 +985,28 @@ static int launch_moe_gemm_q(const RadArgs* a, RadStream stream, int mode) {
         return RAD_E_STRIDE;
 
     int64_t ws0_es = 0, ws0_rs = 0, ws1_es = 0, ws1_rs = 0;
+    int ws0_rblk = 1, ws1_rblk = 1;
     if (WS0) {
         if (WS0->rank < 3 || WS0->stride[2] != 1) return RAD_E_STRIDE;
         ws0_es = WS0->stride[0]; ws0_rs = WS0->stride[1];
+        ws0_rblk = (int)grid_block(N0, WS0->shape[1]);
+        if (ws0_rblk < 1) ws0_rblk = 1;
     }
     if (WS1) {
         if (WS1->rank < 3 || WS1->stride[2] != 1) return RAD_E_STRIDE;
         ws1_es = WS1->stride[0]; ws1_rs = WS1->stride[1];
+        ws1_rblk = (int)grid_block(N1, WS1->shape[1]);
+        if (ws1_rblk < 1) ws1_rblk = 1;
     }
 
-    const dim3 grid((unsigned)((N + 15) / 16), (unsigned)T);
+    const unsigned gy = (unsigned)(T < 65535 ? T : 65535);
+    const dim3 grid((unsigned)((N + 15) / 16), gy);
     cudaStream_t cs = (cudaStream_t)stream;
 
     const int cc = device_cc();
-    if (mode == 0 && T > n_expert * 8 && cc >= 80 && (w_grp == 128 || w_grp == 256) &&
+    if (mode == 0 && T > n_expert * 4 && cc >= 80 &&
+        kernel_ptx_ok((const void*)moe_gemm_i8_tc_kernel, 80) &&
+        (w_grp == 128 || w_grp == 256) && ws0_rblk == 1 && ws1_rblk == 1 &&
         (K0 & 127) == 0 && (K1 & 127) == 0 && (a_grp >= w_grp) && (a_grp % w_grp) == 0 &&
         (((uintptr_t)A->data | (uintptr_t)W0->data | (uintptr_t)W1->data) & 15u) == 0u &&
         ((a_ld | w0_es | w0_rs | w1_es | w1_rs) & 15) == 0) {
@@ -912,19 +1023,34 @@ static int launch_moe_gemm_q(const RadArgs* a, RadStream stream, int mode) {
             (const int32_t*)OFF->data, (uint16_t*)Y->data, (int)T, (int)N, (int)n_expert, y_ld);
         return cudaGetLastError() == cudaSuccess ? RAD_OK : RAD_E_DEVICE;
     }
-#ifdef CU_HAVE_SM120A
-    if (mode == 1 && w_grp == 128 && (!WS0 || (WS0->dtype != RAD_E8M0 && WS0->dtype != RAD_U8)) && cc == 120 &&
+
+    const bool tc_moe_fp8_ok = (mode == 1) && (w_grp == 128) && !ws0_u8 && !ws1_u8;
+    const bool tc_moe_mxfp8_ok = (mode == 1) && (w_grp == 32) && ws0_rblk == 1 && ws1_rblk == 1 &&
+                                 (!WS0 || ws0_u8) && (!WS1 || ws1_u8) && (ws0_u8 || ws1_u8);
+#if defined(CU_HAVE_BW_TC) || defined(CU_HAVE_SM120A) || defined(CU_HAVE_SM121A)
+    if (tc_moe_fp8_ok && cu_bw_tc_supported(cc) &&
         cu_bw_launch_moe_gemm_fp8a8(
             cs, (const uint8_t*)A->data, AS ? (const float*)AS->data : nullptr, (int)a_grp,
-            (const uint8_t*)W0->data, WS0 ? WS0->data : nullptr, WS0 ? WS0->dtype : RAD_F32,
-            (const uint8_t*)W1->data, WS1 ? WS1->data : nullptr, WS1 ? WS1->dtype : RAD_F32,
+            (const uint8_t*)W0->data, WS0 ? WS0->data : nullptr, WS0 ? WS0->dtype : RAD_F32, ws0_rblk,
+            (const uint8_t*)W1->data, WS1 ? WS1->data : nullptr, WS1 ? WS1->dtype : RAD_F32, ws1_rblk,
             (const int32_t*)ST->data, (const int32_t*)OFF->data, (uint16_t*)Y->data,
             (int)T, (int)AR, (int)N, (int)N0, (int)N1, (int)K0, (int)K1,
             (int)parts, (int)n_expert, (int)top_k, sorted_a,
             a_ld, as_ld, w0_es, w0_rs, ws0_es, ws0_rs, w1_es, w1_rs, ws1_es, ws1_rs, y_ld)) {
         return cudaGetLastError() == cudaSuccess ? RAD_OK : RAD_E_DEVICE;
     }
-    if (mode == 2 && cc == 120 &&
+    if (tc_moe_mxfp8_ok && cu_bw_tc_supported(cc) &&
+        cu_bw_launch_moe_gemm_mxfp8a8(
+            cs, (const uint8_t*)A->data, AS ? (const float*)AS->data : nullptr, (int)a_grp,
+            (const uint8_t*)W0->data, WS0 ? (const uint8_t*)WS0->data : nullptr,
+            (const uint8_t*)W1->data, WS1 ? (const uint8_t*)WS1->data : nullptr,
+            (const int32_t*)ST->data, (const int32_t*)OFF->data, (uint16_t*)Y->data,
+            (int)T, (int)AR, (int)N, (int)N0, (int)N1, (int)K0, (int)K1,
+            (int)parts, (int)n_expert, (int)top_k, sorted_a,
+            a_ld, as_ld, w0_es, w0_rs, ws0_es, ws0_rs, w1_es, w1_rs, ws1_es, ws1_rs, y_ld)) {
+        return cudaGetLastError() == cudaSuccess ? RAD_OK : RAD_E_DEVICE;
+    }
+    if (mode == 2 && cu_bw_tc_supported(cc) &&
         cu_bw_launch_moe_gemm_mxfp4a8(
             cs, A->data, A->dtype, AS ? (const float*)AS->data : nullptr, (int)a_grp,
             (const uint8_t*)W0->data, WS0 ? (const uint8_t*)WS0->data : nullptr,
@@ -937,13 +1063,22 @@ static int launch_moe_gemm_q(const RadArgs* a, RadStream stream, int mode) {
     }
 #endif
 #ifdef CU_HAVE_SM89
-    const bool tc_moe_fp8_ok = (mode == 1) && (w_grp == 128) &&
-                               (!WS0 || (WS0->dtype != RAD_E8M0 && WS0->dtype != RAD_U8));
     if (tc_moe_fp8_ok && cc >= 89 &&
         cu_ada_launch_moe_gemm_fp8a8(
             cs, (const uint8_t*)A->data, AS ? (const float*)AS->data : nullptr, (int)a_grp,
-            (const uint8_t*)W0->data, WS0 ? WS0->data : nullptr, WS0 ? WS0->dtype : RAD_F32,
-            (const uint8_t*)W1->data, WS1 ? WS1->data : nullptr, WS1 ? WS1->dtype : RAD_F32,
+            (const uint8_t*)W0->data, WS0 ? WS0->data : nullptr, WS0 ? WS0->dtype : RAD_F32, ws0_rblk,
+            (const uint8_t*)W1->data, WS1 ? WS1->data : nullptr, WS1 ? WS1->dtype : RAD_F32, ws1_rblk,
+            (const int32_t*)ST->data, (const int32_t*)OFF->data, (uint16_t*)Y->data,
+            (int)T, (int)AR, (int)N, (int)N0, (int)N1, (int)K0, (int)K1,
+            (int)parts, (int)n_expert, (int)top_k, sorted_a,
+            a_ld, as_ld, w0_es, w0_rs, ws0_es, ws0_rs, w1_es, w1_rs, ws1_es, ws1_rs, y_ld)) {
+        return cudaGetLastError() == cudaSuccess ? RAD_OK : RAD_E_DEVICE;
+    }
+    if (tc_moe_mxfp8_ok && cc >= 89 &&
+        cu_ada_launch_moe_gemm_mxfp8a8(
+            cs, (const uint8_t*)A->data, AS ? (const float*)AS->data : nullptr, (int)a_grp,
+            (const uint8_t*)W0->data, WS0 ? (const uint8_t*)WS0->data : nullptr,
+            (const uint8_t*)W1->data, WS1 ? (const uint8_t*)WS1->data : nullptr,
             (const int32_t*)ST->data, (const int32_t*)OFF->data, (uint16_t*)Y->data,
             (int)T, (int)AR, (int)N, (int)N0, (int)N1, (int)K0, (int)K1,
             (int)parts, (int)n_expert, (int)top_k, sorted_a,
@@ -963,11 +1098,22 @@ static int launch_moe_gemm_q(const RadArgs* a, RadStream stream, int mode) {
     }
 #endif
 #ifdef CU_HAVE_SM80
-    if (mode == 1 && w_grp == 128 && (!WS0 || (WS0->dtype != RAD_E8M0 && WS0->dtype != RAD_U8)) && cc >= 80 &&
+    if (tc_moe_fp8_ok && cc >= 80 &&
         cu_amp_launch_moe_gemm_fp8a8(
             cs, (const uint8_t*)A->data, AS ? (const float*)AS->data : nullptr, (int)a_grp,
-            (const uint8_t*)W0->data, WS0 ? WS0->data : nullptr, WS0 ? WS0->dtype : RAD_F32,
-            (const uint8_t*)W1->data, WS1 ? WS1->data : nullptr, WS1 ? WS1->dtype : RAD_F32,
+            (const uint8_t*)W0->data, WS0 ? WS0->data : nullptr, WS0 ? WS0->dtype : RAD_F32, ws0_rblk,
+            (const uint8_t*)W1->data, WS1 ? WS1->data : nullptr, WS1 ? WS1->dtype : RAD_F32, ws1_rblk,
+            (const int32_t*)ST->data, (const int32_t*)OFF->data, (uint16_t*)Y->data,
+            (int)T, (int)AR, (int)N, (int)N0, (int)N1, (int)K0, (int)K1,
+            (int)parts, (int)n_expert, (int)top_k, sorted_a,
+            a_ld, as_ld, w0_es, w0_rs, ws0_es, ws0_rs, w1_es, w1_rs, ws1_es, ws1_rs, y_ld)) {
+        return cudaGetLastError() == cudaSuccess ? RAD_OK : RAD_E_DEVICE;
+    }
+    if (tc_moe_mxfp8_ok && cc >= 80 &&
+        cu_amp_launch_moe_gemm_mxfp8a8(
+            cs, (const uint8_t*)A->data, AS ? (const float*)AS->data : nullptr, (int)a_grp,
+            (const uint8_t*)W0->data, WS0 ? (const uint8_t*)WS0->data : nullptr,
+            (const uint8_t*)W1->data, WS1 ? (const uint8_t*)WS1->data : nullptr,
             (const int32_t*)ST->data, (const int32_t*)OFF->data, (uint16_t*)Y->data,
             (int)T, (int)AR, (int)N, (int)N0, (int)N1, (int)K0, (int)K1,
             (int)parts, (int)n_expert, (int)top_k, sorted_a,
@@ -987,14 +1133,14 @@ static int launch_moe_gemm_q(const RadArgs* a, RadStream stream, int mode) {
     }
 #endif
 #define CU_MQ(MD)                                                                                   \
-    moe_gemm_q_kernel<MD><<<grid, 128, 0, cs>>>(                                                    \
-        A->data, A->dtype, AS ? (const float*)AS->data : nullptr, (int)a_grp,                       \
-        W0->data, WS0 ? WS0->data : nullptr, WS0 ? WS0->dtype : RAD_F32,                            \
-        W1->data, WS1 ? WS1->data : nullptr, WS1 ? WS1->dtype : RAD_F32,                            \
-        (const int32_t*)ST->data, (const int32_t*)OFF->data, (uint16_t*)Y->data,                    \
-        (int)T, (int)AR, (int)N, (int)N0, (int)N1, (int)K0, (int)K1,                                \
-        (int)parts, (int)w_grp, (int)n_expert, (int)top_k, sorted_a,                                \
-        a_ld, as_ld, w0_es, w0_rs, ws0_es, ws0_rs, w1_es, w1_rs, ws1_es, ws1_rs, y_ld)
+    launch_pdl(moe_gemm_q_kernel<MD>, grid, dim3(128), 0, cs,                                       \
+               A->data, A->dtype, AS ? (const float*)AS->data : nullptr, (int)a_grp,                \
+               W0->data, WS0 ? WS0->data : nullptr, WS0 ? WS0->dtype : RAD_F32, ws0_rblk,           \
+               W1->data, WS1 ? WS1->data : nullptr, WS1 ? WS1->dtype : RAD_F32, ws1_rblk,           \
+               (const int32_t*)ST->data, (const int32_t*)OFF->data, (uint16_t*)Y->data,             \
+               (int)T, (int)AR, (int)N, (int)N0, (int)N1, (int)K0, (int)K1,                         \
+               (int)parts, (int)w_grp, (int)n_expert, (int)top_k, sorted_a,                         \
+               a_ld, as_ld, w0_es, w0_rs, ws0_es, ws0_rs, w1_es, w1_rs, ws1_es, ws1_rs, y_ld)
     if (mode == 0)      CU_MQ(0);
     else if (mode == 1) CU_MQ(1);
     else                CU_MQ(2);

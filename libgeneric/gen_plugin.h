@@ -528,6 +528,9 @@ int gen_rad_gated_quant_fp8(const RadArgs* a, RadStream s);
 int gen_rad_gdn_kkt_solve(const RadArgs* a, RadStream s);
 int gen_rad_gdn_chunk_scan(const RadArgs* a, RadStream s);
 int gen_rad_gdn_recurrent_update(const RadArgs* a, RadStream s);
+#if defined(RAD_HAVE_CUDA)
+int gen_probe_cuda_device_image(void);
+#endif
 
 #ifdef __cplusplus
 }

@@ -210,6 +210,60 @@ inline int device_cc() {
     return cc;
 }
 
+/* Block size implied by a scale grid of `blocks` pieces over `ext` elements, matching
+ * abi/rad_host_common.h rad_host::grid_block() bit-for-bit (e.g. ext=576, blocks=5 -> 128). */
+inline int64_t grid_block(int64_t ext, int64_t blocks) {
+    if (ext <= 0) return 1;
+    if (blocks <= 1) return ext;
+    const int64_t lo = (ext + blocks - 1) / blocks;
+    int64_t b = 1;
+    while (b < lo) b <<= 1;
+    return (ext + b - 1) / b == blocks ? b : lo;
+}
+
+/* Lock-free per-(func, dev) cache verifying that `func` has a runnable cubin/PTX image on the
+ * current CUDA device with ptxVersion >= min_ptx (0 = any runnable image). Prevents silent
+ * no-op launches when a build omits an SM tier and JIT-runs lower PTX on a newer GPU. */
+inline bool kernel_ptx_ok(const void* func, int min_ptx = 0) {
+    if (!func) return false;
+    const int dev = device_index();
+    constexpr size_t kSlots = 512;
+    struct Entry {
+        std::atomic<uintptr_t> key{0};
+        std::atomic<int>       ptx{0};  /* >0: ptxVersion; -1: unavailable */
+    };
+    static Entry tbl[kSlots]{};
+    const uintptr_t k = (reinterpret_cast<uintptr_t>(func) ^ (static_cast<uintptr_t>(dev + 1) * 0x9e3779b97f4a7c15ULL)) | 1ULL;
+    size_t idx = (k ^ (k >> 16)) & (kSlots - 1);
+    for (size_t probe = 0; probe < 16; ++probe) {
+        const size_t s = (idx + probe) & (kSlots - 1);
+        const uintptr_t cur = tbl[s].key.load(std::memory_order_acquire);
+        if (cur == k) {
+            const int p = tbl[s].ptx.load(std::memory_order_acquire);
+            if (p != 0) return p > 0 && p >= min_ptx;
+        } else if (cur == 0) {
+            cudaFuncAttributes fa{};
+            int p = -1;
+            if (cudaFuncGetAttributes(&fa, func) == cudaSuccess) {
+                p = (fa.ptxVersion > 0) ? fa.ptxVersion : 1;
+            } else {
+                (void)cudaGetLastError();
+            }
+            uintptr_t expected = 0;
+            if (tbl[s].key.compare_exchange_strong(expected, k, std::memory_order_acq_rel)) {
+                tbl[s].ptx.store(p, std::memory_order_release);
+            }
+            return p > 0 && p >= min_ptx;
+        }
+    }
+    cudaFuncAttributes fa{};
+    if (cudaFuncGetAttributes(&fa, func) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    return fa.ptxVersion >= min_ptx;
+}
+
 /* Cached SM count per device (e.g. 28 on RTX 4060, 84 on RTX 5080, 128 on RTX 4090). */
 inline int device_sms() {
     static std::atomic<int> cached[64]{};

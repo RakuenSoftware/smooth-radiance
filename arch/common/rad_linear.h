@@ -2049,28 +2049,65 @@ inline int LinearQ::declare(RadBuilder* b, Names& nm, const Geom& g, const char*
         return RAD_E_DTYPE;
     }
 
-    /* Block or per-row fp8 is the last form; any other encoding is refused by name. */
-    if (known) {
-        const RadEncPlane* sc = rad_enc_plane(&enc, "scale");
+    /* MXFP8 (fp8_e4m3*e8m0[1x32]) and block/per-row fp8 are the remaining forms; any other
+     * encoding is refused by name. */
+    const auto* fp8_scale = known ? rad_enc_plane(&enc, "scale") : nullptr;
+    const bool mxfp8 = known && rad_enc_is(&enc, "affine") && enc.n_planes == 2 && !enc.transform[0] &&
+                       enc.plane[0].dtype == RAD_F8E4M3 && fp8_scale &&
+                       (fp8_scale->dtype == RAD_E8M0 || fp8_scale->dtype == RAD_U8) &&
+                       fp8_scale->block[0] == 1 && fp8_scale->block[1] == RAD_MX_GROUP;
+    if (known && !mxfp8) {
         if (!rad_enc_is(&enc, "affine") || enc.n_planes != 2 || enc.transform[0] ||
-            enc.plane[0].dtype != RAD_F8E4M3 || !sc ||
-            (sc->dtype != RAD_BF16 && sc->dtype != RAD_F32) ||
-            (sc->block[0] != 1 && sc->block[0] != RAD_SCALE_GROUP) ||
-            sc->block[1] != RAD_SCALE_GROUP) {
+            enc.plane[0].dtype != RAD_F8E4M3 || !fp8_scale ||
+            (fp8_scale->dtype != RAD_BF16 && fp8_scale->dtype != RAD_F32) ||
+            (fp8_scale->block[0] != 1 && fp8_scale->block[0] != RAD_SCALE_GROUP) ||
+            fp8_scale->block[1] != RAD_SCALE_GROUP) {
             char en[256];
             rad_enc_format(&enc, en, sizeof en);
             fprintf(stderr, "radiance: '%s' is %s, which this model's linears do not read; they "
                             "read bf16, fp8_e4m3*bf16[128x128] or *f32[128x128] (or [1x128]), "
-                            "i8*bf16[1x128], fp4_e2m1*e8m0[1x32], u4*f16[1x128]-u4[1x128] (or a "
-                            "u8 zero) and the ParoQuant forms. A recipe rule stores the weight in "
-                            "one of them (docs/TOOLS.md, the import rule for a shipped int4 grid)\n",
+                            "fp8_e4m3*e8m0[1x32], i8*bf16[1x128], fp4_e2m1*e8m0[1x32], "
+                            "u4*f16[1x128]-u4[1x128] (or a u8 zero) and the ParoQuant forms. A "
+                            "recipe rule stores the weight in one of them (docs/TOOLS.md, the "
+                            "import rule for a shipped int4 grid)\n",
                     wn, en);
             return RAD_E_DTYPE;
         }
     }
 
     const char* sn = nm.f("%s.scale", base);
-    const auto* fp8_scale = known ? rad_enc_plane(&enc, "scale") : nullptr;
+    if (mxfp8) {
+        if (K % RAD_MX_GROUP) {
+            fprintf(stderr, "radiance: '%s' is %lldx%lld; MXFP8 requires K divisible by %d\n",
+                    base, (long long)N, (long long)K, RAD_MX_GROUP);
+            return RAD_E_INVAL;
+        }
+        RowParts rp;
+        RAD_ARCH_TRY(rp.set(row_parts, 1, 1, base, "rows"));
+        w_dtype = RAD_F8E4M3;
+        w_group = RAD_MX_GROUP;
+        ws_row_div = 1;
+        ws_dtype = RAD_E8M0;
+        ws_cols = K / RAD_MX_GROUP;
+        std::snprintf(qdt_name, sizeof qdt_name, "%s", "mxfp8a8");
+        w = decl_view(b, wn, stored, "codes", RAD_F8E4M3, { N, K },
+                      access, shard, grp, rp.w, rp.n);
+        ws = decl_view(b, sn, sw, "scale", RAD_E8M0, { N, K / RAD_MX_GROUP },
+                       access, shard, grp, rp.w, rp.n);
+        if (!w || !ws) return RAD_E_INVAL;
+        if (span_hi > 0) {
+            RAD_ARCH_TRY(rad_weight_shard_span(b, w, span_lo, span_hi));
+            RAD_ARCH_TRY(rad_weight_shard_span(b, ws, span_lo, span_hi));
+        }
+        const int64_t hi = max_rows > 0 ? max_rows : g.max_tok;
+        op = rw(b, RAD_OP(b, "gemm_nt_q",
+                   RAD_PARAMS(RAD_RANGE("M", lo, hi), RAD_INT("N", N), RAD_INT("K", K),
+                              RAD_INT("group", RAD_MX_GROUP), RAD_STR("dtype", "mxfp8a8")),
+                   RAD_WEIGHTS(w, ws)),
+               { a.q, a.s }, { y });
+        return op ? RAD_OK : RAD_E_INVAL;
+    }
+
     f32_scale = fp8_scale && fp8_scale->dtype == RAD_F32;
     w_dtype = RAD_F8E4M3;
     w_group = RAD_SCALE_GROUP;

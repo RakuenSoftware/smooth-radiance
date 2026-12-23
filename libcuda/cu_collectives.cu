@@ -1426,6 +1426,7 @@ struct CuRendezvous {
     void*                   scratch[kMaxRanks] = {};
     uint32_t*               flags[kMaxRanks]   = {};
     int                     dev[kMaxRanks]     = {};
+    int                     sms[kMaxRanks]     = {};
 };
 
 std::mutex g_rv_mu;
@@ -1493,6 +1494,7 @@ struct CuArInst {
     int          world       = 0;
     int          dev         = 0;
     int          host        = 0;
+    int          max_blocks  = kMaxBlocks;
     int          dtype       = 0;  /* 0=bf16, 1=f16, 2=f32/i32/u32 */
     int          esize       = 2;
     long long    tp_group    = 0;
@@ -1629,11 +1631,17 @@ int cu_ar_build(const RadParam* p, int n_p, int rank, int world, int host_mode, 
         else (void)cudaGetLastError();
     }
 
+    int my_sms = 0;
+    if (cudaDeviceGetAttribute(&my_sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || my_sms <= 0) {
+        (void)cudaGetLastError();
+        my_sms = 16;
+    }
     {
         std::lock_guard<std::mutex> lk(rv.mu);
         rv.scratch[rank] = my_s_dev;
         rv.flags[rank]   = my_f_dev;
         rv.dev[rank]     = dev;
+        rv.sms[rank]     = my_sms;
     }
 
     guard.disarm();
@@ -1644,14 +1652,19 @@ int cu_ar_build(const RadParam* p, int n_p, int rank, int world, int host_mode, 
 
     bool distinct_devs = true;
     int peer_devs[kMaxRanks] = {};
+    int min_sms = kMaxBlocks;
     {
         std::lock_guard<std::mutex> lk(rv.mu);
         for (int r = 0; r < world; ++r) {
             inst->peers.scratch[r] = reinterpret_cast<int4*>(rv.scratch[r]);
             inst->peers.flags[r]   = rv.flags[r];
             peer_devs[r]           = rv.dev[r];
+            if (rv.sms[r] > 0 && rv.sms[r] < min_sms) min_sms = rv.sms[r];
         }
     }
+    /* Cap co-resident handshake blocks to the smallest peer SM count so persistent cross-GPU
+     * block_handshake kernels never deadlock on low-SM GPUs (e.g. RTX 4060/3060, GTX 1080, Orin). */
+    inst->max_blocks = std::max(1, std::min(kMaxBlocks, min_sms));
     for (int i = 0; i < world; ++i) {
         for (int j = i + 1; j < world; ++j) {
             if (peer_devs[i] == peer_devs[j]) distinct_devs = false;
@@ -1694,8 +1707,8 @@ int cu_ar_build(const RadParam* p, int n_p, int rank, int world, int host_mode, 
     return RAD_OK;
 }
 
-int choose_blocks(int64_t words16, int overlap) {
-    const int cap = overlap ? kOverlapBlk : kDefaultBlk;
+int choose_blocks(int64_t words16, int overlap, int max_blocks) {
+    const int cap = std::min(overlap ? kOverlapBlk : kDefaultBlk, std::max(1, max_blocks));
     int nb = (int)((words16 + 255) / 256);
     if (nb < 1) nb = 1;
     if (nb > cap) nb = cap;
@@ -1788,7 +1801,7 @@ extern "C" int cu_rad_all_reduce(const RadArgs* a, RadStream s) {
             for (int64_t off = 0; off < numel; off += max_el_win) {
                 const int64_t chunk = std::min<int64_t>(max_el_win, numel - off);
                 const bool last = (off + chunk >= numel);
-                const int nb = choose_blocks(((chunk * 2 + 15) >> 4) / inst->world, overlap);
+                const int nb = choose_blocks(((chunk * 2 + 15) >> 4) / inst->world, overlap, inst->max_blocks);
                 cu_ar_twoshot_ti8_bf16_kernel<<<nb, kArThreads, 0, stream>>>(
                     reinterpret_cast<const uint16_t*>(X.data) + off,
                     reinterpret_cast<uint16_t*>(Y->data) + off,
@@ -1803,7 +1816,7 @@ extern "C" int cu_rad_all_reduce(const RadArgs* a, RadStream s) {
         for (int64_t off = 0; off < numel; off += max_el_win) {
             const int64_t chunk = std::min<int64_t>(max_el_win, numel - off);
             const bool last = (off + chunk >= numel);
-            const int nb = choose_blocks((chunk * 2 + 15) >> 4, overlap);
+            const int nb = choose_blocks((chunk * 2 + 15) >> 4, overlap, inst->max_blocks);
             cu_ar_oneshot_ti8_bf16_kernel<<<nb, kArThreads, 0, stream>>>(
                 reinterpret_cast<const uint16_t*>(X.data) + off,
                 reinterpret_cast<uint16_t*>(Y->data) + off,
@@ -1826,7 +1839,7 @@ extern "C" int cu_rad_all_reduce(const RadArgs* a, RadStream s) {
             const int64_t chunk = std::min<int64_t>(max_el_win, numel - off);
             const bool last = (off + chunk >= numel);
             const int64_t n16   = chunk / elems_per_16;
-            const int nb = choose_blocks((n16 + inst->world - 1) / inst->world, overlap);
+            const int nb = choose_blocks((n16 + inst->world - 1) / inst->world, overlap, inst->max_blocks);
             const int4* in4 = reinterpret_cast<const int4*>(
                 reinterpret_cast<const uint8_t*>(X.data) + off * inst->esize);
             int4* out4 = reinterpret_cast<int4*>(
@@ -1856,7 +1869,7 @@ extern "C" int cu_rad_all_reduce(const RadArgs* a, RadStream s) {
         const int64_t chunk = std::min<int64_t>(max_el_win, numel - off);
         const bool last = (off + chunk >= numel);
         const int64_t w16   = (chunk * inst->esize + 15) >> 4;
-        const int nb = choose_blocks(w16, overlap);
+        const int nb = choose_blocks(w16, overlap, inst->max_blocks);
         const uint8_t* inp = reinterpret_cast<const uint8_t*>(X.data) + off * inst->esize;
         uint8_t*       out = reinterpret_cast<uint8_t*>(Y->data) + off * inst->esize;
         uint64_t* gptr = last ? early_gate : nullptr;
@@ -1903,7 +1916,7 @@ extern "C" int cu_rad_all_gather(const RadArgs* a, RadStream s) {
         for (int64_t off = 0; off < nbytes; off += inst->slot_bytes) {
             const int64_t chunk = std::min<int64_t>(inst->slot_bytes, nbytes - off);
             const bool last = (off + chunk >= nbytes);
-            const int nb = choose_blocks((chunk + 15) >> 4, 0);
+            const int nb = choose_blocks((chunk + 15) >> 4, 0, inst->max_blocks);
             cu_all_gather_kernel<<<nb, kArThreads, 0, stream>>>(
                 reinterpret_cast<const uint8_t*>(a->t[0].data) + off,
                 reinterpret_cast<uint8_t*>(a->t[1].data) + off,
@@ -1922,7 +1935,7 @@ extern "C" int cu_rad_all_gather(const RadArgs* a, RadStream s) {
         const int64_t rc = std::min<int64_t>(rows_per_win, total_rows - r0);
         const bool last = (r0 + rc >= total_rows);
         const int64_t cb = rc * row_bytes;
-        const int nb = choose_blocks((cb + 15) >> 4, 0);
+        const int nb = choose_blocks((cb + 15) >> 4, 0, inst->max_blocks);
         cu_all_gather_kernel<<<nb, kArThreads, 0, stream>>>(
             reinterpret_cast<const uint8_t*>(a->t[0].data) + r0 * row_bytes,
             reinterpret_cast<uint8_t*>(a->t[1].data) + r0 * (int64_t)inst->world * row_bytes,
@@ -1960,11 +1973,11 @@ int launch_ar_rmsnorm_common(const RadArgs* a, RadStream s,
     }
 
     const int64_t row_w16 = n >> 3;
-    const int max_blk_by_slot = (int)std::min<int64_t>(inst->slot16 / row_w16, kMaxBlocks);
+    const int max_blk_by_slot = (int)std::min<int64_t>(inst->slot16 / row_w16, inst->max_blocks);
     if (max_blk_by_slot < 1) return RAD_E_SCRATCH;
 
     const int overlap = (int)rad_param_geti(a->p, a->n_p, "overlap", 0);
-    const int nb_cap  = std::min<int>(max_blk_by_slot, overlap ? kOverlapBlk : kMaxBlocks);
+    const int nb_cap  = std::min<int>(max_blk_by_slot, overlap ? kOverlapBlk : inst->max_blocks);
     const int nb      = (int)std::min<int64_t>(M, nb_cap);
 
     const float eps  = (float)rad_param_getf(a->p, a->n_p, "eps", 1e-6);
@@ -2074,7 +2087,7 @@ extern "C" int cu_rad_ar_hc_write(const RadArgs* a, RadStream s) {
     if (M <= 0) return RAD_OK;
     if (n <= 0 || (n & 7) != 0 || hc < 2 || hc > 8) return RAD_E_SHAPE;
     const int64_t row_w16 = n >> 3;
-    const int nb_cap = (int)std::min<int64_t>(inst->slot16 / row_w16, kMaxBlocks);
+    const int nb_cap = (int)std::min<int64_t>(inst->slot16 / row_w16, inst->max_blocks);
     if (nb_cap < 1) return RAD_E_SCRATCH;
     const int nb = (int)std::min<int64_t>(M, nb_cap);
     const int irow = (Inj.rank >= 2 && Inj.stride[0] > 0) ? (int)Inj.stride[0] : (int)hc;
@@ -2111,7 +2124,7 @@ extern "C" int cu_rad_ar_gather_hc_write(const RadArgs* a, RadStream s) {
     if (!a->scratch || a->scratch_bytes < inv_bytes) return RAD_E_SCRATCH;
 
     const int64_t row_w16 = n >> 3;
-    const int nb_cap = (int)std::min<int64_t>(inst->slot16 / row_w16, kMaxBlocks);
+    const int nb_cap = (int)std::min<int64_t>(inst->slot16 / row_w16, inst->max_blocks);
     if (nb_cap < 1) return RAD_E_SCRATCH;
     const int nb = (int)std::min<int64_t>(M, nb_cap);
 
@@ -2168,7 +2181,7 @@ extern "C" int cu_rad_ar_gather_rmsnorm_had_quant_i8g(const RadArgs* a, RadStrea
         return RAD_E_SHAPE;
 
     const int64_t row_w16 = n >> 3;
-    const int nb_cap = (int)std::min<int64_t>(inst->slot16 / row_w16, kMaxBlocks);
+    const int nb_cap = (int)std::min<int64_t>(inst->slot16 / row_w16, inst->max_blocks);
     if (nb_cap < 1) return RAD_E_SCRATCH;
     const int overlap = (int)rad_param_geti(a->p, a->n_p, "overlap", 0);
     const int nb = (int)std::min<int64_t>(M, std::min<int>(nb_cap, overlap ? kOverlapBlk : kMaxBlocks));
@@ -2238,7 +2251,7 @@ extern "C" int cu_rad_ar_mhc_post(const RadArgs* a, RadStream s) {
     if (M <= 0) return RAD_OK;
     if (n <= 0 || (n & 7) != 0 || hc < 2 || hc > 8) return RAD_E_SHAPE;
     const int64_t row_w16 = n >> 3;
-    const int nb_cap = (int)std::min<int64_t>(inst->slot16 / row_w16, kMaxBlocks);
+    const int nb_cap = (int)std::min<int64_t>(inst->slot16 / row_w16, inst->max_blocks);
     if (nb_cap < 1) return RAD_E_SCRATCH;
     const int nb = (int)std::min<int64_t>(M, nb_cap);
     const int hrow = (H.rank >= 2 && H.stride[0] > 0) ? (int)H.stride[0] : (int)(hc * n);

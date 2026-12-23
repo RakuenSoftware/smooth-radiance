@@ -1765,8 +1765,10 @@ extern "C" int gen_rad_irfft(const RadArgs* a, RadStream s) {
 #if defined(__CUDACC__)
     const size_t dyn_smem = (size_t)2 * (size_t)N * sizeof(float2);
     if (dyn_smem > 48u * 1024u) {
-        (void)cudaFuncSetAttribute(irfft_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                   (int)dyn_smem);
+        if (rad_cuda_ensure_smem((const void*)irfft_kernel, dyn_smem) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return GEN_NO(RAD_E_UNSUPPORTED);
+        }
     }
     hipLaunchKernelGGL(irfft_kernel, dim3((unsigned)M), dim3(kT), dyn_smem, (hipStream_t)s,
                        (const float*)x->data, xl, (const float*)w->data, (float*)y->data, yl,

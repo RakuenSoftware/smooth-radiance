@@ -14,6 +14,7 @@
  */
 #include "cu_args.h"
 #include "cu_common.h"
+#include "cu_pdl.h"
 #include "cu_plugin.h"
 #include "rad_gdn_anchor.h"
 
@@ -440,6 +441,8 @@ __global__ __launch_bounds__(512) void gdn_recurrent_kernel(
     const int n   = (int)blockIdx.y;
     const int hk  = h / (Hv / Hg);
 
+    pdl_wait();
+
     const int bos  = cu[n];
     const int qlen = cu[n + 1] - bos;
     if (qlen <= 0 && !anchor) return;
@@ -618,6 +621,7 @@ __global__ __launch_bounds__(512) void gdn_recurrent_kernel(
         }
         __syncthreads();
     }
+    pdl_launch_dependents();
 }
 
 /* ================================================================== conv pass for decode fold */
@@ -630,7 +634,11 @@ __global__ __launch_bounds__(256) void gdn_conv_decode_kernel(
     const int32_t* __restrict__ CU, uint16_t* __restrict__ scratch_qkv,
     int n_seq, int T, int conv_dim, int Hg, int Hv) {
     const int64_t idx = (int64_t)blockIdx.x * 256 + (int64_t)threadIdx.x;
-    if (idx >= (int64_t)n_seq * conv_dim) return;
+    pdl_wait();
+    if (idx >= (int64_t)n_seq * conv_dim) {
+        pdl_launch_dependents();
+        return;
+    }
 
     const int n = (int)(idx / conv_dim);
     const int c = (int)(idx % conv_dim);
@@ -695,6 +703,7 @@ __global__ __launch_bounds__(256) void gdn_conv_decode_kernel(
         tap1 = tap2;
         tap2 = tap3;
     }
+    pdl_launch_dependents();
 }
 
 /* ================================================================== host helpers */
@@ -822,12 +831,12 @@ int conv_recurrent_launch(const RadArgs* a, RadStream stream, int had) {
 
     /* Pass 1: Depthwise causal convolution + conv_state rolling window update. */
     const int64_t conv_items = n_seq * conv_dim;
-    gdn_conv_decode_kernel<<<(unsigned)((conv_items + 255) / 256), 256, 0, cs>>>(
-        (const uint16_t*)X->data, x_pitch, CW->data, cw_pitch, CW->dtype == RAD_F32 ? 1 : 0,
-        CB ? CB->data : nullptr, (CB && CB->dtype == RAD_F32) ? 1 : 0,
-        (uint16_t*)CST->data, CST->stride[0], CST->stride[1], CST->stride[2],
-        (const int32_t*)CID->data, NA ? (const int32_t*)NA->data : nullptr,
-        (const int32_t*)CU->data, sc_qkv, (int)n_seq, (int)T, (int)conv_dim, (int)Hg, (int)Hv);
+    launch_pdl(gdn_conv_decode_kernel, dim3((unsigned)((conv_items + 255) / 256)), dim3(256), 0, cs,
+               (const uint16_t*)X->data, x_pitch, CW->data, cw_pitch, CW->dtype == RAD_F32 ? 1 : 0,
+               CB ? CB->data : nullptr, (CB && CB->dtype == RAD_F32) ? 1 : 0,
+               (uint16_t*)CST->data, CST->stride[0], CST->stride[1], CST->stride[2],
+               (const int32_t*)CID->data, NA ? (const int32_t*)NA->data : nullptr,
+               (const int32_t*)CU->data, sc_qkv, (int)n_seq, (int)T, (int)conv_dim, (int)Hg, (int)Hv);
     if (cudaGetLastError() != cudaSuccess) return RAD_E_DEVICE;
 
     /* Pass 2: GDN recurrence over convolved Q, K, V in scratch -> O + state update. */
@@ -841,21 +850,25 @@ int conv_recurrent_launch(const RadArgs* a, RadStream stream, int had) {
 
     const dim3 rgrid((unsigned)Hv, (unsigned)n_seq);
     if (st_dt == RAD_F16) {
-        gdn_recurrent_kernel<1><<<rgrid, 512, 0, cs>>>(
-            sc_q, kGdnK, Hg * kGdnK, sc_k, kGdnK, Hg * kGdnK, sc_v, kGdnV, Hv * kGdnV,
-            AV->data, a_p, BV->data, b_p, AL->data, al_s, DT->data, dt_s, dt_flags,
-            S->data, st_slot, st_head, (const int32_t*)SI->data, sw, sidx_p, anchor,
-            NA ? (const int32_t*)NA->data : nullptr, (const int32_t*)CU->data,
-            Z->data, z_hs, z_ts, NW->data, nw_s, (uint16_t*)O->data, o_hs, o_ts,
-            (int)Hg, (int)Hv, fscale, l2eps, neps, spthr, dact);
+        launch_pdl(gdn_recurrent_kernel<1>, rgrid, dim3(512), 0, cs,
+                   sc_q, (int64_t)kGdnK, (int64_t)(Hg * kGdnK),
+                   sc_k, (int64_t)kGdnK, (int64_t)(Hg * kGdnK),
+                   sc_v, (int64_t)kGdnV, (int64_t)(Hv * kGdnV),
+                   AV->data, a_p, BV->data, b_p, AL->data, al_s, DT->data, dt_s, dt_flags,
+                   S->data, st_slot, st_head, (const int32_t*)SI->data, sw, sidx_p, anchor,
+                   NA ? (const int32_t*)NA->data : nullptr, (const int32_t*)CU->data,
+                   Z->data, z_hs, z_ts, NW->data, nw_s, (uint16_t*)O->data, o_hs, o_ts,
+                   (int)Hg, (int)Hv, fscale, l2eps, neps, spthr, dact);
     } else {
-        gdn_recurrent_kernel<0><<<rgrid, 512, 0, cs>>>(
-            sc_q, kGdnK, Hg * kGdnK, sc_k, kGdnK, Hg * kGdnK, sc_v, kGdnV, Hv * kGdnV,
-            AV->data, a_p, BV->data, b_p, AL->data, al_s, DT->data, dt_s, dt_flags,
-            S->data, st_slot, st_head, (const int32_t*)SI->data, sw, sidx_p, anchor,
-            NA ? (const int32_t*)NA->data : nullptr, (const int32_t*)CU->data,
-            Z->data, z_hs, z_ts, NW->data, nw_s, (uint16_t*)O->data, o_hs, o_ts,
-            (int)Hg, (int)Hv, fscale, l2eps, neps, spthr, dact);
+        launch_pdl(gdn_recurrent_kernel<0>, rgrid, dim3(512), 0, cs,
+                   sc_q, (int64_t)kGdnK, (int64_t)(Hg * kGdnK),
+                   sc_k, (int64_t)kGdnK, (int64_t)(Hg * kGdnK),
+                   sc_v, (int64_t)kGdnV, (int64_t)(Hv * kGdnV),
+                   AV->data, a_p, BV->data, b_p, AL->data, al_s, DT->data, dt_s, dt_flags,
+                   S->data, st_slot, st_head, (const int32_t*)SI->data, sw, sidx_p, anchor,
+                   NA ? (const int32_t*)NA->data : nullptr, (const int32_t*)CU->data,
+                   Z->data, z_hs, z_ts, NW->data, nw_s, (uint16_t*)O->data, o_hs, o_ts,
+                   (int)Hg, (int)Hv, fscale, l2eps, neps, spthr, dact);
     }
     if (cudaGetLastError() != cudaSuccess) return RAD_E_DEVICE;
 
@@ -1085,23 +1098,23 @@ extern "C" int cu_rad_gdn_recurrent_update(const RadArgs* a, RadStream stream) {
     const dim3 grid((unsigned)Hv, (unsigned)n_seq);
     cudaStream_t cs = (cudaStream_t)stream;
     if (st_dt == RAD_F16) {
-        gdn_recurrent_kernel<1><<<grid, 512, 0, cs>>>(
-            (const uint16_t*)Q->data, q_hs, q_ts, (const uint16_t*)K->data, k_hs, k_ts,
-            (const uint16_t*)V->data, v_hs, v_ts, AV->data, a_p, BV->data, b_p,
-            AL ? AL->data : nullptr, al_s, DT ? DT->data : nullptr, dt_s, dt_flags,
-            S->data, st_slot, st_head, SI ? (const int32_t*)SI->data : nullptr, sw, sidx_p, anchor,
-            NA ? (const int32_t*)NA->data : nullptr, (const int32_t*)CU->data,
-            Z ? Z->data : nullptr, z_hs, z_ts, NW ? NW->data : nullptr, nw_s,
-            (uint16_t*)O->data, o_hs, o_ts, (int)Hg, (int)Hv, scale, l2eps, neps, spthr, dact);
+        launch_pdl(gdn_recurrent_kernel<1>, grid, dim3(512), 0, cs,
+                   (const uint16_t*)Q->data, q_hs, q_ts, (const uint16_t*)K->data, k_hs, k_ts,
+                   (const uint16_t*)V->data, v_hs, v_ts, AV->data, a_p, BV->data, b_p,
+                   AL ? AL->data : nullptr, al_s, DT ? DT->data : nullptr, dt_s, dt_flags,
+                   S->data, st_slot, st_head, SI ? (const int32_t*)SI->data : nullptr, sw, sidx_p, anchor,
+                   NA ? (const int32_t*)NA->data : nullptr, (const int32_t*)CU->data,
+                   Z ? Z->data : nullptr, z_hs, z_ts, NW ? NW->data : nullptr, nw_s,
+                   (uint16_t*)O->data, o_hs, o_ts, (int)Hg, (int)Hv, scale, l2eps, neps, spthr, dact);
     } else {
-        gdn_recurrent_kernel<0><<<grid, 512, 0, cs>>>(
-            (const uint16_t*)Q->data, q_hs, q_ts, (const uint16_t*)K->data, k_hs, k_ts,
-            (const uint16_t*)V->data, v_hs, v_ts, AV->data, a_p, BV->data, b_p,
-            AL ? AL->data : nullptr, al_s, DT ? DT->data : nullptr, dt_s, dt_flags,
-            S->data, st_slot, st_head, SI ? (const int32_t*)SI->data : nullptr, sw, sidx_p, anchor,
-            NA ? (const int32_t*)NA->data : nullptr, (const int32_t*)CU->data,
-            Z ? Z->data : nullptr, z_hs, z_ts, NW ? NW->data : nullptr, nw_s,
-            (uint16_t*)O->data, o_hs, o_ts, (int)Hg, (int)Hv, scale, l2eps, neps, spthr, dact);
+        launch_pdl(gdn_recurrent_kernel<0>, grid, dim3(512), 0, cs,
+                   (const uint16_t*)Q->data, q_hs, q_ts, (const uint16_t*)K->data, k_hs, k_ts,
+                   (const uint16_t*)V->data, v_hs, v_ts, AV->data, a_p, BV->data, b_p,
+                   AL ? AL->data : nullptr, al_s, DT ? DT->data : nullptr, dt_s, dt_flags,
+                   S->data, st_slot, st_head, SI ? (const int32_t*)SI->data : nullptr, sw, sidx_p, anchor,
+                   NA ? (const int32_t*)NA->data : nullptr, (const int32_t*)CU->data,
+                   Z ? Z->data : nullptr, z_hs, z_ts, NW ? NW->data : nullptr, nw_s,
+                   (uint16_t*)O->data, o_hs, o_ts, (int)Hg, (int)Hv, scale, l2eps, neps, spthr, dact);
     }
     return cudaGetLastError() == cudaSuccess ? RAD_OK : RAD_E_DEVICE;
 }

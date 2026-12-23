@@ -3618,6 +3618,7 @@ void Checkpoint::detect_import() {
             mlx_bits_  = std::atoi(mb);
             mlx_group_ = std::atoll(mg);
             import_ = Import::Mlx;
+            meta_.quant.clear();
             for (std::string& k : meta_.keys)
                 if (k.starts_with("quantization.") || k.starts_with("quantization_config."))
                     k = "imported_" + k;
@@ -3627,6 +3628,7 @@ void Checkpoint::detect_import() {
          * identify themselves by `.q_groups` / `.trellis` companion tensors. */
         if (has_exl3) {
             import_ = Import::Exl3;
+            meta_.quant.clear();
             const char* mcg = meta_.get("quantization_config.quant_args.mcg");
             const char* mul = meta_.get("quantization_config.quant_args.mul1");
             exl3_mcg_  = mcg && (std::strcmp(mcg, "1") == 0 || std::strcmp(mcg, "true") == 0);
@@ -3635,6 +3637,7 @@ void Checkpoint::detect_import() {
         }
         if (has_exl2) {
             import_ = Import::Exl2;
+            meta_.quant.clear();
             return;
         }
     }
@@ -4018,7 +4021,12 @@ void Checkpoint::detect_import() {
     }
     /* Rename the tool's quantization_config: plugins read that key as the served format
      * (qwen35_fp8 checks quant_method is "fp8"), while an imported checkpoint states each weight's
-     * encoding. It stays in the container as provenance. */
+     * encoding. It stays in the container as provenance. Formats that decode on demand to plain
+     * BF16 also clear meta_.quant so every architecture's BF16 plugin serves them directly. */
+    if (import_ == Import::Mlx || import_ == Import::Bnb || import_ == Import::Hqq ||
+        import_ == Import::TorchAo || import_ == Import::Exl2 || import_ == Import::Exl3) {
+        meta_.quant.clear();
+    }
     if (import_ != Import::None)
         for (std::string& k : meta_.keys)
             if (k.starts_with("quantization_config.")) k = "imported_" + k;
@@ -6263,7 +6271,19 @@ static int resolve_pad(Checkpoint& ck, const RadNameMap& m, bool optional, CkptW
         return rc;
     };
     const SrcTensor* a = nullptr;
-    for (int k = 0; k < m.n_src && !a; ++k) a = ck.find(m.src[k]);
+    bool decoded_bf16 = false;
+    for (int k = 0; k < m.n_src && !a; ++k) {
+        const SrcTensor *ic = nullptr, *is = nullptr;
+        std::string iwhy;
+        const int ir = ck.import_piece(m.src[k], &ic, &is, &iwhy);
+        if (ir == RAD_OK && !is && ic->rad_dtype == RAD_BF16 &&
+            !ic->gptq_bits && !ic->ct_group && !ic->pbits) {
+            a = ic;
+            decoded_bf16 = true;
+            break;
+        }
+        a = ck.find(m.src[k]);
+    }
     if (!a) {
         if (optional) return refuse(RAD_E_NOTFOUND, "none of its tensors is there");
         std::string names;
@@ -6276,17 +6296,20 @@ static int resolve_pad(Checkpoint& ck, const RadNameMap& m, bool optional, CkptW
     }
     /* An imported checkpoint still ships some tensors plain (the DeepSeek-V4 release's BF16 vision
      * patch weight beside its block-FP8 linears), so only a tensor with an imported form of its own
-     * is refused, not every tensor of an imported checkpoint. */
-    const SrcTensor* ic = nullptr;
-    const SrcTensor* is = nullptr;
-    std::string iwhy;
-    if (a->rad_dtype == RAD_DT_INVALID || a->gptq_bits || a->ct_group || a->pbits ||
-        ck.import_piece(a->name, &ic, &is, &iwhy) != RAD_E_NOTFOUND ||
-        ck.find(a->name + "_scale_inv") || ck.find(a->name + "_scale") ||
-        a->rad_dtype == RAD_F8E4M3 || a->rad_dtype == RAD_F8E5M2 ||
-        rad_dtype_bits(a->rad_dtype) < 8) {
-        return refuse(RAD_E_UNSUPPORTED, "'" + a->name + "' is not a plain unscaled tensor; "
-                                         "RAD_MAP_PAD pads plain >= 8-bit tensors only");
+     * is refused, not every tensor of an imported checkpoint. Decoded plain-BF16 imports (MLX,
+     * BitsAndBytes, HQQ, TorchAO, EXL2, EXL3) are already unscaled BF16 and pad cleanly. */
+    if (!decoded_bf16) {
+        const SrcTensor* ic = nullptr;
+        const SrcTensor* is = nullptr;
+        std::string iwhy;
+        if (a->rad_dtype == RAD_DT_INVALID || a->gptq_bits || a->ct_group || a->pbits ||
+            ck.import_piece(a->name, &ic, &is, &iwhy) != RAD_E_NOTFOUND ||
+            ck.find(a->name + "_scale_inv") || ck.find(a->name + "_scale") ||
+            a->rad_dtype == RAD_F8E4M3 || a->rad_dtype == RAD_F8E5M2 ||
+            rad_dtype_bits(a->rad_dtype) < 8) {
+            return refuse(RAD_E_UNSUPPORTED, "'" + a->name + "' is not a plain unscaled tensor; "
+                                             "RAD_MAP_PAD pads plain >= 8-bit tensors only");
+        }
     }
     const size_t rank = a->shape.size();
     if (rank < 1 || rank > RAD_MAX_RANK)
@@ -6404,13 +6427,16 @@ int ckpt_resolve(Checkpoint& ck, const Program& prog, const std::string& name, b
                 lv = el;
                 per_tensor = true;
             } else if (ir == RAD_OK) {
+                const bool plain_decoded = !is && ic->rad_dtype == RAD_BF16 &&
+                                           !ic->gptq_bits && !ic->ct_group && !ic->pbits;
                 if (s1.index >= 0) {
                     const bool nvfp4_rows = row_pieces && ic->rad_dtype == RAD_FP4E2M1 && is &&
                                             is->rad_dtype == RAD_F32 && ic->shape.size() == 2 &&
                                             is->shape.size() == 2 && is->shape[0] == ic->shape[0];
                     /* Any other row piece takes the codes' rows and the scale rows they cover
-                     * below, with a plain tensor's. */
-                    if (!nvfp4_rows && !row_pieces)
+                     * below, with a plain tensor's. Decoded plain-BF16 imports (e.g. MLX 3D MoE
+                     * expert stacks) slice by index just like plain BF16 tensors. */
+                    if (!nvfp4_rows && !row_pieces && !plain_decoded)
                         return refuse(RAD_E_UNSUPPORTED, "it is a slice of '" + std::string(s1.name) +
                                                          "', which the checkpoint ships quantised; "
                                                          "an imported tensor is read whole");
