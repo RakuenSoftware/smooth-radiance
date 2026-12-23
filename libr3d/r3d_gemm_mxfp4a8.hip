@@ -140,10 +140,19 @@ __device__ __forceinline__ float e8_scale(uint8_t e)
 /* ================================================================== the tiled row */
 
 struct ActQ {
-    const float* scale;          /* a_scale, f32: [M][ceil(K/group)] */
-    long long row;               /* elements a row */
-    int gmode;                   /* 1: one scale per (row, group) */
+    const void* scale = nullptr; /* a_scale: f32 or e8m0 [M][ceil(K/a_grp)] */
+    long long row = 0;           /* elements a row */
+    int gmode = 1;               /* 1: one scale per (row, a_grp) */
+    int is_e8 = 0;               /* 1: e8m0 bytes; 0: float32 */
+    int a_grp = kGroup;          /* 128 or 32 */
 };
+
+__device__ __forceinline__ float actq_ld(const ActQ& aq, int m, int k)
+{
+    const long long idx = (long long)m * aq.row + (aq.gmode ? (k / aq.a_grp) : 0);
+    return aq.is_e8 ? e8_scale(reinterpret_cast<const uint8_t*>(aq.scale)[idx])
+                    : reinterpret_cast<const float*>(aq.scale)[idx];
+}
 
 struct MxWQ {
     const uint8_t* codes;        /* e2m1, two per byte, [N][K/2] */
@@ -205,7 +214,7 @@ mxfp4a8_tiled_kernel(const uint8_t* __restrict__ a, ActQ aq, MxWQ h, void* __res
             const int m = m0 + mm, k = k0 + c8 * 8;
             uint4 staged = make_uint4(0, 0, 0, 0);
             if (m < M) {
-                const float sa = aq.scale[(long long)m * aq.row + (aq.gmode ? g : 0)];
+                const float sa = actq_ld(aq, m, k);
                 uint32_t w[4];
                 r3d_e4m3x8_decode<ALU>(sTbl, r3d_loadc8<NT>(a + (long long)m * a_ld + k), w);
                 staged = make_uint4(r3d_fold_pair(w[0], sa), r3d_fold_pair(w[1], sa),
@@ -515,7 +524,8 @@ __device__ __forceinline__ void mxfp4_f16x8(uint32_t wv, uint32_t* o)
 
 template <int MT, int RW, int FMT = 0>
 __global__ void __launch_bounds__(kBlockThreads)
-gemm_mxfp4a8_mrow_kernel(const uint8_t* __restrict__ a, const float* __restrict__ sa, int sa_stride,
+gemm_mxfp4a8_mrow_kernel(const uint8_t* __restrict__ a, const void* __restrict__ sa, int sa_stride,
+                         int sa_is_e8, int a_grp,
                          const uint8_t* __restrict__ b, const uint8_t* __restrict__ e8, int e8_row,
                          uint16_t* __restrict__ y, int M, int N, int K, int kc, int a_pitch,
                          int y_pitch)
@@ -546,7 +556,9 @@ gemm_mxfp4a8_mrow_kernel(const uint8_t* __restrict__ a, const float* __restrict_
                 const int k = k0 + c * 8;
                 const uint8_t* ap = a + (long long)m * a_pitch + k;
                 const uint32_t d0 = *(const uint32_t*)ap, d1 = *(const uint32_t*)(ap + 4);
-                const float s = sa[(long long)m * sa_stride + k / kGroup];
+                const long long sidx = (long long)m * sa_stride + k / a_grp;
+                const float s = sa_is_e8 ? e8_scale(reinterpret_cast<const uint8_t*>(sa)[sidx])
+                                         : reinterpret_cast<const float*>(sa)[sidx];
                 uint32_t h[4];
                 r3d_e4m3x4_decode<1>(nullptr, d0, h);
                 r3d_e4m3x4_decode<1>(nullptr, d1, h + 2);
@@ -678,9 +690,10 @@ gemm_mxfp4a8_mrow_kernel(const uint8_t* __restrict__ a, const float* __restrict_
 /* The launch: kc the chunk of K whose MT activation rows fill the LDS (at most 4096), a multiple
  * of 1024; RW four weight rows a wave where that still gives the card two blocks a WGP, else one. */
 template <int FMT>
-static int mrow_launch(const uint8_t* a, const float* sa, int sa_stride, const uint8_t* b,
+static int mrow_launch(const uint8_t* a, const void* sa, int sa_stride, const uint8_t* b,
                        const uint8_t* e8, int e8_row, uint16_t* y, int M, int N, int K, int mt,
-                       int a_pitch, int y_pitch, hipStream_t stream)
+                       int a_pitch, int y_pitch, hipStream_t stream,
+                       int sa_is_e8 = 0, int a_grp = kGroup)
 {
     int kc = kMrowActQuads * 8 / mt;
     if (kc > 4096) kc = 4096;
@@ -700,7 +713,7 @@ static int mrow_launch(const uint8_t* a, const float* sa, int sa_stride, const u
 #define R3D_MROW(MT_, RW_)                                                                          \
     R3D_KLAUNCH(R3D_KNAME((gemm_mxfp4a8_mrow_kernel<MT_, RW_, FMT>)),                               \
                 dim3((N + kWaves * (RW_) - 1) / (kWaves * (RW_))), dim3(kBlockThreads), stream,      \
-                a, sa, sa_stride, b, e8, e8_row, y, M, N, K, kc, a_pitch, y_pitch)
+                a, sa, sa_stride, sa_is_e8, a_grp, b, e8, e8_row, y, M, N, K, kc, a_pitch, y_pitch)
 #define R3D_MROW_MT(MT_) do { if (four) R3D_MROW(MT_, 4); else R3D_MROW(MT_, 1); } while (0)
     switch (mt) {
         case 1:  R3D_MROW_MT(1);  break;
@@ -1080,7 +1093,8 @@ static int r3d_mx_extra_m16_dispatch(const RadArgs* a, RadStream s)
     if (!r3d_p(A) || !r3d_p(AS) || !r3d_p(B) || !r3d_p(BS) || !r3d_p(Y))
         return R3D_NO(RAD_E_INVAL);
     if (r3d_has(ASUM)) return R3D_NO(RAD_E_DTYPE);
-    if (!r3d_is_e4m3(A) || !r3d_is_f32(AS) || !r3d_is_bf16(Y)) return R3D_NO(RAD_E_DTYPE);
+    const bool as_e8 = (FMT == 1) && (AS->dtype == RAD_E8M0 || AS->dtype == RAD_U8);
+    if (!r3d_is_e4m3(A) || (!r3d_is_f32(AS) && !as_e8) || !r3d_is_bf16(Y)) return R3D_NO(RAD_E_DTYPE);
     if constexpr (FMT == 1) {
         if (B->dtype != RAD_F8E4M3 && B->dtype != RAD_U8) return R3D_NO(RAD_E_DTYPE);
         if (BS->dtype != RAD_E8M0 && BS->dtype != RAD_U8) return R3D_NO(RAD_E_DTYPE);
@@ -1096,7 +1110,8 @@ static int r3d_mx_extra_m16_dispatch(const RadArgs* a, RadStream s)
     if (ynel % N) return R3D_NO(RAD_E_SHAPE);
     const long long M = ynel / N;
     if (M < 1 || M > kMTMax) return R3D_NO(RAD_E_SHAPE);
-    if (r3d_numel(A) < M * K || r3d_numel(AS) < M * (K / kGroup)) return R3D_NO(RAD_E_SHAPE);
+    const int a_grp = (as_e8 && AS->rank >= 2 && AS->shape[1] == K / kMX) ? kMX : kGroup;
+    if (r3d_numel(A) < M * K || r3d_numel(AS) < M * (K / a_grp)) return R3D_NO(RAD_E_SHAPE);
     const long long bbytes = (FMT == 1) ? r3d_numel(B) : (B->dtype == RAD_FP4E2M1 ? r3d_numel(B) / 2 : r3d_numel(B));
     const long long need_b = (FMT == 1) ? N * K : N * (K / 2);
     if (bbytes < need_b || r3d_numel(BS) < N * (K / kBlk)) return R3D_NO(RAD_E_SHAPE);
@@ -1104,7 +1119,7 @@ static int r3d_mx_extra_m16_dispatch(const RadArgs* a, RadStream s)
     const long long ap = r3d_row_pitch(A);
     if (ap < K || (ap % 4)) return R3D_NO(RAD_E_STRIDE);
     const long long as_p = r3d_row_pitch(AS);
-    if (as_p < K / kGroup) return R3D_NO(RAD_E_STRIDE);
+    if (as_p < K / a_grp) return R3D_NO(RAD_E_STRIDE);
     if (!r3d_contig(B) || !r3d_contig(BS)) return R3D_NO(RAD_E_STRIDE);
     long long yrows = 0;
     const long long yp = r3d_rows_pitch(Y, N, &yrows);
@@ -1116,10 +1131,10 @@ static int r3d_mx_extra_m16_dispatch(const RadArgs* a, RadStream s)
 
     int mtn = 1;
     while (mtn < (int)M) mtn *= 2;
-    const int rc = mrow_launch<FMT>((const uint8_t*)r3d_p(A), (const float*)r3d_p(AS), (int)(K / kGroup),
+    const int rc = mrow_launch<FMT>((const uint8_t*)r3d_p(A), r3d_p(AS), (int)as_p,
                                     (const uint8_t*)r3d_p(B), (const uint8_t*)r3d_p(BS),
                                     (int)r3d_row_pitch(BS), (uint16_t*)r3d_p(Y), (int)M, (int)N, (int)K,
-                                    mtn, (int)ap, (int)yp, (hipStream_t)s);
+                                    mtn, (int)ap, (int)yp, (hipStream_t)s, as_e8 ? 1 : 0, a_grp);
     return rc == 0 ? RAD_OK : R3D_NO(RAD_E_DEVICE);
 }
 
@@ -1140,7 +1155,8 @@ static int r3d_mx_extra_tiled_dispatch(const RadArgs* a, RadStream s, int alu)
     if (!r3d_p(A) || !r3d_p(AS) || !r3d_p(B) || !r3d_p(BS) || !r3d_p(Y))
         return R3D_NO(RAD_E_INVAL);
     if (r3d_has(ASUM)) return R3D_NO(RAD_E_DTYPE);
-    if (!r3d_is_e4m3(A) || !r3d_is_f32(AS) || !r3d_is_bf16(Y)) return R3D_NO(RAD_E_DTYPE);
+    const bool as_e8 = (FMT == 1) && (AS->dtype == RAD_E8M0 || AS->dtype == RAD_U8);
+    if (!r3d_is_e4m3(A) || (!r3d_is_f32(AS) && !as_e8) || !r3d_is_bf16(Y)) return R3D_NO(RAD_E_DTYPE);
     if constexpr (FMT == 1) {
         if (B->dtype != RAD_F8E4M3 && B->dtype != RAD_U8) return R3D_NO(RAD_E_DTYPE);
         if (BS->dtype != RAD_E8M0 && BS->dtype != RAD_U8) return R3D_NO(RAD_E_DTYPE);
@@ -1165,13 +1181,14 @@ static int r3d_mx_extra_tiled_dispatch(const RadArgs* a, RadStream s, int alu)
     if (M < kMMin) return R3D_NO(RAD_E_UNSUPPORTED);
     const long long ynel = r3d_numel(Y);
     if ((ynel % N) || ynel / N < M) return R3D_NO(RAD_E_SHAPE);
-    if (r3d_numel(A) < M * K || r3d_numel(AS) < M * (K / kGroup)) return R3D_NO(RAD_E_SHAPE);
+    const int a_grp = (as_e8 && AS->rank >= 2 && AS->shape[1] == K / kMX) ? kMX : kGroup;
+    if (r3d_numel(A) < M * K || r3d_numel(AS) < M * (K / a_grp)) return R3D_NO(RAD_E_SHAPE);
     const long long bbytes = (FMT == 1) ? r3d_numel(B) : (B->dtype == RAD_FP4E2M1 ? r3d_numel(B) / 2 : r3d_numel(B));
     const long long need_b = (FMT == 1) ? N * K : N * (K / 2);
     if (bbytes < need_b || r3d_numel(BS) < N * (K / kBlk)) return R3D_NO(RAD_E_SHAPE);
 
     const long long as_p = r3d_row_pitch(AS);
-    if (as_p < K / kGroup) return R3D_NO(RAD_E_STRIDE);
+    if (as_p < K / a_grp) return R3D_NO(RAD_E_STRIDE);
     const long long cp0 = r3d_row_pitch(B);
     const long long cp = (FMT == 1) ? cp0 : (B->dtype == RAD_FP4E2M1 ? cp0 / 2 : cp0);
     if (cp < ((FMT == 1) ? K : K / 2) || (cp & 15)) return R3D_NO(RAD_E_ALIGN);
@@ -1180,7 +1197,7 @@ static int r3d_mx_extra_tiled_dispatch(const RadArgs* a, RadStream s, int alu)
     long long yrows = 0;
     const long long yp = r3d_rows_pitch(Y, N, &yrows);
     if (yp < N || (yp % 8)) return R3D_NO(RAD_E_STRIDE);
-    if (!r3d_aligned(r3d_p(A), 8) || !r3d_aligned(r3d_p(AS), 4) ||
+    if (!r3d_aligned(r3d_p(A), 8) || (!as_e8 && !r3d_aligned(r3d_p(AS), 4)) ||
         !r3d_aligned(r3d_p(B), 16) || !r3d_aligned(r3d_p(Y), 8))
         return R3D_NO(RAD_E_ALIGN);
     if constexpr (FMT == 1) {
@@ -1190,9 +1207,11 @@ static int r3d_mx_extra_tiled_dispatch(const RadArgs* a, RadStream s, int alu)
     const dim3 blk(kBlockThreads);
     const dim3 grd((unsigned)((N + kTN - 1) / kTN), (unsigned)((M + kTM - 1) / kTM));
     ActQ aq{};
-    aq.scale = (const float*)r3d_p(AS);
+    aq.scale = r3d_p(AS);
     aq.row = (long long)as_p;
     aq.gmode = 1;
+    aq.is_e8 = as_e8 ? 1 : 0;
+    aq.a_grp = a_grp;
     MxWQ h{};
     h.codes = (const uint8_t*)r3d_p(B);
     h.e8 = (const uint8_t*)r3d_p(BS);

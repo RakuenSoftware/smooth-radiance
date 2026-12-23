@@ -6,8 +6,135 @@
 #include "rad_plugin.h"
 #include "rad_row_macros.h"
 
+#include <cstring>
 #include <stddef.h>
 #include <string.h>
+
+namespace {
+
+bool gen_w4_plane_dims(const RadTensor& t, long long r, long long c) {
+    return t.rank >= 2 && t.shape[t.rank - 2] == r && t.shape[t.rank - 1] == c;
+}
+
+bool gen_w4_asym_geom(const RadParam* p, int n_p, long long* N, long long* K, long long* ng) {
+    const long long n = rad_param_getdim(p, n_p, "N", 0);
+    const long long k = rad_param_getdim(p, n_p, "K", 0);
+    const long long g = rad_param_getdim(p, n_p, "group", 128);
+    if (n <= 0 || k <= 0 || g != 128 || (k % g) != 0) return false;
+    *N = n; *K = k; *ng = k / g;
+    return true;
+}
+
+bool gen_w4_asym_enc(const RadEncoding* e) {
+    if (!e || !rad_enc_is(e, "affine") || e->n_planes < 3) return false;
+    if (e->transform[0] && std::strncmp(e->transform, "fwht128", RAD_ENC_STR) != 0 &&
+        std::strncmp(e->transform, "givens", RAD_ENC_STR) != 0)
+        return false;
+    const int ci = rad_enc_find(e, "codes");
+    const int si = rad_enc_find(e, "scale");
+    const int zi = rad_enc_find(e, "zero");
+    if (ci < 0 || si < 0 || zi < 0) return false;
+    const RadEncPlane &cp = e->plane[ci], &sp = e->plane[si], &zp = e->plane[zi];
+    if (cp.dtype != RAD_U4 || cp.kind != RAD_PLANE_TILED || cp.block[0] != 1 || cp.block[1] != 1)
+        return false;
+    if (sp.dtype != RAD_F16 || sp.kind != RAD_PLANE_TILED || sp.block[0] != 1 || sp.block[1] != 128)
+        return false;
+    if ((zp.dtype != RAD_U4 && zp.dtype != RAD_U8) || zp.kind != RAD_PLANE_TILED ||
+        zp.block[0] != 1 || zp.block[1] != 128)
+        return false;
+    return true;
+}
+
+}  // namespace
+
+extern "C" int gen_layout_w4_asym(const RadParam* p, int n_p, int operand,
+                                  const RadEncoding* enc, const int* sel, const RadTensor* pl,
+                                  int n_planes, RadLayout* out) {
+    if (!out || !pl) return RAD_E_INVAL;
+    if (operand != 2 && operand != 3) return RAD_E_UNSUPPORTED;
+    long long N = 0, K = 0, ng = 0;
+    if (!gen_w4_asym_geom(p, n_p, &N, &K, &ng)) return RAD_E_SHAPE;
+    if (!gen_w4_asym_enc(enc)) return RAD_E_DTYPE;
+    if (operand == 2) {
+        if (n_planes != 1 || std::strcmp(enc->plane[sel[0]].role, "codes") != 0) return RAD_E_SHAPE;
+        if (!gen_w4_plane_dims(pl[0], N, K)) return RAD_E_SHAPE;
+        return RAD_E_UNSUPPORTED;
+    }
+    if (n_planes != 2) return RAD_E_SHAPE;
+    if (std::strcmp(enc->plane[sel[0]].role, "scale") != 0 ||
+        std::strcmp(enc->plane[sel[1]].role, "zero") != 0) return RAD_E_SHAPE;
+    const uint32_t zdt = enc->plane[sel[1]].dtype;
+    if (enc->plane[sel[0]].dtype != RAD_F16 || (zdt != RAD_U4 && zdt != RAD_U8)) return RAD_E_DTYPE;
+    if (!gen_w4_plane_dims(pl[0], N, ng) || !gen_w4_plane_dims(pl[1], N, ng)) return RAD_E_SHAPE;
+    std::memset(out, 0, sizeof(*out));
+    out->tag = "gen.w4asym.sz.u32";
+    out->dtype = RAD_U32;
+    out->rank = 2;
+    out->shape[0] = N;
+    out->shape[1] = ng;
+    out->align = 4;
+    out->bytes = N * ng * 4;
+    return RAD_OK;
+}
+
+extern "C" int gen_relayout_w4_asym(const RadParam* p, int n_p, int operand,
+                                    const RadEncoding* enc, const int* sel, const RadTensor* pl,
+                                    int n_planes, void* dst, int64_t dst_bytes) {
+    RadLayout L{};
+    const int rc = gen_layout_w4_asym(p, n_p, operand, enc, sel, pl, n_planes, &L);
+    if (rc == RAD_E_UNSUPPORTED) return RAD_E_UNSUPPORTED;
+    if (rc != RAD_OK) return rc;
+    if (!dst || dst_bytes != L.bytes || !pl[0].data || !pl[1].data) return RAD_E_SHAPE;
+    const long long N = L.shape[0], ng = L.shape[1];
+    const long long s_rs = pl[0].rank >= 2 ? pl[0].stride[0] : ng;
+    const uint32_t zdt = enc->plane[sel[1]].dtype;
+    const int64_t z_cols = pl[1].rank >= 2 ? pl[1].shape[1] : ng;
+    const int64_t z_rb = rad_enc_row_bytes(zdt, z_cols);
+    const uint16_t* sp = (const uint16_t*)pl[0].data;
+    const uint8_t* zp = (const uint8_t*)pl[1].data;
+    uint32_t* d = (uint32_t*)dst;
+    for (long long r = 0; r < N; ++r) {
+        const uint16_t* srow = sp + r * s_rs;
+        const uint8_t* zrow = zp + r * z_rb;
+        for (long long g = 0; g < ng; ++g) {
+            const uint16_t sc_bits = srow[g];
+            const uint16_t zv = zdt == RAD_U8 ? (uint16_t)zrow[g] : (uint16_t)rad_load_bits(zrow, 4, g);
+            d[r * ng + g] = (uint32_t)sc_bits | ((uint32_t)zv << 16);
+        }
+    }
+    return RAD_OK;
+}
+
+extern "C" int gen_unrelayout_w4_asym(const RadParam* p, int n_p, int operand,
+                                      const RadEncoding* enc, const int* sel, const void* src,
+                                      int64_t src_bytes, const RadTensor* pl, int n_planes) {
+    RadLayout L{};
+    const int rc = gen_layout_w4_asym(p, n_p, operand, enc, sel, pl, n_planes, &L);
+    if (rc == RAD_E_UNSUPPORTED) return RAD_E_UNSUPPORTED;
+    if (rc != RAD_OK) return rc;
+    if (!src || src_bytes != L.bytes || !pl[0].data || !pl[1].data) return RAD_E_SHAPE;
+    const long long N = L.shape[0], ng = L.shape[1];
+    const long long s_rs = pl[0].rank >= 2 ? pl[0].stride[0] : ng;
+    const uint32_t zdt = enc->plane[sel[1]].dtype;
+    const int64_t z_cols = pl[1].rank >= 2 ? pl[1].shape[1] : ng;
+    const int64_t z_rb = rad_enc_row_bytes(zdt, z_cols);
+    uint16_t* sp = (uint16_t*)pl[0].data;
+    uint8_t* zp = (uint8_t*)pl[1].data;
+    const uint32_t* s = (const uint32_t*)src;
+    for (long long r = 0; r < N; ++r) {
+        uint16_t* srow = sp + r * s_rs;
+        uint8_t* zrow = zp + r * z_rb;
+        if (zdt == RAD_U4) std::memset(zrow, 0, (size_t)z_rb);
+        for (long long g = 0; g < ng; ++g) {
+            const uint32_t pk = s[r * ng + g];
+            srow[g] = (uint16_t)(pk & 0xFFFFu);
+            const uint32_t zv = pk >> 16;
+            if (zdt == RAD_U8) zrow[g] = (uint8_t)zv;
+            else               rad_store_code(zrow, RAD_U4, g, (int)zv);
+        }
+    }
+    return RAD_OK;
+}
 
 #ifndef GEN_BUILD_TARGET
 #  define GEN_BUILD_TARGET "gfx"
@@ -2544,12 +2671,14 @@ ROW_DEV_NOTUNE("gen_univ_gemm_q_w4a16_asym", "gemm_nt_q", "gemm",
     "portable 32-lane sub-warp 4-bit unsigned asymmetric (AWQ/GPTQ w4a16_asym) GEMM fallback",
     "any M, N and K divisible by 128; supports optional pb1/pb2 splits",
     "bf16 or f16 A, packed u4 B, packed u32 scale+zero BS, bf16 out",
-    GEN_PRIO_FALLBACK, cUnivGemmQW4a16, gen_rad_gemm_nt_q_w4a16),
+    GEN_PRIO_FALLBACK, cUnivGemmQW4a16, gen_rad_gemm_nt_q_w4a16, nullptr,
+    gen_layout_w4_asym, gen_relayout_w4_asym, nullptr, gen_unrelayout_w4_asym),
 ROW_DEV_NOTUNE("gen_univ_gemm_q_w4a8i8_asym", "gemm_nt_q", "gemm",
     "portable 32-lane sub-warp 4-bit asymmetric x int8 (w4a8i8_asym) GEMM fallback",
     "any M, N and K divisible by 128; supports optional pb1/pb2 splits",
     "i8 A, f32 a_scale, packed u4 B, packed u32 scale+zero BS, bf16 out",
-    GEN_PRIO_FALLBACK, cUnivGemmQW4a8i8, gen_rad_gemm_nt_q_w4a8i8),
+    GEN_PRIO_FALLBACK, cUnivGemmQW4a8i8, gen_rad_gemm_nt_q_w4a8i8, nullptr,
+    gen_layout_w4_asym, gen_relayout_w4_asym, nullptr, gen_unrelayout_w4_asym),
 ROW_DEV_NOTUNE("gen_univ_attn_paged_bf16", "attn_paged", "attn",
     "portable paged attention fallback over bf16 KV cache for any head_dim <= 512",
     "any head_dim <= 512, gqa >= 1, block_size >= 1, causal/non-causal, sliding window, varlen",
@@ -2564,6 +2693,21 @@ ROW_DEV_NOTUNE("gen_univ_attn_paged_fp8", "attn_paged", "attn",
     "portable paged attention fallback over E4M3 FP8 KV cache for any head_dim <= 512",
     "any head_dim <= 512, gqa >= 1, block_size >= 1, causal/non-causal, sliding window, varlen",
     "bf16 Q/O, E4M3 KV with optional descales, f32 online softmax",
+    GEN_PRIO_FALLBACK, cUnivAttnPagedFp8, gen_rad_attn_paged),
+ROW_DEV_NOTUNE("gen_univ_attn_paged_qrow_bf16", "attn_paged_qrow", "attn",
+    "portable pitched-Q paged attention fallback over bf16 KV cache for any head_dim <= 512",
+    "any head_dim <= 512, gqa >= 1, block_size >= 1, causal/non-causal, sliding window, varlen",
+    "bf16 pitched Q, bf16 KV/O, f32 online softmax",
+    GEN_PRIO_FALLBACK, cUnivAttnPagedBf16, gen_rad_attn_paged),
+ROW_DEV_NOTUNE("gen_univ_attn_paged_qrow_i8", "attn_paged_qrow", "attn",
+    "portable pitched-Q paged attention fallback over int8 KV cache for any head_dim <= 512",
+    "any head_dim <= 512, gqa >= 1, block_size >= 1, causal/non-causal, sliding window, varlen",
+    "bf16 pitched Q, int8 KV with per-token f16 scales, bf16 O, f32 online softmax",
+    GEN_PRIO_FALLBACK, cUnivAttnPagedI8, gen_rad_attn_paged),
+ROW_DEV_NOTUNE("gen_univ_attn_paged_qrow_fp8", "attn_paged_qrow", "attn",
+    "portable pitched-Q paged attention fallback over E4M3 FP8 KV cache for any head_dim <= 512",
+    "any head_dim <= 512, gqa >= 1, block_size >= 1, causal/non-causal, sliding window, varlen",
+    "bf16 pitched Q, E4M3 KV with optional descales, bf16 O, f32 online softmax",
     GEN_PRIO_FALLBACK, cUnivAttnPagedFp8, gen_rad_attn_paged),
 ROW_DEV_NOTUNE("gen_univ_moe_gemm_bf16", "moe_gemm", "moe",
     "portable 32-lane sub-warp bf16 grouped MoE GEMM fallback",

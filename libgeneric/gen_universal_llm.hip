@@ -157,7 +157,7 @@ enum {
 
 template <int MODE>
 __global__ __launch_bounds__(kSubThr) void gen_gemm_nt_q_kernel(
-    const void* __restrict__ A, uint32_t a_dt, const float* __restrict__ AS, int a_grp,
+    const void* __restrict__ A, uint32_t a_dt, const void* __restrict__ AS, uint32_t as_dt, int a_grp,
     const void* __restrict__ B, const void* __restrict__ BS, uint32_t bs_dt, int bs_rblk,
     uint16_t* __restrict__ Y, int M, int N, int K, int G,
     int64_t a_ld, int64_t b_ld, int64_t y_ld, int64_t as_ld, int64_t bs_ld) {
@@ -183,7 +183,7 @@ __global__ __launch_bounds__(kSubThr) void gen_gemm_nt_q_kernel(
                 sub += (float)((int32_t)arow[k0 + kk] * (int32_t)brow[k0 + kk]);
             sub = gen_wave_sum32(sub);
             if (lane == 0) {
-                const float sa = AS ? AS[(int64_t)m * as_ld + (k0 / a_grp)] : 1.0f;
+                const float sa = AS ? u_ld_scale_dt(AS, (int64_t)m * as_ld + (k0 / a_grp), as_dt) : 1.0f;
                 const float sb = u_ld_scale_dt(BS, (int64_t)(n / bs_rblk) * bs_ld + g, bs_dt);
                 acc += (sub * sa) * sb;
             }
@@ -198,7 +198,7 @@ __global__ __launch_bounds__(kSubThr) void gen_gemm_nt_q_kernel(
                 sub += gen_e4m3_to_f32(arow[k0 + kk]) * gen_e4m3_to_f32(brow[k0 + kk]);
             sub = gen_wave_sum32(sub);
             if (lane == 0) {
-                const float sa = AS ? AS[(int64_t)m * as_ld + (k0 / a_grp)] : 1.0f;
+                const float sa = AS ? u_ld_scale_dt(AS, (int64_t)m * as_ld + (k0 / a_grp), as_dt) : 1.0f;
                 const float sb = u_ld_scale_dt(BS, (int64_t)(n / bs_rblk) * bs_ld + g, bs_dt);
                 acc += (sub * sa) * sb;
             }
@@ -217,7 +217,7 @@ __global__ __launch_bounds__(kSubThr) void gen_gemm_nt_q_kernel(
                 : gen_bf2f(reinterpret_cast<const uint16_t*>(A)[(int64_t)m * a_ld + k]);
             float sub = gen_wave_sum32(av * bv);
             if (lane == 0) {
-                const float sa = AS ? AS[(int64_t)m * as_ld + (k0 / a_grp)] : 1.0f;
+                const float sa = AS ? u_ld_scale_dt(AS, (int64_t)m * as_ld + (k0 / a_grp), as_dt) : 1.0f;
                 const float sb = u_ue8m0_to_f32(bsrow[g]);
                 acc += (sub * sa) * sb;
             }
@@ -263,7 +263,7 @@ __global__ __launch_bounds__(kSubThr) void gen_gemm_nt_q_kernel(
             }
             sub = gen_wave_sum32(sub);
             if (lane == 0) {
-                const float sa = AS ? AS[(int64_t)m * as_ld + g] : 1.0f;
+                const float sa = AS ? u_ld_scale_dt(AS, (int64_t)m * as_ld + g, as_dt) : 1.0f;
                 acc += (sub * sa) * sb;
             }
         }
@@ -449,7 +449,7 @@ __global__ __launch_bounds__(kSubThr) void gen_moe_gemm_bf16_kernel(
 
 template <int MODE>
 __global__ __launch_bounds__(kSubThr) void gen_moe_gemm_q_kernel(
-    const void* __restrict__ A, uint32_t a_dt, const float* __restrict__ AS, int a_grp,
+    const void* __restrict__ A, uint32_t a_dt, const void* __restrict__ AS, uint32_t as_dt, int a_grp,
     const void* __restrict__ W0, const void* __restrict__ WS0, uint32_t ws0_dt,
     const void* __restrict__ W1, const void* __restrict__ WS1, uint32_t ws1_dt,
     const int32_t* __restrict__ sorted_tok, const int32_t* __restrict__ expert_off,
@@ -529,7 +529,7 @@ __global__ __launch_bounds__(kSubThr) void gen_moe_gemm_q_kernel(
             }
             sub = gen_wave_sum32(sub);
             if (lane == 0) {
-                const float sa = AS ? AS[(int64_t)tok * as_ld + (k0 / a_grp)] : 1.0f;
+                const float sa = AS ? u_ld_scale_dt(AS, (int64_t)tok * as_ld + (k0 / a_grp), as_dt) : 1.0f;
                 float sb = 1.0f;
                 if constexpr (MODE == GQ_MXFP4) {
                     if (WS) sb = u_ue8m0_to_f32(reinterpret_cast<const uint8_t*>(WS)[(int64_t)ix * wses + (int64_t)wr_idx * wsrs + g]);
@@ -1173,7 +1173,10 @@ static int launch_gen_gemm_nt_q(const RadArgs* a, RadStream stream, int mode) {
     if (!A || !B || !Y) return GEN_NO(RAD_E_INVAL);
     if (gen_opt(a, 5) || gen_opt(a, 6)) return GEN_NO(RAD_E_UNSUPPORTED);
     if (Y->dtype != RAD_BF16) return GEN_NO(RAD_E_DTYPE);
-    if (AS && AS->dtype != RAD_F32) return GEN_NO(RAD_E_DTYPE);
+    if (AS && AS->dtype != RAD_F32 && AS->dtype != RAD_E8M0 && AS->dtype != RAD_U8)
+        return GEN_NO(RAD_E_DTYPE);
+    const uint32_t as_dt = AS ? AS->dtype : RAD_F32;
+    const size_t as_eb = (as_dt == RAD_F32) ? 4 : 1;
 
     int64_t G = gen_geti_or(a, "group", mode == GQ_MXFP4 ? 32 : 128);
     const int64_t K = gen_geti_or(a, "K", B->rank >= 2 ? B->shape[B->rank - 1] : 0);
@@ -1239,7 +1242,7 @@ static int launch_gen_gemm_nt_q(const RadArgs* a, RadStream stream, int mode) {
         if (n1 <= n0) continue;
         const int64_t pn = n1 - n0;
         const void* a_ptr  = reinterpret_cast<const uint8_t*>(A->data) + (size_t)p * K * a_eb;
-        const float* as_ptr = AS ? (reinterpret_cast<const float*>(AS->data) + (size_t)p * as_part) : nullptr;
+        const void* as_ptr = AS ? (reinterpret_cast<const uint8_t*>(AS->data) + (size_t)p * as_part * as_eb) : nullptr;
         const void* b_ptr  = reinterpret_cast<const uint8_t*>(B->data) + (size_t)n0 * b_ld * b_eb;
         const void* bs_ptr = BS ? (reinterpret_cast<const uint8_t*>(BS->data) + (size_t)(n0 / bs_rblk) * bs_ld * bs_eb) : nullptr;
         uint16_t*   y_ptr  = reinterpret_cast<uint16_t*>(Y->data) + (size_t)n0;
@@ -1248,23 +1251,23 @@ static int launch_gen_gemm_nt_q(const RadArgs* a, RadStream stream, int mode) {
         int rc = RAD_OK;
         if (mode == GQ_I8A8)
             rc = GEN_EMIT(stream, gen_gemm_nt_q_kernel<GQ_I8A8>, dim3((unsigned)grid_n), dim3(kSubThr), 0,
-                          a_ptr, A->dtype, as_ptr, a_grp, b_ptr, bs_ptr, bs_dt, bs_rblk, y_ptr,
+                          a_ptr, A->dtype, as_ptr, as_dt, a_grp, b_ptr, bs_ptr, bs_dt, bs_rblk, y_ptr,
                           (int)M, (int)pn, (int)K, (int)G, (int64_t)a_ld, b_ld, (int64_t)y_ld, (int64_t)as_ld, (int64_t)bs_ld);
         else if (mode == GQ_FP8A8)
             rc = GEN_EMIT(stream, gen_gemm_nt_q_kernel<GQ_FP8A8>, dim3((unsigned)grid_n), dim3(kSubThr), 0,
-                          a_ptr, A->dtype, as_ptr, a_grp, b_ptr, bs_ptr, bs_dt, bs_rblk, y_ptr,
+                          a_ptr, A->dtype, as_ptr, as_dt, a_grp, b_ptr, bs_ptr, bs_dt, bs_rblk, y_ptr,
                           (int)M, (int)pn, (int)K, (int)G, (int64_t)a_ld, b_ld, (int64_t)y_ld, (int64_t)as_ld, (int64_t)bs_ld);
         else if (mode == GQ_MXFP4)
             rc = GEN_EMIT(stream, gen_gemm_nt_q_kernel<GQ_MXFP4>, dim3((unsigned)grid_n), dim3(kSubThr), 0,
-                          a_ptr, A->dtype, as_ptr, a_grp, b_ptr, bs_ptr, bs_dt, 1, y_ptr,
+                          a_ptr, A->dtype, as_ptr, as_dt, a_grp, b_ptr, bs_ptr, bs_dt, 1, y_ptr,
                           (int)M, (int)pn, (int)K, 32, (int64_t)a_ld, b_ld, (int64_t)y_ld, (int64_t)as_ld, (int64_t)bs_ld);
         else if (mode == GQ_W4A16)
             rc = GEN_EMIT(stream, gen_gemm_nt_q_kernel<GQ_W4A16>, dim3((unsigned)grid_n), dim3(kSubThr), 0,
-                          a_ptr, A->dtype, as_ptr, 128, b_ptr, bs_ptr, bs_dt, 1, y_ptr,
+                          a_ptr, A->dtype, as_ptr, as_dt, 128, b_ptr, bs_ptr, bs_dt, 1, y_ptr,
                           (int)M, (int)pn, (int)K, 128, (int64_t)a_ld, b_ld, (int64_t)y_ld, (int64_t)as_ld, (int64_t)bs_ld);
         else
             rc = GEN_EMIT(stream, gen_gemm_nt_q_kernel<GQ_W4A8I8>, dim3((unsigned)grid_n), dim3(kSubThr), 0,
-                          a_ptr, A->dtype, as_ptr, 128, b_ptr, bs_ptr, bs_dt, 1, y_ptr,
+                          a_ptr, A->dtype, as_ptr, as_dt, 128, b_ptr, bs_ptr, bs_dt, 1, y_ptr,
                           (int)M, (int)pn, (int)K, 128, (int64_t)a_ld, b_ld, (int64_t)y_ld, (int64_t)as_ld, (int64_t)bs_ld);
         if (rc != RAD_OK) return rc;
     }
@@ -1427,11 +1430,14 @@ static int launch_gen_moe_gemm_q(const RadArgs* a, RadStream stream, int mode) {
     if (WS0) { if (WS0->rank < 3 || WS0->stride[2] != 1) return GEN_NO(RAD_E_STRIDE); ws0_es = WS0->stride[0]; ws0_rs = WS0->stride[1]; }
     if (WS1) { if (WS1->rank < 3 || WS1->stride[2] != 1) return GEN_NO(RAD_E_STRIDE); ws1_es = WS1->stride[0]; ws1_rs = WS1->stride[1]; }
 
+    if (AS && AS->dtype != RAD_F32 && AS->dtype != RAD_E8M0 && AS->dtype != RAD_U8)
+        return GEN_NO(RAD_E_DTYPE);
+    const uint32_t as_dt = AS ? AS->dtype : RAD_F32;
     const int64_t grid_n = (T * N + 3) / 4;
     if (grid_n > 0x7fffffffll) return GEN_NO(RAD_E_SHAPE);
 #define GEN_MQ(MD) \
     GEN_EMIT(stream, gen_moe_gemm_q_kernel<MD>, dim3((unsigned)grid_n), dim3(kSubThr), 0, \
-             A->data, A->dtype, AS ? (const float*)AS->data : nullptr, (int)a_grp, \
+             A->data, A->dtype, AS ? AS->data : nullptr, as_dt, (int)a_grp, \
              W0->data, WS0 ? WS0->data : nullptr, WS0 ? WS0->dtype : RAD_F32, \
              W1->data, WS1 ? WS1->data : nullptr, WS1 ? WS1->dtype : RAD_F32, \
              (const int32_t*)ST->data, (const int32_t*)OFF->data, (uint16_t*)Y->data, \

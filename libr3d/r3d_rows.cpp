@@ -1293,15 +1293,21 @@ static const RadConstraint cAttnDecodeH256Gqa2Bf16[] = {
         C_EQ("head_dim", HD), C_EQ("gqa", G), C_EQ("block_size", 16), C_GE("causal", 0),           \
         C_GE("window", WMIN), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", KV),                       \
     };
-R3D_WIN_C(cWinH128G8Bf16, 128, 8, "bf16", 1)
-R3D_WIN_C(cWinH128G8I8, 128, 8, "i8", 0)
+R3D_WIN_C(cWinH128G1Bf16, 128, 1, "bf16", 0) R3D_WIN_C(cWinH128G1Fp8, 128, 1, "fp8_e4m3", 0) R3D_WIN_C(cWinH128G1I8, 128, 1, "i8", 0)
+R3D_WIN_C(cWinH128G4Bf16, 128, 4, "bf16", 0) R3D_WIN_C(cWinH128G4Fp8, 128, 4, "fp8_e4m3", 0) R3D_WIN_C(cWinH128G4I8, 128, 4, "i8", 0)
+R3D_WIN_C(cWinH128G8Bf16, 128, 8, "bf16", 1) R3D_WIN_C(cWinH128G8Fp8, 128, 8, "fp8_e4m3", 0) R3D_WIN_C(cWinH128G8I8, 128, 8, "i8", 0)
 R3D_WIN_C(cWinH128G16Bf16, 128, 16, "bf16", 0)
 R3D_WIN_C(cWinH128G16Fp8, 128, 16, "fp8_e4m3", 0)
 R3D_WIN_C(cWinH128G16I8, 128, 16, "i8", 0)
-R3D_WIN_C(cWinH256G2Bf16, 256, 2, "bf16", 0)
-R3D_WIN_C(cWinH256G2I8, 256, 2, "i8", 0)
-R3D_WIN_C(cWinH512G8Bf16, 512, 8, "bf16", 0)
-R3D_WIN_C(cWinH512G8I8, 512, 8, "i8", 0)
+R3D_WIN_C(cWinH256G1Bf16, 256, 1, "bf16", 0) R3D_WIN_C(cWinH256G1Fp8, 256, 1, "fp8_e4m3", 0) R3D_WIN_C(cWinH256G1I8, 256, 1, "i8", 0)
+R3D_WIN_C(cWinH256G2Bf16, 256, 2, "bf16", 0) R3D_WIN_C(cWinH256G2Fp8, 256, 2, "fp8_e4m3", 0) R3D_WIN_C(cWinH256G2I8, 256, 2, "i8", 0)
+R3D_WIN_C(cWinH256G4Bf16, 256, 4, "bf16", 0) R3D_WIN_C(cWinH256G4Fp8, 256, 4, "fp8_e4m3", 0) R3D_WIN_C(cWinH256G4I8, 256, 4, "i8", 0)
+R3D_WIN_C(cWinH256G8Bf16, 256, 8, "bf16", 0) R3D_WIN_C(cWinH256G8Fp8, 256, 8, "fp8_e4m3", 0) R3D_WIN_C(cWinH256G8I8, 256, 8, "i8", 0)
+R3D_WIN_C(cWinH512G1Bf16, 512, 1, "bf16", 0) R3D_WIN_C(cWinH512G1Fp8, 512, 1, "fp8_e4m3", 0) R3D_WIN_C(cWinH512G1I8, 512, 1, "i8", 0)
+R3D_WIN_C(cWinH512G2Bf16, 512, 2, "bf16", 0) R3D_WIN_C(cWinH512G2Fp8, 512, 2, "fp8_e4m3", 0) R3D_WIN_C(cWinH512G2I8, 512, 2, "i8", 0)
+R3D_WIN_C(cWinH512G4Bf16, 512, 4, "bf16", 0) R3D_WIN_C(cWinH512G4Fp8, 512, 4, "fp8_e4m3", 0) R3D_WIN_C(cWinH512G4I8, 512, 4, "i8", 0)
+R3D_WIN_C(cWinH512G8Bf16, 512, 8, "bf16", 0) R3D_WIN_C(cWinH512G8Fp8, 512, 8, "fp8_e4m3", 0) R3D_WIN_C(cWinH512G8I8, 512, 8, "i8", 0)
+R3D_WIN_C(cWinH512G16Bf16, 512, 16, "bf16", 0) R3D_WIN_C(cWinH512G16Fp8, 512, 16, "fp8_e4m3", 0) R3D_WIN_C(cWinH512G16I8, 512, 16, "i8", 0)
 #undef R3D_WIN_C
 
 /* attn_paged_rel (Inkling 2's attention, r3dh_attn_rel.hip): head_dim 128 at gqa 1, 2, 3, 4 and
@@ -3154,8 +3160,11 @@ ROW_DEV_NOTUNE("attn_qrow_decode_h256_gqa2_bf16kv", "attn_paged_qrow", "attn",
   nullptr, nullptr, r3dh_rad_attn_window_h##HD##_gqa##G##_##KVS,                                   \
   r3dh_rad_attn_window_h##HD##_scratch,                                                             \
   nullptr, nullptr, SH },
-R3D_WIN_ROW(128, 8, bf16kv, bf16, cWinH128G8Bf16, "bf16", r3d_shape_attn_paged)
-R3D_WIN_ROW(128, 8, i8kv, i8, cWinH128G8I8, "int8 (an f16 scale of K and of V per token and head)", r3d_shape_attn_paged_i8)
+#define R3D_WIN_TRIPLE(HD, GQA)                                                                   \
+    R3D_WIN_ROW(HD, GQA, bf16kv, bf16, cWinH##HD##G##GQA##Bf16, "bf16", r3d_shape_attn_paged)     \
+    R3D_WIN_ROW(HD, GQA, fp8kv, fp8, cWinH##HD##G##GQA##Fp8, "fp8_e4m3", r3d_shape_attn_paged)    \
+    R3D_WIN_ROW(HD, GQA, i8kv, i8, cWinH##HD##G##GQA##I8, "int8 (an f16 scale of K and of V per token and head)", r3d_shape_attn_paged_i8)
+R3D_WIN_TRIPLE(128, 1) R3D_WIN_TRIPLE(128, 4) R3D_WIN_TRIPLE(128, 8)
 { "attn_window_h128_gqa16_bf16kv", "attn_paged", "attn",
   "single-pass paged attention at head_dim 128 gqa 16 (Muse Glimmer 1.5), any window",
   "head_dim 128, 16 queries per kv head, paged block 16, any q_len, varlen",
@@ -3180,10 +3189,10 @@ R3D_WIN_ROW(128, 8, i8kv, i8, cWinH128G8I8, "int8 (an f16 scale of K and of V pe
   ROW(cWinH128G16I8), NOTUNE,
   nullptr, nullptr, r3dh_rad_attn_window_h128_gqa16_i8,
   r3dh_rad_attn_window_h128_scratch, nullptr, nullptr, r3d_shape_attn_paged_i8 },
-R3D_WIN_ROW(256, 2, bf16kv, bf16, cWinH256G2Bf16, "bf16", r3d_shape_attn_paged)
-R3D_WIN_ROW(256, 2, i8kv, i8, cWinH256G2I8, "int8 (an f16 scale of K and of V per token and head)", r3d_shape_attn_paged_i8)
-R3D_WIN_ROW(512, 8, bf16kv, bf16, cWinH512G8Bf16, "bf16", r3d_shape_attn_paged)
-R3D_WIN_ROW(512, 8, i8kv, i8, cWinH512G8I8, "int8 (an f16 scale of K and of V per token and head)", r3d_shape_attn_paged_i8)
+R3D_WIN_TRIPLE(256, 1) R3D_WIN_TRIPLE(256, 2) R3D_WIN_TRIPLE(256, 4) R3D_WIN_TRIPLE(256, 8)
+R3D_WIN_TRIPLE(512, 1) R3D_WIN_TRIPLE(512, 2) R3D_WIN_TRIPLE(512, 4) R3D_WIN_TRIPLE(512, 8)
+R3D_WIN_TRIPLE(512, 16)
+#undef R3D_WIN_TRIPLE
 #undef R3D_WIN_ROW
 
 /* The tree verify: the same two h256 gqa2 launches with TREE, reading spec_parent (operand 8) and

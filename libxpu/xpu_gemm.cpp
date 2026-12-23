@@ -266,10 +266,145 @@ int launch_gemm_nt_q_i8_tiled(sycl::queue& q, const int8_t* A, const float* AS, 
     }
 }
 
+/* 16x16 SLM-tiled FP8/W4 quantized GEMM for prefill (M >= 16) on non-XMX iGPUs:
+ * reuses every loaded activation & dequantized weight 16x in SLM across each group G. */
+int launch_gemm_nt_q_fp8_tiled(sycl::queue& q, const void* A, uint32_t a_dt,
+                               const void* AS, uint32_t as_dt, int a_grp,
+                               const uint8_t* B, const void* BS, uint32_t bs_dt, int bs_rblk,
+                               uint16_t* Y, int M, int N, int K, int G,
+                               int64_t a_ld, int64_t as_ld, int64_t b_ld, int64_t bs_ld, int64_t y_ld) {
+    constexpr int kT = 16;
+    const size_t gm = (size_t)((M + kT - 1) / kT) * kT;
+    const size_t gn = (size_t)((N + kT - 1) / kT) * kT;
+    const int ng = K / G;
+    try {
+        q.submit([&](sycl::handler& h) {
+            sycl::local_accessor<float, 2> sA(sycl::range<2>(kT, kT), h);
+            sycl::local_accessor<float, 2> sB(sycl::range<2>(kT, kT), h);
+            h.parallel_for(
+                sycl::nd_range<2>(sycl::range<2>(gm, gn), sycl::range<2>(kT, kT)),
+                [=](sycl::nd_item<2> it) {
+                    const int lm = (int)it.get_local_id(0);
+                    const int ln = (int)it.get_local_id(1);
+                    const int m  = (int)it.get_group(0) * kT + lm;
+                    const int n  = (int)it.get_group(1) * kT + ln;
+                    const int n_col = (int)it.get_group(1) * kT + lm;
+                    const int64_t bs_row = (n < N) ? ((int64_t)(n / bs_rblk) * bs_ld) : 0;
+                    float acc = 0.0f;
+                    for (int g = 0; g < ng; ++g) {
+                        const int k_base = g * G;
+                        float fsum = 0.0f;
+                        for (int k0 = 0; k0 < G; k0 += kT) {
+                            const int ka = k_base + k0 + ln;
+                            float av = 0.0f;
+                            if (m < M && ka < K) {
+                                if (a_dt == RAD_BF16)
+                                    av = bf2f(reinterpret_cast<const uint16_t*>(A)[(int64_t)m * a_ld + ka]);
+                                else if (a_dt == RAD_F16)
+                                    av = h2f(reinterpret_cast<const uint16_t*>(A)[(int64_t)m * a_ld + ka]);
+                                else
+                                    av = e4m3_to_f(reinterpret_cast<const uint8_t*>(A)[(int64_t)m * a_ld + ka]);
+                            }
+                            sA[lm][ln] = av;
+                            sB[lm][ln] = (n_col < N && ka < K) ? e4m3_to_f(B[(int64_t)n_col * b_ld + ka]) : 0.0f;
+                            sycl::group_barrier(it.get_group());
+#pragma unroll
+                            for (int kk = 0; kk < kT; ++kk) fsum += sA[lm][kk] * sB[ln][kk];
+                            sycl::group_barrier(it.get_group());
+                        }
+                        if (m < M && n < N) {
+                            const float sc_a = AS ? ld_scale_any(AS, (int64_t)m * as_ld + (k_base / a_grp), as_dt) : 1.0f;
+                            const float sc_b = BS ? ld_scale_any(BS, bs_row + g, bs_dt) : 1.0f;
+                            acc += fsum * (sc_a * sc_b);
+                        }
+                    }
+                    if (m < M && n < N) Y[(int64_t)m * y_ld + n] = f2bf(acc);
+                });
+        });
+        return RAD_OK;
+    } catch (...) {
+        return RAD_E_DEVICE;
+    }
+}
+
+template <bool W4A8>
+int launch_gemm_nt_q_w4_tiled(sycl::queue& q, const void* A, uint32_t a_dt,
+                              const void* AS, uint32_t as_dt, int a_grp,
+                              const uint8_t* B, const uint32_t* BS,
+                              uint16_t* Y, int M, int N, int K, int G,
+                              int64_t a_ld, int64_t as_ld, int64_t b_ld, int64_t bs_ld, int64_t y_ld) {
+    constexpr int kT = 16;
+    const size_t gm = (size_t)((M + kT - 1) / kT) * kT;
+    const size_t gn = (size_t)((N + kT - 1) / kT) * kT;
+    const int ng = K / G;
+    try {
+        q.submit([&](sycl::handler& h) {
+            sycl::local_accessor<float, 2> sA(sycl::range<2>(kT, kT), h);
+            sycl::local_accessor<float, 2> sB(sycl::range<2>(kT, kT), h);
+            h.parallel_for(
+                sycl::nd_range<2>(sycl::range<2>(gm, gn), sycl::range<2>(kT, kT)),
+                [=](sycl::nd_item<2> it) {
+                    const int lm = (int)it.get_local_id(0);
+                    const int ln = (int)it.get_local_id(1);
+                    const int m  = (int)it.get_group(0) * kT + lm;
+                    const int n  = (int)it.get_group(1) * kT + ln;
+                    const int n_col = (int)it.get_group(1) * kT + lm;
+                    float acc = 0.0f;
+                    for (int g = 0; g < ng; ++g) {
+                        const int k_base = g * G;
+                        float sc_n = 0.0f, zv_n = 0.0f;
+                        if (n_col < N) {
+                            const uint32_t pair = BS[(int64_t)n_col * bs_ld + g];
+                            sc_n = h2f((uint16_t)(pair & 0xffffu));
+                            zv_n = (float)(int32_t)(pair >> 16);
+                        }
+                        float fsum = 0.0f;
+                        for (int k0 = 0; k0 < G; k0 += kT) {
+                            const int ka = k_base + k0 + ln;
+                            float av = 0.0f;
+                            if (m < M && ka < K) {
+                                if constexpr (W4A8) {
+                                    av = (float)reinterpret_cast<const int8_t*>(A)[(int64_t)m * a_ld + ka];
+                                } else {
+                                    const uint16_t raw = reinterpret_cast<const uint16_t*>(A)[(int64_t)m * a_ld + ka];
+                                    av = (a_dt == RAD_F16) ? h2f(raw) : bf2f(raw);
+                                }
+                            }
+                            sA[lm][ln] = av;
+                            float wv = 0.0f;
+                            if (n_col < N && ka < K) {
+                                const uint8_t pk = B[(int64_t)n_col * b_ld + (ka >> 1)];
+                                const int nib = (ka & 1) ? (pk >> 4) : (pk & 0xfu);
+                                wv = ((float)nib - zv_n) * sc_n;
+                            }
+                            sB[lm][ln] = wv;
+                            sycl::group_barrier(it.get_group());
+#pragma unroll
+                            for (int kk = 0; kk < kT; ++kk) fsum += sA[lm][kk] * sB[ln][kk];
+                            sycl::group_barrier(it.get_group());
+                        }
+                        if (m < M && n < N) {
+                            if constexpr (W4A8) {
+                                const float sc_a = AS ? ld_scale_any(AS, (int64_t)m * as_ld + (k_base / a_grp), as_dt) : 1.0f;
+                                acc += fsum * sc_a;
+                            } else {
+                                acc += fsum;
+                            }
+                        }
+                    }
+                    if (m < M && n < N) Y[(int64_t)m * y_ld + n] = f2bf(acc);
+                });
+        });
+        return RAD_OK;
+    } catch (...) {
+        return RAD_E_DEVICE;
+    }
+}
+
 /* Subgroup-vectorized Quantized GEMM covering all 5 mode classes (7 Radiance dtypes).
  * Uses hardware sub-group reduction (zero SLM barriers!) + 4-byte/8-byte vectorized inner loads. */
 template <int MODE>
-int launch_gemm_nt_q_part(sycl::queue& q, const void* A, uint32_t a_dt, const float* AS, int a_grp,
+int launch_gemm_nt_q_part(sycl::queue& q, const void* A, uint32_t a_dt, const void* AS, uint32_t as_dt, int a_grp,
                           const void* B, const void* BS, uint32_t bs_dt, int bs_rblk, uint16_t* Y,
                           int M, int N, int K, int G, int64_t a_ld, int64_t as_ld, int64_t b_ld,
                           int64_t bs_ld, int64_t y_ld) {
@@ -319,7 +454,7 @@ int launch_gemm_nt_q_part(sycl::queue& q, const void* A, uint32_t a_dt, const fl
                     } else {
                         for (int i = lane; i < G; i += kSg) isum += (int32_t)ar[k0 + i] * (int32_t)br[k0 + i];
                     }
-                    const float sc_a = AS ? AS[(int64_t)m * as_ld + (k0 / a_grp)] : 1.0f;
+                    const float sc_a = AS ? ld_scale_any(AS, (int64_t)m * as_ld + (k0 / a_grp), as_dt) : 1.0f;
                     const float sc_b = BS ? ld_scale_any(BS, bs_row + g, bs_dt) : 1.0f;
                     acc += (float)isum * (sc_a * sc_b);
                 }
@@ -350,7 +485,7 @@ int launch_gemm_nt_q_part(sycl::queue& q, const void* A, uint32_t a_dt, const fl
                         const auto* ar = reinterpret_cast<const uint8_t*>(A) + (int64_t)m * a_ld;
                         for (int i = lane; i < G; i += kSg) fsum += e4m3_to_f(ar[k0 + i]) * e4m3_to_f(br[k0 + i]);
                     }
-                    const float sc_a = AS ? AS[(int64_t)m * as_ld + (k0 / a_grp)] : 1.0f;
+                    const float sc_a = AS ? ld_scale_any(AS, (int64_t)m * as_ld + (k0 / a_grp), as_dt) : 1.0f;
                     const float sc_b = BS ? ld_scale_any(BS, bs_row + g, bs_dt) : 1.0f;
                     acc += fsum * (sc_a * sc_b);
                 }
@@ -372,7 +507,7 @@ int launch_gemm_nt_q_part(sycl::queue& q, const void* A, uint32_t a_dt, const fl
                         fsum = e4m3_to_f(ar[k_even])     * fp4_to_f(pk & 0xfu) +
                                e4m3_to_f(ar[k_even + 1]) * fp4_to_f(pk >> 4);
                     }
-                    const float sc_a = AS ? AS[(int64_t)m * as_ld + (k0 / a_grp)] : 1.0f;
+                    const float sc_a = AS ? ld_scale_any(AS, (int64_t)m * as_ld + (k0 / a_grp), as_dt) : 1.0f;
                     const float sc_b = BS ? ld_scale_any(BS, bs_row + g, bs_dt) : 1.0f;
                     acc += fsum * (sc_a * sc_b);
                 }
@@ -383,7 +518,7 @@ int launch_gemm_nt_q_part(sycl::queue& q, const void* A, uint32_t a_dt, const fl
                 for (int g = 0; g < ng; ++g) {
                     const uint32_t pair = sz[g];
                     const float sc = h2f((uint16_t)(pair & 0xffffu));
-                    const float zp = h2f((uint16_t)(pair >> 16));
+                    const float zv = (float)(int32_t)(pair >> 16);
                     const int k0 = g * G;
                     float fsum = 0.0f;
                     for (int b = lane; b < (G >> 1); b += kSg) {
@@ -391,10 +526,10 @@ int launch_gemm_nt_q_part(sycl::queue& q, const void* A, uint32_t a_dt, const fl
                         const int ke = k0 + b * 2;
                         const float a0 = (a_dt == RAD_F16) ? h2f(ar[ke])     : bf2f(ar[ke]);
                         const float a1 = (a_dt == RAD_F16) ? h2f(ar[ke + 1]) : bf2f(ar[ke + 1]);
-                        fsum += a0 * ((float)(pk & 0xfu) * sc + zp) +
-                                a1 * ((float)(pk >> 4)   * sc + zp);
+                        fsum += a0 * ((float)(pk & 0xfu) - zv) +
+                                a1 * ((float)(pk >> 4)   - zv);
                     }
-                    acc += fsum;
+                    acc += fsum * sc;
                 }
             } else if constexpr (MODE == XQ_W4A8I8) {
                 const auto* ar = reinterpret_cast<const int8_t*>(A) + (int64_t)m * a_ld;
@@ -403,7 +538,7 @@ int launch_gemm_nt_q_part(sycl::queue& q, const void* A, uint32_t a_dt, const fl
                 for (int g = 0; g < ng; ++g) {
                     const uint32_t pair = sz[g];
                     const float sc = h2f((uint16_t)(pair & 0xffffu));
-                    const float zp = h2f((uint16_t)(pair >> 16));
+                    const int32_t zv = (int32_t)(pair >> 16);
                     const int k0 = g * G;
                     int32_t qdot = 0, asum = 0;
                     for (int b = lane; b < (G >> 1); b += kSg) {
@@ -413,8 +548,8 @@ int launch_gemm_nt_q_part(sycl::queue& q, const void* A, uint32_t a_dt, const fl
                         qdot += a0 * (int32_t)(pk & 0xfu) + a1 * (int32_t)(pk >> 4);
                         asum += a0 + a1;
                     }
-                    const float sc_a = AS ? AS[(int64_t)m * as_ld + (k0 / a_grp)] : 1.0f;
-                    acc += ((float)qdot * sc + (float)asum * zp) * sc_a;
+                    const float sc_a = AS ? ld_scale_any(AS, (int64_t)m * as_ld + (k0 / a_grp), as_dt) : 1.0f;
+                    acc += (float)(qdot - zv * asum) * sc * sc_a;
                 }
             }
 
@@ -435,7 +570,10 @@ int launch_gemm_nt_q_common(const RadArgs* a, RadStream stream, int mode) {
     if (!A || !B || !Y) return RAD_E_INVAL;
     if (opt(a, 5) || opt(a, 6)) return RAD_E_UNSUPPORTED;
     if (Y->dtype != RAD_BF16) return RAD_E_DTYPE;
-    if (AS && AS->dtype != RAD_F32) return RAD_E_DTYPE;
+    if (AS && AS->dtype != RAD_F32 && AS->dtype != RAD_E8M0 && AS->dtype != RAD_U8)
+        return RAD_E_DTYPE;
+    const uint32_t as_dt = AS ? AS->dtype : RAD_F32;
+    const size_t as_eb = (as_dt == RAD_F32) ? 4 : 1;
 
     int64_t G = geti_or(a, "group", mode == XQ_MXFP4 ? 32 : 128);
     const int64_t K = geti_or(a, "K", B->rank >= 2 ? B->shape[B->rank - 1] : 0);
@@ -499,29 +637,30 @@ int launch_gemm_nt_q_common(const RadArgs* a, RadStream stream, int mode) {
         if (n1 <= n0) continue;
         const int64_t pn = n1 - n0;
         const void* a_ptr  = reinterpret_cast<const uint8_t*>(A->data) + (size_t)p * K * a_eb;
-        const float* as_ptr = AS ? (reinterpret_cast<const float*>(AS->data) + (size_t)p * as_part) : nullptr;
+        const void* as_ptr = AS ? (reinterpret_cast<const uint8_t*>(AS->data) + (size_t)p * as_part * as_eb) : nullptr;
         const void* b_ptr  = reinterpret_cast<const uint8_t*>(B->data) + (size_t)n0 * b_ld;
         const void* bs_ptr = BS ? (reinterpret_cast<const uint8_t*>(BS->data) + (size_t)(n0 / bs_rblk) * bs_ld * bs_eb) : nullptr;
         uint16_t* y_ptr    = reinterpret_cast<uint16_t*>(Y->data) + (size_t)n0;
         int rc = RAD_E_UNSUPPORTED;
 #ifdef XPU_HAVE_ONEDNN
-        if (M > 8) {
+        if (M > 8 && as_dt == RAD_F32) {
+            const float* as_f = reinterpret_cast<const float*>(as_ptr);
             bool ok = false;
             if (mode == XQ_I8A8)
-                ok = onednn_engine().try_i8a8(*q, a_ptr, a_ld, as_ptr, as_ld, a_grp, b_ptr, b_ld,
+                ok = onednn_engine().try_i8a8(*q, a_ptr, a_ld, as_f, as_ld, a_grp, b_ptr, b_ld,
                                               bs_ptr, bs_ld, bs_dt, bs_rblk, y_ptr, y_ld, M, pn, K, (int)G);
             else if (mode == XQ_FP8A8)
-                ok = onednn_engine().try_fp8(*q, a_ptr, A->dtype, a_ld, as_ptr, as_ld, a_grp,
+                ok = onednn_engine().try_fp8(*q, a_ptr, A->dtype, a_ld, as_f, as_ld, a_grp,
                                              b_ptr, b_ld, bs_ptr, bs_ld, bs_dt, bs_rblk,
                                              y_ptr, y_ld, M, pn, K, (int)G);
             else if (mode == XQ_MXFP4)
-                ok = onednn_engine().try_mxfp4(*q, a_ptr, A->dtype, a_ld, as_ptr, as_ld, a_grp,
+                ok = onednn_engine().try_mxfp4(*q, a_ptr, A->dtype, a_ld, as_f, as_ld, a_grp,
                                                b_ptr, b_ld, bs_ptr, bs_ld, bs_dt, bs_rblk,
                                                y_ptr, y_ld, M, pn, K, (int)G);
             if (ok) continue;
         }
 #endif
-        if (M > 8 && dev_caps(*q).has_xmx) {
+        if (M > 8 && dev_caps(*q).has_xmx && as_dt == RAD_F32) {
             if (mode == XQ_W4A16) {
                 rc = xpu_launch_gemm_w4a16_xmx(
                     *q, reinterpret_cast<const uint16_t*>(a_ptr), A->dtype,
@@ -530,38 +669,60 @@ int launch_gemm_nt_q_common(const RadArgs* a, RadStream stream, int mode) {
                 if (rc == RAD_OK) continue;
             } else if (mode == XQ_W4A8I8) {
                 rc = xpu_launch_gemm_w4a8_xmx(
-                    *q, reinterpret_cast<const int8_t*>(a_ptr), as_ptr, a_grp,
+                    *q, reinterpret_cast<const int8_t*>(a_ptr), reinterpret_cast<const float*>(as_ptr), a_grp,
                     reinterpret_cast<const uint8_t*>(b_ptr), reinterpret_cast<const uint32_t*>(bs_ptr),
                     y_ptr, (int)M, (int)pn, (int)K, (int)G, a_ld, as_ld, b_ld, bs_ld, y_ld);
                 if (rc == RAD_OK) continue;
             }
         }
         if (mode == XQ_I8A8) {
-            if (M >= 16 && (G % 16) == 0)
-                rc = launch_gemm_nt_q_i8_tiled(*q, reinterpret_cast<const int8_t*>(a_ptr), as_ptr,
+            if (M >= 16 && (G % 16) == 0 && as_dt == RAD_F32)
+                rc = launch_gemm_nt_q_i8_tiled(*q, reinterpret_cast<const int8_t*>(a_ptr),
+                                               reinterpret_cast<const float*>(as_ptr),
                                                a_grp, reinterpret_cast<const int8_t*>(b_ptr), bs_ptr,
                                                bs_dt, bs_rblk, y_ptr, (int)M, (int)pn, (int)K, (int)G,
                                                a_ld, as_ld, b_ld, bs_ld, y_ld);
             else
-                rc = launch_gemm_nt_q_part<XQ_I8A8>(*q, a_ptr, A->dtype, as_ptr, a_grp, b_ptr, bs_ptr,
+                rc = launch_gemm_nt_q_part<XQ_I8A8>(*q, a_ptr, A->dtype, as_ptr, as_dt, a_grp, b_ptr, bs_ptr,
                                                     bs_dt, bs_rblk, y_ptr, (int)M, (int)pn, (int)K, (int)G,
                                                     a_ld, as_ld, b_ld, bs_ld, y_ld);
-        } else if (mode == XQ_FP8A8)
-            rc = launch_gemm_nt_q_part<XQ_FP8A8>(*q, a_ptr, A->dtype, as_ptr, a_grp, b_ptr, bs_ptr,
+        } else if (mode == XQ_FP8A8) {
+            if (M >= 16 && (G % 16) == 0)
+                rc = launch_gemm_nt_q_fp8_tiled(*q, a_ptr, A->dtype, as_ptr, as_dt, a_grp,
+                                                reinterpret_cast<const uint8_t*>(b_ptr), bs_ptr,
+                                                bs_dt, bs_rblk, y_ptr, (int)M, (int)pn, (int)K, (int)G,
+                                                a_ld, as_ld, b_ld, bs_ld, y_ld);
+            else
+                rc = launch_gemm_nt_q_part<XQ_FP8A8>(*q, a_ptr, A->dtype, as_ptr, as_dt, a_grp, b_ptr, bs_ptr,
+                                                     bs_dt, bs_rblk, y_ptr, (int)M, (int)pn, (int)K, (int)G,
+                                                     a_ld, as_ld, b_ld, bs_ld, y_ld);
+        } else if (mode == XQ_MXFP4)
+            rc = launch_gemm_nt_q_part<XQ_MXFP4>(*q, a_ptr, A->dtype, as_ptr, as_dt, a_grp, b_ptr, bs_ptr,
                                                  bs_dt, bs_rblk, y_ptr, (int)M, (int)pn, (int)K, (int)G,
                                                  a_ld, as_ld, b_ld, bs_ld, y_ld);
-        else if (mode == XQ_MXFP4)
-            rc = launch_gemm_nt_q_part<XQ_MXFP4>(*q, a_ptr, A->dtype, as_ptr, a_grp, b_ptr, bs_ptr,
-                                                 bs_dt, bs_rblk, y_ptr, (int)M, (int)pn, (int)K, (int)G,
-                                                 a_ld, as_ld, b_ld, bs_ld, y_ld);
-        else if (mode == XQ_W4A16)
-            rc = launch_gemm_nt_q_part<XQ_W4A16>(*q, a_ptr, A->dtype, as_ptr, a_grp, b_ptr, bs_ptr,
-                                                 bs_dt, bs_rblk, y_ptr, (int)M, (int)pn, (int)K, (int)G,
-                                                 a_ld, as_ld, b_ld, bs_ld, y_ld);
-        else if (mode == XQ_W4A8I8)
-            rc = launch_gemm_nt_q_part<XQ_W4A8I8>(*q, a_ptr, A->dtype, as_ptr, a_grp, b_ptr, bs_ptr,
-                                                  bs_dt, bs_rblk, y_ptr, (int)M, (int)pn, (int)K, (int)G,
-                                                  a_ld, as_ld, b_ld, bs_ld, y_ld);
+        else if (mode == XQ_W4A16) {
+            if (M >= 16 && (G % 16) == 0)
+                rc = launch_gemm_nt_q_w4_tiled<false>(*q, a_ptr, A->dtype, as_ptr, as_dt, a_grp,
+                                                      reinterpret_cast<const uint8_t*>(b_ptr),
+                                                      reinterpret_cast<const uint32_t*>(bs_ptr),
+                                                      y_ptr, (int)M, (int)pn, (int)K, (int)G,
+                                                      a_ld, as_ld, b_ld, bs_ld, y_ld);
+            else
+                rc = launch_gemm_nt_q_part<XQ_W4A16>(*q, a_ptr, A->dtype, as_ptr, as_dt, a_grp, b_ptr, bs_ptr,
+                                                     bs_dt, bs_rblk, y_ptr, (int)M, (int)pn, (int)K, (int)G,
+                                                     a_ld, as_ld, b_ld, bs_ld, y_ld);
+        } else if (mode == XQ_W4A8I8) {
+            if (M >= 16 && (G % 16) == 0)
+                rc = launch_gemm_nt_q_w4_tiled<true>(*q, a_ptr, A->dtype, as_ptr, as_dt, a_grp,
+                                                     reinterpret_cast<const uint8_t*>(b_ptr),
+                                                     reinterpret_cast<const uint32_t*>(bs_ptr),
+                                                     y_ptr, (int)M, (int)pn, (int)K, (int)G,
+                                                     a_ld, as_ld, b_ld, bs_ld, y_ld);
+            else
+                rc = launch_gemm_nt_q_part<XQ_W4A8I8>(*q, a_ptr, A->dtype, as_ptr, as_dt, a_grp, b_ptr, bs_ptr,
+                                                      bs_dt, bs_rblk, y_ptr, (int)M, (int)pn, (int)K, (int)G,
+                                                      a_ld, as_ld, b_ld, bs_ld, y_ld);
+        }
         if (rc != RAD_OK) return rc;
     }
     return RAD_OK;

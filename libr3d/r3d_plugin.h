@@ -547,15 +547,14 @@ int64_t r3d_rad_attn_qrow_decode_h256_gqa2_i8_scratch(const RadArgs* a);
 
 /* --- r3dh_attn_window.hip: libhalo's windowed paged attention at the geometries RDNA3 asks, renamed. */
 int     r3dh_rad_attn_prefill_h128_gqa8_bf16(const RadArgs* a, RadStream s);
-int     r3dh_rad_attn_window_h128_gqa8_bf16(const RadArgs* a, RadStream s);
-int     r3dh_rad_attn_window_h128_gqa8_i8  (const RadArgs* a, RadStream s);
-int     r3dh_rad_attn_window_h128_gqa16_bf16(const RadArgs* a, RadStream s);
-int     r3dh_rad_attn_window_h128_gqa16_fp8 (const RadArgs* a, RadStream s);
-int     r3dh_rad_attn_window_h128_gqa16_i8  (const RadArgs* a, RadStream s);
-int     r3dh_rad_attn_window_h256_gqa2_bf16(const RadArgs* a, RadStream s);
-int     r3dh_rad_attn_window_h256_gqa2_i8  (const RadArgs* a, RadStream s);
-int     r3dh_rad_attn_window_h512_gqa8_bf16(const RadArgs* a, RadStream s);
-int     r3dh_rad_attn_window_h512_gqa8_i8  (const RadArgs* a, RadStream s);
+#define R3DH_WIN_DECL(HD, G)                                                                       \
+    int r3dh_rad_attn_window_h##HD##_gqa##G##_bf16(const RadArgs* a, RadStream s);                 \
+    int r3dh_rad_attn_window_h##HD##_gqa##G##_fp8 (const RadArgs* a, RadStream s);                 \
+    int r3dh_rad_attn_window_h##HD##_gqa##G##_i8  (const RadArgs* a, RadStream s);
+R3DH_WIN_DECL(128, 1) R3DH_WIN_DECL(128, 4) R3DH_WIN_DECL(128, 8) R3DH_WIN_DECL(128, 16)
+R3DH_WIN_DECL(256, 1) R3DH_WIN_DECL(256, 2) R3DH_WIN_DECL(256, 4) R3DH_WIN_DECL(256, 8)
+R3DH_WIN_DECL(512, 1) R3DH_WIN_DECL(512, 2) R3DH_WIN_DECL(512, 4) R3DH_WIN_DECL(512, 8) R3DH_WIN_DECL(512, 16)
+#undef R3DH_WIN_DECL
 /* The tree verify: the same kernel with TREE, reading spec_parent as its ninth operand. */
 int     r3dh_rad_attn_window_tree_h256_gqa2_bf16(const RadArgs* a, RadStream s);
 int     r3dh_rad_attn_window_tree_h256_gqa2_i8   (const RadArgs* a, RadStream s);

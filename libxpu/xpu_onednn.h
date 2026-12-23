@@ -178,7 +178,7 @@ public:
                    uint32_t bs_dt, int bs_rblk, void* Y, int64_t ldc,
                    int64_t M, int64_t N, int64_t K, int G) {
         if (!dev_caps(q).has_xmx) return false;
-        if (G != 32 || bs_rblk != 1 || bs_dt != RAD_U8 || !BS) return false;
+        if (G != 32 || bs_rblk != 1 || (bs_dt != RAD_U8 && bs_dt != RAD_E8M0) || !BS) return false;
         if (a_dt != RAD_F8E4M3 && a_dt != RAD_BF16) return false;
         OneDnnKey key{};
         key.M = M; key.N = N; key.K = K;

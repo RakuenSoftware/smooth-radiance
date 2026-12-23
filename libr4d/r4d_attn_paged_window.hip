@@ -1250,7 +1250,8 @@ static int launch_attn(const RadArgs* a, RadStream stream, bool sink = false) {
     if (FWD && (causal != 0 || window == 0)) return RAD_E_SHAPE;
 
     if (q->dtype != RAD_BF16 || o->dtype != RAD_BF16) return RAD_E_DTYPE;
-    if (kv->dtype != (uint32_t)(KV8 ? RAD_I8 : RAD_BF16)) return RAD_E_DTYPE;
+    if (kv->dtype != (uint32_t)(KV8 == 2 ? RAD_I8 : KV8 == 1 ? RAD_F8E4M3 : RAD_BF16))
+        return RAD_E_DTYPE;
     if (bt->dtype != RAD_I32 || su->dtype != RAD_I32 || (cu && cu->dtype != RAD_I32)) return RAD_E_DTYPE;
     if ((kd && kd->dtype != RAD_F32) || (vd && vd->dtype != RAD_F32)) return RAD_E_DTYPE;
     if (sk && sk->dtype != RAD_F32) return RAD_E_DTYPE;
@@ -1435,10 +1436,13 @@ static int launch_attn(const RadArgs* a, RadStream stream, bool sink = false) {
 /* ------------------------------------------------------------------ the exported entry points */
 extern "C" {
 
-/* Each geometry at the bf16 cache and at the int8 one (kv_store_i8's layout, KV8 2). */
+/* Each geometry at bf16 (KV8 0), fp8-e4m3 (KV8 1, hw v_cvt_pk_f32_fp8), and int8 (KV8 2). */
 #define R4D_WIN_DEF(HD, G)                                                                        \
     int r4d_rad_attn_window_h##HD##_gqa##G##_bf16(const RadArgs* a, RadStream s) {                \
         return r4d_win::launch_attn<HD, G, 0>(a, s);                                              \
+    }                                                                                             \
+    int r4d_rad_attn_window_h##HD##_gqa##G##_fp8(const RadArgs* a, RadStream s) {                 \
+        return r4d_win::launch_attn<HD, G, 1>(a, s);                                              \
     }                                                                                             \
     int r4d_rad_attn_window_h##HD##_gqa##G##_i8(const RadArgs* a, RadStream s) {                  \
         return r4d_win::launch_attn<HD, G, 2>(a, s);                                              \
