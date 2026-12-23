@@ -2273,6 +2273,7 @@ static MoeScaleGrid moe_scale_grid(const RadParam* p, int n_p, int64_t g) {
     auto is = [&](const char* s) { return d && std::strcmp(d, s) == 0; };
     if (is("fp8a8") || is("fp8a8f32")) return { g, g };
     if (is("mxfp4a8") || is("mxfp8a8")) return { 1, 32 };
+    if (is("nvfp4a8")) return { 1, 16 };
     if (is("w4a8") || is("w4a8h") || is("w4nla8h")) return { 1, g };
     if (is("w4nl64a8h") || is("w5nl64a8h") || is("w6nl64a8h")) return { 1, g / 2 };
     if (is("w4nl32a8h")) return { 1, g / 4 };
@@ -2317,14 +2318,15 @@ static int moe_gemm_q_classes(const RadParam* p, int n_p, int operand, const cha
     const char* kind = gs(p, n_p, "dtype");
     const bool mx4 = kind && !std::strcmp(kind, "mxfp4a8");
     const bool mx8 = kind && !std::strcmp(kind, "mxfp8a8");
+    const bool nv4 = kind && !std::strcmp(kind, "nvfp4a8");
     const bool mx  = mx4 || mx8;
-    const uint32_t SD = (ncls == 2 && kind && !std::strcmp(kind, "fp8a8f32")) ? (uint32_t)RAD_F32 : D;
+    const uint32_t SD = (nv4 || (ncls == 2 && kind && !std::strcmp(kind, "fp8a8f32"))) ? (uint32_t)RAD_F32 : D;
     const MoeCodes cd = moe_codes(p, n_p);
     const int64_t ag = GD("a_group", g) > 0 ? GD("a_group", g) : g;
     Opd o;
     auto cls = [&](int q) {
         const int64_t nq = (ne + ncls - 1 - q) / ncls;
-        o.t(mx4 ? (uint32_t)RAD_FP4E2M1 : mx8 ? (uint32_t)RAD_F8E4M3 : cd.w, { nq, Nc[q], Kc[q] });
+        o.t((mx4 || nv4) ? (uint32_t)RAD_FP4E2M1 : mx8 ? (uint32_t)RAD_F8E4M3 : cd.w, { nq, Nc[q], Kc[q] });
         if (mx) o.t_idx_dt(RAD_U8, { nq, Nc[q], (Kc[q] + 31) / 32 }, 0, 127, 0);
         else    o.t(SD, { nq, (Nc[q] + sg.rows - 1) / sg.rows, (Kc[q] + sg.k - 1) / sg.k });
     };

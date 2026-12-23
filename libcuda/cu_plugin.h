@@ -74,6 +74,7 @@ int cu_rad_moe_gemm_bf16(const RadArgs*, RadStream);
 int cu_rad_moe_gemm_i8a8h(const RadArgs*, RadStream);
 int cu_rad_moe_gemm_fp8a8(const RadArgs*, RadStream);
 int cu_rad_moe_gemm_mxfp4a8(const RadArgs*, RadStream);
+int cu_rad_moe_gemm_nvfp4a8(const RadArgs*, RadStream);
 int cu_rad_router_gemm_topk_scatter(const RadArgs*, RadStream);
 
 /* --- Native Multi-GPU Collectives (cu_collectives.cu, cu_nccl.cpp) --- */
