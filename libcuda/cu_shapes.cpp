@@ -148,6 +148,26 @@ int cu_shape_kv_store(const RadParam* p, int n_p, int operand, RadOpdDesc* out) 
     CU_PICK(list);
 }
 
+int cu_shape_qkv_norm_rope(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), hd = gi(p, n_p, "head_dim", 0);
+    const int64_t nq = gi(p, n_p, "n_head", 0), nkv = gi(p, n_p, "n_head_kv", 0);
+    if (M <= 0 || hd <= 0 || nkv <= 0) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc list[] = {
+        opd((uint32_t)RAD_BF16, M, (nq ? nq : nkv) * hd),
+        opd((uint32_t)RAD_BF16, M, nkv * hd),
+        opd((uint32_t)RAD_BF16, M, nkv * hd),
+        opd_idx(M, 0, 32768),
+        opd((uint32_t)RAD_F32, hd),
+        opd((uint32_t)RAD_F32, hd),
+    };
+    CU_PICK(list);
+}
+
+int cu_shape_qkv_norm_rope_kv_store(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    return operand < 6 ? cu_shape_qkv_norm_rope(p, n_p, operand, out)
+                       : cu_shape_kv_store(p, n_p, operand - 4, out);
+}
+
 int cu_shape_gemm_bf16(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const uint32_t D = act_dt(p, n_p);
     const int64_t M = gi(p, n_p, "M", 0), N = gi(p, n_p, "N", 0), K = gi(p, n_p, "K", 0);

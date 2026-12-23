@@ -1750,6 +1750,372 @@ extern "C" int cu_rad_kv_store_fp8(const RadArgs* a, RadStream stream) {
     return cudaGetLastError() == cudaSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 
+/* ================================================================== 11. qkv_norm_rope[_kv_store] (PDL)
+ * Fused per-head Q/K RMSNorm + optional V unit-gain RMSNorm (or V-from-raw-K) + NeoX RoPE
+ * (rotary or proportional head ladder) + optional paged KV cache store (bf16 / i8 / fp8_e4m3).
+ * 1 warp (32 threads) per (token, head) -> high SM parallelism at decode M=1..16, PDL-chained,
+ * byte-identical to standalone norm + rope + kv_store. */
+namespace {
+
+template <int KV>
+__device__ __forceinline__ void cu_qkv_put_kv(
+    void* __restrict__ kvc, size_t off, size_t soff,
+    const uint16_t* vals, int E, uint32_t lane, float inv) {
+    if constexpr (KV == 2) {
+        uint16_t* dst = reinterpret_cast<uint16_t*>(kvc) + off;
+#pragma unroll
+        for (int j = 0; j < 16; ++j)
+            if (j < E) dst[lane + 32u * (uint32_t)j] = vals[j];
+    } else if constexpr (KV == 1) {
+        uint8_t* dst = reinterpret_cast<uint8_t*>(kvc) + off;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+#pragma unroll
+        for (int j = 0; j < 16; j += 2) {
+            if (j + 1 < E) {
+                const float f0 = bf16_to_f32(vals[j]) * inv;
+                const float f1 = bf16_to_f32(vals[j + 1]) * inv;
+                uint16_t pk;
+                asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;" : "=h"(pk) : "f"(f0), "f"(f1));
+                dst[lane + 32u * (uint32_t)j]       = (uint8_t)(pk & 0xFFu);
+                dst[lane + 32u * (uint32_t)(j + 1)] = (uint8_t)(pk >> 8);
+            } else if (j < E) {
+                const float f0 = bf16_to_f32(vals[j]) * inv;
+                uint16_t pk;
+                asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;" : "=h"(pk) : "f"(f0), "f"(0.0f));
+                dst[lane + 32u * (uint32_t)j] = (uint8_t)(pk & 0xFFu);
+            }
+        }
+#else
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            if (j < E) {
+                const float f = fminf(fmaxf(bf16_to_f32(vals[j]) * inv, -448.0f), 448.0f);
+                dst[lane + 32u * (uint32_t)j] = f32_to_e4m3(f);
+            }
+        }
+#endif
+    } else if constexpr (KV == 3) {
+        float am = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 16; ++j)
+            if (j < E) am = fmaxf(am, fabsf(bf16_to_f32(vals[j])));
+        am = wave_max(am);
+        const uint16_t s16 = f32_to_f16(fminf(am / 127.0f, 515.0f));
+        const float sc = f16_to_f32(s16);
+        uint8_t* dst = reinterpret_cast<uint8_t*>(kvc) + off;
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            if (j < E) {
+                const float r = sc > 0.0f ? rintf(bf16_to_f32(vals[j]) / sc) : 0.0f;
+                dst[lane + 32u * (uint32_t)j] = (uint8_t)(int8_t)(int)fminf(fmaxf(r, -127.0f), 127.0f);
+            }
+        }
+        if (lane == 0u) *reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(kvc) + soff) = s16;
+    }
+}
+
+template <bool WF32, bool VK, int KV>
+__global__ __launch_bounds__(32) void cu_qkv_norm_rope_kv_kernel(
+    uint16_t* __restrict__ q, uint16_t* __restrict__ k, uint16_t* __restrict__ v,
+    const int32_t* __restrict__ pos, const void* __restrict__ qw, const void* __restrict__ kw,
+    uint32_t hd, uint32_t nq, uint32_t nkv, uint32_t q_ld, uint32_t k_ld, uint32_t v_ld,
+    float eps, float wadd, uint32_t rot_l, uint32_t nfreq, int den, float theta, float rscale,
+    uint32_t n_pos, uint32_t m_rows, const int32_t* __restrict__ slot, void* __restrict__ kvc,
+    uint32_t n_slot, uint32_t block_size, uint32_t n_blocks, float k_inv, float v_inv,
+    uint32_t vnorm) {
+    constexpr int kMaxE = 16;
+    __shared__ uint16_t s_nb[512];
+
+    const uint32_t m    = blockIdx.x;
+    const uint32_t hh   = blockIdx.y;
+    const uint32_t lane = threadIdx.x;
+    if (m >= m_rows) return;
+
+    pdl_wait();
+
+    const int E = (int)(hd >> 5);
+    const size_t row_stride = (KV == 3) ? (size_t)(2u * hd + 4u) : (size_t)(2u * hd);
+    size_t base = 0;
+    bool put = false;
+    if constexpr (KV != 0) {
+        if (m < n_slot) {
+            const int32_t sl = slot[m];
+            if (sl >= 0) {
+                const uint32_t blk = (uint32_t)sl / block_size;
+                const uint32_t off = (uint32_t)sl - blk * block_size;
+                if (blk < n_blocks) {
+                    put = true;
+                    base = ((size_t)blk * nkv * block_size + (size_t)off) * row_stride;
+                }
+            }
+        }
+    }
+    const size_t head_step = (size_t)block_size * row_stride;
+
+    /* Separate V head (when !VK and either vnorm or KV store is active). */
+    if (hh >= nq + nkv) {
+        const uint32_t h = hh - nq - nkv;
+        uint16_t* vp = v + (size_t)m * v_ld + (size_t)h * hd;
+        uint16_t vout[kMaxE];
+        if (vnorm) {
+            float xv[kMaxE], ss = 0.0f;
+#pragma unroll
+            for (int j = 0; j < kMaxE; ++j) {
+                if (j < E) {
+                    xv[j] = bf16_to_f32(vp[lane + 32u * (uint32_t)j]);
+                    ss += xv[j] * xv[j];
+                }
+            }
+            const float sv = rsqrtf(wave_sum(ss) / (float)hd + eps);
+#pragma unroll
+            for (int j = 0; j < kMaxE; ++j) {
+                if (j < E) {
+                    vout[j] = f32_to_bf16(xv[j] * sv);
+                    vp[lane + 32u * (uint32_t)j] = vout[j];
+                }
+            }
+        } else if constexpr (KV != 0) {
+#pragma unroll
+            for (int j = 0; j < kMaxE; ++j)
+                if (j < E) vout[j] = vp[lane + 32u * (uint32_t)j];
+        }
+        if constexpr (KV != 0) {
+            if (put) {
+                const size_t r0 = base + (size_t)h * head_step;
+                cu_qkv_put_kv<KV>(kvc, r0 + hd, r0 + 2u * hd + 2u, vout, E, lane, v_inv);
+            }
+        }
+        pdl_launch_dependents();
+        return;
+    }
+
+    const bool isq = hh < nq;
+    const uint32_t h = isq ? hh : (hh - nq);
+    uint16_t* xp = isq ? (q + (size_t)m * q_ld + (size_t)h * hd)
+                       : (k + (size_t)m * k_ld + (size_t)h * hd);
+    const void* w = isq ? qw : kw;
+
+    float x[kMaxE], ss = 0.0f;
+#pragma unroll
+    for (int j = 0; j < kMaxE; ++j) {
+        if (j < E) {
+            x[j] = bf16_to_f32(xp[lane + 32u * (uint32_t)j]);
+            ss += x[j] * x[j];
+        }
+    }
+    const float sc = rsqrtf(wave_sum(ss) / (float)hd + eps);
+
+    uint16_t vout[kMaxE];
+    if constexpr (VK) {
+        if (!isq) {
+            uint16_t* vo = v + (size_t)m * v_ld + (size_t)h * hd;
+#pragma unroll
+            for (int j = 0; j < kMaxE; ++j) {
+                if (j < E) {
+                    vout[j] = f32_to_bf16(x[j] * sc);
+                    vo[lane + 32u * (uint32_t)j] = vout[j];
+                }
+            }
+        }
+    }
+
+    uint16_t nb[kMaxE];
+#pragma unroll
+    for (int j = 0; j < kMaxE; ++j) {
+        if (j < E) {
+            const uint32_t idx = lane + 32u * (uint32_t)j;
+            const float g = (WF32 ? reinterpret_cast<const float*>(w)[idx]
+                                  : bf16_to_f32(reinterpret_cast<const uint16_t*>(w)[idx])) + wadd;
+            nb[j] = f32_to_bf16(x[j] * sc * g);
+        }
+    }
+
+    uint16_t outv[kMaxE];
+    if (m < n_pos && rot_l > 0u) {
+        const float div = rscale != 0.0f ? rscale : 1.0f;
+        const float p0  = (float)pos[m] / div;
+        const uint32_t half = rot_l >> 1;
+        if ((rot_l & 63u) == 0u) {
+            const int hj = (int)(half >> 5);
+#pragma unroll
+            for (int j = 0; j < kMaxE; ++j)
+                if (j < E) outv[j] = nb[j];
+#pragma unroll
+            for (int j = 0; j < kMaxE / 2; ++j) {
+                if (j < hj) {
+                    const uint32_t i = lane + 32u * (uint32_t)j;
+                    const float inv = (i < nfreq) ? (1.0f / powf(theta, (float)(2u * i) / (float)den)) : 0.0f;
+                    float sn, cs;
+                    sincosf(p0 * inv, &sn, &cs);
+                    const float x0 = bf16_to_f32(nb[j]);
+                    const float x1 = bf16_to_f32(nb[j + hj]);
+                    outv[j]      = f32_to_bf16(x0 * cs - x1 * sn);
+                    outv[j + hj] = f32_to_bf16(x0 * sn + x1 * cs);
+                }
+            }
+        } else {
+#pragma unroll
+            for (int j = 0; j < kMaxE; ++j)
+                if (j < E) s_nb[lane + 32u * (uint32_t)j] = nb[j];
+            __syncwarp();
+            for (uint32_t i = lane; i < half; i += 32u) {
+                const float inv = (i < nfreq) ? (1.0f / powf(theta, (float)(2u * i) / (float)den)) : 0.0f;
+                float sn, cs;
+                sincosf(p0 * inv, &sn, &cs);
+                const float x0 = bf16_to_f32(s_nb[i]);
+                const float x1 = bf16_to_f32(s_nb[i + half]);
+                s_nb[i]        = f32_to_bf16(x0 * cs - x1 * sn);
+                s_nb[i + half] = f32_to_bf16(x0 * sn + x1 * cs);
+            }
+            __syncwarp();
+#pragma unroll
+            for (int j = 0; j < kMaxE; ++j)
+                if (j < E) outv[j] = s_nb[lane + 32u * (uint32_t)j];
+        }
+    } else {
+#pragma unroll
+        for (int j = 0; j < kMaxE; ++j)
+            if (j < E) outv[j] = nb[j];
+    }
+
+#pragma unroll
+    for (int j = 0; j < kMaxE; ++j)
+        if (j < E) xp[lane + 32u * (uint32_t)j] = outv[j];
+
+    if constexpr (KV != 0) {
+        if (!isq && put) {
+            const size_t r0 = base + (size_t)h * head_step;
+            cu_qkv_put_kv<KV>(kvc, r0, r0 + 2u * hd, outv, E, lane, k_inv);
+            if constexpr (VK) {
+                cu_qkv_put_kv<KV>(kvc, r0 + hd, r0 + 2u * hd + 2u, vout, E, lane, v_inv);
+            }
+        }
+    }
+    pdl_launch_dependents();
+}
+
+static int cu_qkv_norm_rope_launch(const RadArgs* a, RadStream stream, bool store) {
+    if (!a) return RAD_E_INVAL;
+    const RadTensor* q  = cu_opt(a, 0);
+    const RadTensor* k  = cu_opt(a, 1);
+    const RadTensor* v  = cu_opt(a, 2);
+    const RadTensor* ps = cu_opt(a, 3);
+    const RadTensor* qw = cu_opt(a, 4);
+    const RadTensor* kw = cu_opt(a, 5);
+    if (!q || !k || !v || !ps || !qw || !kw) return RAD_E_INVAL;
+    if (!cu_is_bf16(q) || !cu_is_bf16(k) || !cu_is_bf16(v)) return RAD_E_DTYPE;
+    if (ps->dtype != RAD_I32 || ps->rank != 1 || !cu_contig(ps)) return RAD_E_SHAPE;
+    if (qw->dtype != kw->dtype || (qw->dtype != RAD_BF16 && qw->dtype != RAD_F32)) return RAD_E_DTYPE;
+    if (!cu_contig(qw) || !cu_contig(kw)) return RAD_E_STRIDE;
+
+    const int64_t hd  = cu_geti_or(a, "head_dim", 0);
+    const int64_t nq  = cu_geti_or(a, "n_head", 0);
+    const int64_t nkv = cu_geti_or(a, "n_head_kv", 0);
+    const int64_t rot = cu_geti_or(a, "rotary_dim", hd);
+    const int64_t vk  = cu_geti_or(a, "v_from_k", 0);
+    const int64_t vn  = cu_geti_or(a, "v_norm", 1);
+    if (hd <= 0 || hd > 512 || (hd % 32) != 0) return RAD_E_SHAPE;
+    if (vk && !vn) return RAD_E_INVAL;
+    if (nq < 0 || nkv <= 0 || rot < 0 || rot > hd || (rot & 1)) return RAD_E_SHAPE;
+    if (cu_numel(qw) != hd || cu_numel(kw) != hd) return RAD_E_SHAPE;
+
+    const char* mode = cu_gets(a, "mode");
+    if (mode && std::strcmp(mode, "neox") != 0) return RAD_E_UNSUPPORTED;
+    if (rad_args_getf_or(a, "yarn_factor", 0.0) != 0.0) return RAD_E_UNSUPPORTED;
+    const char* lad = cu_gets(a, "ladder");
+    int64_t den = rot;
+    if (lad) {
+        if (std::strcmp(lad, "head") == 0) den = hd;
+        else if (std::strcmp(lad, "rotary") != 0) return RAD_E_UNSUPPORTED;
+    }
+    const int64_t nfreq = rot / 2;
+    const int64_t rot_l = (den == hd && rot < hd) ? hd : rot;
+
+    int64_t M = 0, Mk = 0, Mv = 0;
+    const int64_t q_ld = nq ? cu_rows_pitch(q, nq * hd, &M) : 0;
+    const int64_t k_ld = cu_rows_pitch(k, nkv * hd, &Mk);
+    const int64_t v_ld = cu_rows_pitch(v, nkv * hd, &Mv);
+    if (q_ld < 0 || k_ld < 0 || v_ld < 0) return RAD_E_STRIDE;
+    if (!nq) M = Mk;
+    const int64_t Mp = cu_numel(ps);
+    if (Mp <= 0 || M < Mp || Mk != M || Mv != M) return RAD_E_SHAPE;
+
+    int kvw = 0;
+    const RadTensor* sm = nullptr;
+    const RadTensor* kv = nullptr;
+    int64_t bs = 0, nblk = 0, nslot = 0;
+    float kinv = 1.0f, vinv = 1.0f;
+    if (store) {
+        sm = cu_opt(a, 6);
+        kv = cu_opt(a, 7);
+        if (!sm || !kv) return RAD_E_INVAL;
+        if ((sm->dtype != RAD_I32 && sm->dtype != RAD_U32) || !cu_contig(sm) || !cu_contig(kv))
+            return RAD_E_STRIDE;
+        bs = cu_geti_or(a, "block_size", 0);
+        if (bs <= 0 || kv->rank != 4 || kv->shape[1] != nkv || kv->shape[2] != bs ||
+            kv->shape[3] != (kv->dtype == RAD_I8 ? 2 * hd + 4 : 2 * hd))
+            return RAD_E_SHAPE;
+        nblk  = kv->shape[0];
+        nslot = cu_numel(sm);
+        if (nslot <= 0 || nslot > M) return RAD_E_SHAPE;
+        if (kv->dtype == RAD_F8E4M3) {
+            const double ks = rad_args_getf_or(a, "k_scale", 1.0);
+            const double vs = rad_args_getf_or(a, "v_scale", 1.0);
+            if (!(ks > 0.0) || !(vs > 0.0)) return RAD_E_INVAL;
+            kinv = 1.0f / (float)ks;
+            vinv = 1.0f / (float)vs;
+            kvw = 1;
+        } else if (kv->dtype == RAD_BF16) {
+            kvw = 2;
+        } else if (kv->dtype == RAD_I8) {
+            kvw = 3;
+        } else {
+            return RAD_E_DTYPE;
+        }
+    }
+
+    const float eps   = (float)rad_args_getf_or(a, "eps", 1e-6);
+    const float wadd  = (float)rad_args_getf_or(a, "wadd", 0.0);
+    const float theta = (float)rad_args_getf_or(a, "theta", 10000.0);
+    const float rsc   = (float)rad_args_getf_or(a, "scale", 1.0);
+    const uint32_t heads = (uint32_t)(nq + nkv + ((vk || (!vn && !store)) ? 0 : nkv));
+    if (heads > 65535u) return RAD_E_SHAPE;
+
+    const dim3 grid((unsigned)M, heads);
+    const cudaStream_t cs = (cudaStream_t)stream;
+#define CU_QKV_L(WF, VK, KV)                                                                        \
+    launch_pdl(cu_qkv_norm_rope_kv_kernel<WF, VK, KV>, grid, dim3(32), 0, cs,                       \
+               (uint16_t*)q->data, (uint16_t*)k->data, (uint16_t*)v->data,                          \
+               (const int32_t*)ps->data, qw->data, kw->data, (uint32_t)hd, (uint32_t)nq,            \
+               (uint32_t)nkv, (uint32_t)q_ld, (uint32_t)k_ld, (uint32_t)v_ld, eps, wadd,            \
+               (uint32_t)rot_l, (uint32_t)nfreq, (int)den, theta, rsc, (uint32_t)Mp, (uint32_t)M,   \
+               sm ? (const int32_t*)sm->data : nullptr, kv ? kv->data : nullptr, (uint32_t)nslot,   \
+               (uint32_t)bs, (uint32_t)nblk, kinv, vinv, (uint32_t)(vn ? 1 : 0))
+#define CU_QKV_KV(WF, VK)                                                                           \
+    do { if (kvw == 1) CU_QKV_L(WF, VK, 1); else if (kvw == 2) CU_QKV_L(WF, VK, 2);                 \
+         else if (kvw == 3) CU_QKV_L(WF, VK, 3); else CU_QKV_L(WF, VK, 0); } while (0)
+    if (qw->dtype == RAD_F32) {
+        if (vk) CU_QKV_KV(true, true);
+        else    CU_QKV_KV(true, false);
+    } else {
+        if (vk) CU_QKV_KV(false, true);
+        else    CU_QKV_KV(false, false);
+    }
+#undef CU_QKV_KV
+#undef CU_QKV_L
+    return cudaGetLastError() == cudaSuccess ? RAD_OK : RAD_E_DEVICE;
+}
+
+}  // namespace
+
+extern "C" int cu_rad_qkv_norm_rope(const RadArgs* a, RadStream stream) {
+    return cu_qkv_norm_rope_launch(a, stream, false);
+}
+
+extern "C" int cu_rad_qkv_norm_rope_kv_store(const RadArgs* a, RadStream stream) {
+    return cu_qkv_norm_rope_launch(a, stream, true);
+}
+
 /* Probe used by rad_plugin_open() to verify this binary contains a runnable cubin or JIT-able
  * PTX image for the active NVIDIA GPU (prevents silent accept + mid-inference crash). */
 extern "C" int cu_probe_device_image(void) {
