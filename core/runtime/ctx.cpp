@@ -1226,6 +1226,13 @@ int Ctx::record_pass(const RadBatch* b, uint64_t key, PassTape* out) {
     haz_ops_.clear();
     haz_rng_.clear();
     arch_step_(this, b);
+    /* Join any work forked onto lane 1 back into lane 0 BEFORE closing the tape so CUDA stream
+     * capture never aborts with cudaErrorStreamCaptureUnjoined and replay ends cleanly joined. */
+    lane_ = 0;
+    if (lane1_pending_ || lane1_used_) {
+        const int lj = lane_join(1, 0);
+        if (lj < 0 && step_status_ >= 0) step_status_ = lj;
+    }
     tape_cut();
     rec_ = nullptr;
     RadTape t = tape_end(step_status_ >= 0);

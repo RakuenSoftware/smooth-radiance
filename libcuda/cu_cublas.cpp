@@ -189,6 +189,16 @@ extern "C" int rad_cu_cublas_available(void) {
     return cublas_tbl().loaded ? 1 : 0;
 }
 
+extern "C" void rad_cu_cublas_warm(void) {
+    if (!cublas_tbl().loaded) return;
+    int dev_count = 0;
+    if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count <= 0) {
+        (void)cudaGetLastError();
+        return;
+    }
+    (void)get_dev_handle();
+}
+
 extern "C" void rad_cu_cublas_shutdown(void) {
     const CublasTable& t = cublas_tbl();
     std::lock_guard<std::mutex> lk(g_handles_mu);

@@ -23,6 +23,10 @@ extern "C" {
 /* Returns 1 if cuBLAS/cuBLASLt loaded successfully, 0 otherwise. */
 int rad_cu_cublas_available(void);
 
+/* Eagerly initializes the cached cuBLAS handle on the current CUDA device (outside stream
+ * capture) so Pass 1 CUDA Graph recording does not fall back off cuBLAS. */
+void rad_cu_cublas_warm(void);
+
 /* Releases cached cuBLAS handles (called from rad_plugin_close). */
 void rad_cu_cublas_shutdown(void);
 

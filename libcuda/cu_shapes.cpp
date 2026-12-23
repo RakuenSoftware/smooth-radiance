@@ -103,6 +103,19 @@ int cu_shape_mul_weight(const RadParam* p, int n_p, int operand, RadOpdDesc* out
     CU_PICK(list);
 }
 
+int cu_shape_embed_lookup(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), ne = gi(p, n_p, "n_embd", 0),
+                  nv = gi(p, n_p, "n_vocab", 0), vo = gi(p, n_p, "vocab_offset", 0);
+    if (M <= 0 || ne <= 0 || nv <= 0 || vo < 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    const RadOpdDesc list[] = {
+        opd_idx(M, 0, vo + nv),
+        opd(D, nv, ne),
+        opd(D, M, ne),
+    };
+    CU_PICK(list);
+}
+
 int cu_shape_rope(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t M = gi(p, n_p, "M", 0), hd = gi(p, n_p, "head_dim", 0);
     const int64_t nq = gi(p, n_p, "n_head", 0), nkv = gi(p, n_p, "n_head_kv", 0);
