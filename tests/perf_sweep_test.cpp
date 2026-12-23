@@ -8,12 +8,12 @@
  */
 #include "rad_test.h"
 
-#include "core/mem/spill_policy.h"
-#include "core/runtime/cputail_balance.h"
-#include "core/runtime/rank_barrier.h"
-#include "core/sample/thinking_control.h"
-#include "core/sched/spec_planner.h"
-#include "core/sched/suffix_sticky.h"
+#include "mem/spill_policy.h"
+#include "runtime/cputail_balance.h"
+#include "runtime/rank_barrier.h"
+#include "sample/thinking_control.h"
+#include "sched/spec_planner.h"
+#include "sched/suffix_sticky.h"
 
 #include <atomic>
 #include <cstdint>
