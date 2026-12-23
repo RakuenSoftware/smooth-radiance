@@ -1394,6 +1394,7 @@ extern "C" int cu_rad_gemm_nvfp4a8(const RadArgs* a, RadStream stream) {
     const int64_t b_row_bytes = K / 2;
     const size_t a_eb = A->dtype == RAD_F8E4M3 ? 1 : 2;
     cudaStream_t cs = (cudaStream_t)stream;
+    const int cc = device_cc();
 
     for (int p = 0; p < 3; ++p) {
         const int64_t n0 = bound[p], n1 = bound[p + 1];
@@ -1404,6 +1405,16 @@ extern "C" int cu_rad_gemm_nvfp4a8(const RadArgs* a, RadStream stream) {
         const uint8_t* b_ptr = (const uint8_t*)B->data + (size_t)n0 * b_row_bytes;
         const float* bs_ptr = (const float*)BS->data + (size_t)n0 * bs_ld;
         uint16_t* y_ptr = (uint16_t*)Y->data + (size_t)n0;
+
+#if defined(CU_HAVE_BW_TC) || defined(CU_HAVE_SM120A) || defined(CU_HAVE_SM121A)
+        if (A->dtype == RAD_F8E4M3 && cu_bw_tc_supported(cc) &&
+            cu_bw_launch_gemm_nvfp4a8(cs, (const uint8_t*)a_ptr, as_ptr, a_grp, b_ptr, bs_ptr,
+                                      y_ptr, (int)M, (int)pn, (int)K, (int)a_ld,
+                                      (int)b_row_bytes, (int)y_ld, (int)as_ld, (int)bs_ld)) {
+            continue;
+        }
+#endif
+        (void)cc;
 
         const bool b_aln16 = (((uintptr_t)b_ptr & 15u) == 0u) && ((b_row_bytes & 15) == 0);
         const bool a_aln16 = (A->dtype == RAD_F8E4M3)

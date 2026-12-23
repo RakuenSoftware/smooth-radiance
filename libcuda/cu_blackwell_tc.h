@@ -51,6 +51,15 @@ int cu_bw_launch_gemm_mxfp4a8(
     const uint8_t* B, const uint8_t* BS, uint16_t* Y,
     int M, int N, int K, int a_ld, int b_row_bytes, int y_ld, int as_ld, int bs_ld);
 
+/* Blackwell sm_120a/121a NVFP4 (E4M3 x E2M1 + F32 blk-16) TC GEMM:
+ *   - M=2..16: 4-warp split-K native E2M1 TC decode + PDL2
+ *   - M > 16:  128x64 2-stage cp.async native E2M1 TC prefill (45 KiB SMEM, 2 CTAs/SM) */
+int cu_bw_launch_gemm_nvfp4a8(
+    cudaStream_t cs,
+    const uint8_t* A, const float* AS, int a_grp,
+    const uint8_t* B, const float* BS, uint16_t* Y,
+    int M, int N, int K, int a_ld, int b_row_bytes, int y_ld, int as_ld, int bs_ld);
+
 /* Blackwell sm_120a/121a grouped MoE prefill TC GEMM for fp8a8 (group=128, with ws_rblk),
  * mxfp8a8 (group=32, native UE8M0 HW scaling), and mxfp4a8 (group=32, native E2M1 HW scaling).
  * Returns 1 if handled, 0 to fall back to decode MoE kernel. */
