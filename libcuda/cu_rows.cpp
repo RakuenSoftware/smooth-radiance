@@ -242,6 +242,13 @@ static const RadConstraint cCuArRmsNormQuantI8g[] = {
     C_GE("world_size", 2), C_LE("world_size", 8), C_GE("M", 1),
     C_GE("n", 128), C_DIV("n", 128), C_IN("dtype", "bf16"), C_EQ(RAD_FACT_P2P, 1),
 };
+static const RadConstraint cCuArRmsNormQuantI8[] = {
+    C_GE("world_size", 2), C_LE("world_size", 8), C_GE("M", 1),
+    C_GE("n", 16), C_DIV("n", 16), C_IN("dtype", "bf16"), C_EQ(RAD_FACT_P2P, 1),
+};
+static const RadConstraint cCuEmbedLookupBf16[] = {
+    C_GE("M", 1), C_GE("n_vocab", 1), C_GE("n_embd", 1), C_IN("dtype", "bf16"),
+};
 static const RadConstraint cCuArHcWrite[] = {
     C_GE("world_size", 2), C_LE("world_size", 8), C_GE("M", 1),
     C_GE("n", 8), C_DIV("n", 8), C_GE("hc", 2), C_LE("hc", 8),
@@ -322,6 +329,12 @@ static const RadKernelInfo kKernels[] = {
                    "dtype=bf16, f32/bf16 gain", "bf16 x/a/y, f32/bf16 w",
                    CU_PRIO + 10, cCuElemBf16, cu_rad_add_rmsnorm, nullptr, nullptr, nullptr,
                    cu_shape_add_rmsnorm),
+    ROW_DEV_NOTUNE("cu_embed_lookup_bf16", "embed_lookup", "vocab",
+                   "CUDA vectorized 128-bit coalesced PDL bf16 embedding table gather",
+                   "dtype=bf16, any n_vocab/n_embd, VRAM or pinned host table",
+                   "i32 tok, bf16 wte -> bf16 x (optional mult and vocab_offset)",
+                   CU_PRIO + 10, cCuEmbedLookupBf16, cu_rad_embed_lookup_bf16, nullptr, nullptr,
+                   nullptr, cu_shape_embed_lookup),
     ROW_DEV_NOTUNE("cu_rmsnorm_bf16", "rmsnorm", "norm",
                    "CUDA vectorized 128-bit PDL RMSNorm (bf16/f32 x -> bf16 y)",
                    "dtype=bf16, optional f32/bf16 gain", "bf16/f32 x, optional w -> bf16 y",
@@ -738,6 +751,12 @@ static const RadKernelInfo kKernels[] = {
       "bf16 x inout -> i8 q + f32 scale (+ optional bf16 out)",
       RAD_DOMAIN_DEVICE, CU_PRIO, ROW(cCuArRmsNormQuantI8g), NOTUNE,
       cu_ar_ln_init, cu_ar_fini, cu_rad_ar_rmsnorm_quant_i8g, nullptr, nullptr, nullptr, nullptr },
+    { "cu_ar_rmsnorm_quant_i8", "ar_rmsnorm_quant_i8", "ar",
+      "CUDA fused exact/ti8 P2P all-reduce + optional post-norm/residual/scalar + RMSNorm + per-row i8 quant",
+      "world_size 2..8, n%16==0, dtype=bf16, peer-accessible, CUDA-graph safe",
+      "bf16 x inout -> i8 q (w4a8 fragment order) + f32 per-row scale (+ optional bf16 out)",
+      RAD_DOMAIN_DEVICE, CU_PRIO, ROW(cCuArRmsNormQuantI8), NOTUNE,
+      cu_ar_ln_init, cu_ar_fini, cu_rad_ar_rmsnorm_quant_i8, nullptr, nullptr, nullptr, nullptr },
     { "cu_ar_hc_write", "ar_hc_write", "ar",
       "CUDA fused exact P2P all-reduce + gated multi-stream residual write h[s] += inj[s] * y",
       "world_size 2..8, n%8==0, hc 2..8, dtype=bf16, peer-accessible, CUDA-graph safe",
@@ -932,7 +951,9 @@ extern "C" int rad_plugin_open(void) {
         (void)cudaGetLastError();
         return RAD_E_UNSUPPORTED;
     }
-    return cu_probe_device_image() ? RAD_OK : RAD_E_UNSUPPORTED;
+    if (!cu_probe_device_image()) return RAD_E_UNSUPPORTED;
+    rad_cu_cublas_warm();
+    return RAD_OK;
 }
 
 extern "C" void rad_plugin_close(void) {

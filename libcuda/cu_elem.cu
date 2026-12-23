@@ -2108,6 +2108,64 @@ static int cu_qkv_norm_rope_launch(const RadArgs* a, RadStream stream, bool stor
     return cudaGetLastError() == cudaSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 
+/* ================================================================== embed_lookup (bf16)
+ * Coalesced 128-bit (uint4 = 8 bf16) burst gather from VRAM or pinned host memory over PCIe,
+ * 1 block (256 threads) per token, PDL-enabled. */
+template <bool VEC8>
+__global__ __launch_bounds__(256) void cu_embed_lookup_bf16_kernel(
+    const int32_t* __restrict__ tok, const uint16_t* __restrict__ wte, uint16_t* __restrict__ x,
+    uint32_t n_embd, int32_t n_vocab, int32_t vocab_off, uint32_t x_ld, float mult) {
+    pdl_wait();
+    const uint32_t m = blockIdx.x;
+    const int32_t id = tok[m] - vocab_off;
+    uint16_t* __restrict__ dst = x + (size_t)m * x_ld;
+
+    if constexpr (VEC8) {
+        const uint32_t n8 = n_embd >> 3;
+        uint4* __restrict__ dst4 = reinterpret_cast<uint4*>(dst);
+        if (id < 0 || id >= n_vocab) {
+            const uint4 z = make_uint4(0u, 0u, 0u, 0u);
+            for (uint32_t i = threadIdx.x; i < n8; i += 256u) dst4[i] = z;
+        } else {
+            const uint4* __restrict__ src4 =
+                reinterpret_cast<const uint4*>(wte + (size_t)id * n_embd);
+            if (mult == 1.0f) {
+                for (uint32_t i = threadIdx.x; i < n8; i += 256u) dst4[i] = src4[i];
+            } else {
+                for (uint32_t i = threadIdx.x; i < n8; i += 256u) {
+                    const uint4 v = src4[i];
+                    const uint32_t s0 = pack_bf16x2_rn(
+                        bf16_to_f32((uint16_t)(v.x & 0xFFFFu)) * mult,
+                        bf16_to_f32((uint16_t)(v.x >> 16)) * mult);
+                    const uint32_t s1 = pack_bf16x2_rn(
+                        bf16_to_f32((uint16_t)(v.y & 0xFFFFu)) * mult,
+                        bf16_to_f32((uint16_t)(v.y >> 16)) * mult);
+                    const uint32_t s2 = pack_bf16x2_rn(
+                        bf16_to_f32((uint16_t)(v.z & 0xFFFFu)) * mult,
+                        bf16_to_f32((uint16_t)(v.z >> 16)) * mult);
+                    const uint32_t s3 = pack_bf16x2_rn(
+                        bf16_to_f32((uint16_t)(v.w & 0xFFFFu)) * mult,
+                        bf16_to_f32((uint16_t)(v.w >> 16)) * mult);
+                    dst4[i] = make_uint4(s0, s1, s2, s3);
+                }
+            }
+        }
+    } else {
+        if (id < 0 || id >= n_vocab) {
+            for (uint32_t i = threadIdx.x; i < n_embd; i += 256u) dst[i] = 0;
+        } else {
+            const uint16_t* __restrict__ src = wte + (size_t)id * n_embd;
+            if (mult == 1.0f) {
+                for (uint32_t i = threadIdx.x; i < n_embd; i += 256u) dst[i] = src[i];
+            } else {
+                for (uint32_t i = threadIdx.x; i < n_embd; i += 256u)
+                    dst[i] = f32_to_bf16(bf16_to_f32(src[i]) * mult);
+            }
+        }
+    }
+    pdl_launch_dependents();
+}
+
 }  // namespace
 
 extern "C" int cu_rad_qkv_norm_rope(const RadArgs* a, RadStream stream) {
@@ -2116,6 +2174,41 @@ extern "C" int cu_rad_qkv_norm_rope(const RadArgs* a, RadStream stream) {
 
 extern "C" int cu_rad_qkv_norm_rope_kv_store(const RadArgs* a, RadStream stream) {
     return cu_qkv_norm_rope_launch(a, stream, true);
+}
+
+extern "C" int cu_rad_embed_lookup_bf16(const RadArgs* a, RadStream stream) {
+    const RadTensor* tok = cu_opt(a, 0);
+    const RadTensor* wte = cu_opt(a, 1);
+    const RadTensor* x   = cu_opt(a, 2);
+    if (!tok || !wte || !x) return RAD_E_INVAL;
+    if (tok->dtype != RAD_I32 || wte->dtype != RAD_BF16 || x->dtype != RAD_BF16)
+        return RAD_E_DTYPE;
+    if (!cu_contig(tok) || !cu_contig(wte)) return RAD_E_STRIDE;
+    const long long n_embd  = cu_geti_or(a, "n_embd", cu_dim(wte, (int)wte->rank - 1));
+    const long long n_vocab = cu_geti_or(a, "n_vocab", cu_dim(wte, (int)wte->rank - 2));
+    const long long voff    = cu_geti_or(a, "vocab_offset", 0);
+    if (n_embd <= 0 || n_vocab <= 0 || voff < 0 || cu_numel(wte) < n_vocab * n_embd)
+        return RAD_E_SHAPE;
+    long long M = 0;
+    const long long x_ld = cu_rows_pitch(x, n_embd, &M);
+    if (x_ld < 0) return RAD_E_STRIDE;
+    if (M <= 0 || cu_numel(tok) < M) return RAD_E_SHAPE;
+    const float mult = (float)rad_args_getf_or(a, "mult", 1.0);
+    const bool vec8 = ((n_embd & 7) == 0) && ((x_ld & 7) == 0) &&
+                      cu_aligned(wte->data, 16) && cu_aligned(x->data, 16);
+    const cudaStream_t cs = reinterpret_cast<cudaStream_t>(stream);
+    if (vec8) {
+        launch_pdl(cu_embed_lookup_bf16_kernel<true>, dim3((unsigned)M), dim3(256), 0, cs,
+                   static_cast<const int32_t*>(tok->data), static_cast<const uint16_t*>(wte->data),
+                   static_cast<uint16_t*>(x->data), (uint32_t)n_embd, (int32_t)n_vocab,
+                   (int32_t)voff, (uint32_t)x_ld, mult);
+    } else {
+        launch_pdl(cu_embed_lookup_bf16_kernel<false>, dim3((unsigned)M), dim3(256), 0, cs,
+                   static_cast<const int32_t*>(tok->data), static_cast<const uint16_t*>(wte->data),
+                   static_cast<uint16_t*>(x->data), (uint32_t)n_embd, (int32_t)n_vocab,
+                   (int32_t)voff, (uint32_t)x_ld, mult);
+    }
+    return cudaGetLastError() == cudaSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 
 /* Probe used by rad_plugin_open() to verify this binary contains a runnable cubin or JIT-able

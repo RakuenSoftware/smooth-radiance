@@ -350,9 +350,13 @@ int Ctx::resolve_weight_table(rad_op h, int operand, rad_weight first, int64_t n
     ce.key = key;
     ce.slot = slot;
     WeightTable& t = wtabs_[slot];
-    /* While recording, the refresh is host work: cut the tape and name the table, so a play
-     * refreshes it on this lane with whatever the mover has changed by then. */
-    if (rec_) {
+    /* While recording, a movable weight table refresh is host work: cut the tape and name the
+     * table, so a play refreshes it on this lane with whatever the mover has changed by then.
+     * When no residency mover is active and the table is already uploaded and clean, its device
+     * pointers are immutable for the lifetime of the Ctx — skip the pause so MoE passes capture
+     * as one contiguous CUDA Graph instead of shattering at every routed layer. */
+    const bool static_ready = !residency_ && t.checked && !t.full && t.pend.empty();
+    if (rec_ && !static_ready) {
         tape_cut();
         TapeStep st;
         st.kind = kTapeTable;
@@ -365,7 +369,7 @@ int Ctx::resolve_weight_table(rad_op h, int operand, rad_weight first, int64_t n
     }
     int rc = RAD_OK;
     if (!t.checked || t.full || !t.pend.empty()) rc = table_refresh(h, operand, t);
-    if (rec_) tape_pause(false);
+    if (rec_ && !static_ready) tape_pause(false);
     if (rc < 0) return rc;
     return weight_table_tensor(h, operand, t, w_tmpl_[first], out);
 }

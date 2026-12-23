@@ -102,11 +102,30 @@ bool stream_capturing(cudaStream_t stream) {
 }  // namespace
 
 struct CuNcclComm {
-    ncclComm_t comm  = nullptr;
-    int        rank  = 0;
-    int        world = 0;
-    int        dev   = 0;
+    ncclComm_t comm     = nullptr;
+    long long  tp_group = 0;
+    int        rank     = 0;
+    int        world    = 0;
+    int        dev      = 0;
+    int        refs     = 1;
 };
+
+namespace {
+
+struct NcclCommKey {
+    long long tp_group;
+    int       world;
+    int       dev;
+    bool operator<(const NcclCommKey& o) const {
+        if (tp_group != o.tp_group) return tp_group < o.tp_group;
+        if (world != o.world) return world < o.world;
+        return dev < o.dev;
+    }
+};
+
+std::map<NcclCommKey, CuNcclComm*> g_nccl_comms;
+
+}  // namespace
 
 bool cu_nccl_available(void) { return nccl_lib().ok; }
 
@@ -119,6 +138,16 @@ bool cu_nccl_ar_enabled(void) {
 CuNcclComm* cu_nccl_comm_acquire(long long tp_group, int rank, int world, int dev) {
     const NcclLib& lib = nccl_lib();
     if (!lib.ok || world < 2 || rank < 0 || rank >= world) return nullptr;
+
+    const NcclCommKey key{ tp_group, world, dev };
+    {
+        std::lock_guard<std::mutex> lk(g_nccl_mu);
+        auto it = g_nccl_comms.find(key);
+        if (it != g_nccl_comms.end() && it->second && it->second->rank == rank) {
+            it->second->refs++;
+            return it->second;
+        }
+    }
 
     /* Exchange ncclUniqueId across ranks of this tp_group (only when all ranks have distinct
      * physical devices — NCCL rejects duplicate device ordinals in one communicator). */
@@ -159,16 +188,43 @@ CuNcclComm* cu_nccl_comm_acquire(long long tp_group, int rank, int world, int de
     if (prev >= 0 && prev != dev) (void)cudaSetDevice(prev);
     if (rc != ncclSuccess || !comm) return nullptr;
 
-    auto* out = new (std::nothrow) CuNcclComm{ comm, rank, world, dev };
+    auto* out = new (std::nothrow) CuNcclComm{ comm, tp_group, rank, world, dev, 1 };
     if (!out) {
         (void)lib.comm_destroy(comm);
         return nullptr;
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_nccl_mu);
+        auto it = g_nccl_comms.find(key);
+        if (it != g_nccl_comms.end() && it->second && it->second->rank == rank) {
+            it->second->refs++;
+            CuNcclComm* shared = it->second;
+            int p2 = -1;
+            (void)cudaGetDevice(&p2);
+            (void)cudaSetDevice(dev);
+            (void)lib.comm_destroy(comm);
+            if (p2 >= 0 && p2 != dev) (void)cudaSetDevice(p2);
+            delete out;
+            return shared;
+        }
+        g_nccl_comms[key] = out;
     }
     return out;
 }
 
 void cu_nccl_comm_release(CuNcclComm* comm) {
     if (!comm) return;
+    bool destroy = false;
+    {
+        std::lock_guard<std::mutex> lk(g_nccl_mu);
+        if (--comm->refs <= 0) {
+            const NcclCommKey key{ comm->tp_group, comm->world, comm->dev };
+            auto it = g_nccl_comms.find(key);
+            if (it != g_nccl_comms.end() && it->second == comm) g_nccl_comms.erase(it);
+            destroy = true;
+        }
+    }
+    if (!destroy) return;
     if (comm->comm && nccl_lib().ok) {
         int prev = -1;
         (void)cudaGetDevice(&prev);
@@ -180,8 +236,24 @@ void cu_nccl_comm_release(CuNcclComm* comm) {
 }
 
 void cu_nccl_shutdown(void) {
-    std::lock_guard<std::mutex> lk(g_nccl_mu);
-    g_nccl_rvs.clear();
+    std::map<NcclCommKey, CuNcclComm*> leftover;
+    {
+        std::lock_guard<std::mutex> lk(g_nccl_mu);
+        leftover.swap(g_nccl_comms);
+        g_nccl_rvs.clear();
+    }
+    for (auto& kv : leftover) {
+        CuNcclComm* c = kv.second;
+        if (!c) continue;
+        if (c->comm && nccl_lib().ok) {
+            int prev = -1;
+            (void)cudaGetDevice(&prev);
+            (void)cudaSetDevice(c->dev);
+            (void)nccl_lib().comm_destroy(c->comm);
+            if (prev >= 0 && prev != c->dev) (void)cudaSetDevice(prev);
+        }
+        delete c;
+    }
 }
 
 int cu_nccl_all_gather_bytes(CuNcclComm* comm, const void* sendbuf, void* recvbuf,

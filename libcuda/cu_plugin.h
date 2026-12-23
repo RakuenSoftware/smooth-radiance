@@ -92,6 +92,7 @@ int  cu_rad_ar_rmsnorm_quant_fp8(const RadArgs*, RadStream);
 int  cu_rad_ar_rmsnorm_post_quant_fp8(const RadArgs*, RadStream);
 int  cu_rad_ar_rmsnorm_had_quant_i8g(const RadArgs*, RadStream);
 int  cu_rad_ar_rmsnorm_quant_i8g(const RadArgs*, RadStream);
+int  cu_rad_ar_rmsnorm_quant_i8(const RadArgs*, RadStream);
 int  cu_rad_ar_hc_write(const RadArgs*, RadStream);
 int  cu_rad_ar_gather_hc_write(const RadArgs*, RadStream);
 int  cu_rad_ar_gather_rmsnorm_had_quant_i8g(const RadArgs*, RadStream);
@@ -134,6 +135,7 @@ int cu_rad_norm_add_norm(const RadArgs*, RadStream);
 int cu_rad_act_mul(const RadArgs*, RadStream);
 int cu_rad_add(const RadArgs*, RadStream);
 int cu_rad_mul_weight(const RadArgs*, RadStream);
+int cu_rad_embed_lookup_bf16(const RadArgs*, RadStream);
 int cu_probe_device_image(void);
 
 /* --- Operand shape hooks (cu_shapes.cpp) --- */
@@ -146,6 +148,7 @@ int cu_shape_qkv_norm_rope(const RadParam*, int, int, RadOpdDesc*);
 int cu_shape_qkv_norm_rope_kv_store(const RadParam*, int, int, RadOpdDesc*);
 int cu_shape_binary(const RadParam*, int, int, RadOpdDesc*);
 int cu_shape_mul_weight(const RadParam*, int, int, RadOpdDesc*);
+int cu_shape_embed_lookup(const RadParam*, int, int, RadOpdDesc*);
 int cu_shape_gemm_bf16(const RadParam*, int, int, RadOpdDesc*);
 int cu_shape_gemm_i8a8h(const RadParam*, int, int, RadOpdDesc*);
 int cu_shape_gemm_nt_bias(const RadParam*, int, int, RadOpdDesc*);

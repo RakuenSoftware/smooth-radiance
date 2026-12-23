@@ -800,7 +800,18 @@ int c_event_record(RadEvent e, RadStream s) {
     if (!e) return RAD_E_INVAL;
     RAD_TRY(check_stream(s, "rad_event_record"));
     auto* wrap = reinterpret_cast<CudaEvent*>(e);
-    CUDA_TRY(cudaEventRecord(wrap->ev, reinterpret_cast<cudaStream_t>(s)));
+    cudaStream_t cs = reinterpret_cast<cudaStream_t>(s);
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 11010
+    if (wrap->flags & RAD_EVENT_HOST_WAIT) {
+        cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(cs, &cap_st) == cudaSuccess &&
+            cap_st != cudaStreamCaptureStatusNone) {
+            CUDA_TRY(cudaEventRecordWithFlags(wrap->ev, cs, cudaEventRecordExternal));
+            return RAD_OK;
+        }
+    }
+#endif
+    CUDA_TRY(cudaEventRecord(wrap->ev, cs));
     return RAD_OK;
 }
 
@@ -1102,6 +1113,9 @@ bool cuda_tape_close_seg(CudaTapeRec* rec, bool launch_live) {
     (void)cudaGraphGetNodes(g, nullptr, &n_nodes);
     if (n_nodes == 0) {
         (void)cudaGraphDestroy(g);
+        /* Keep segment indices aligned with c_tape_mark() calls made before tape_pause(true)
+         * when zero GPU nodes were captured between two consecutive host/table pauses. */
+        rec->segs.push_back(CudaTapeSeg{ nullptr, rec->stream, 0 });
         return true;
     }
     cudaGraphExec_t exec = nullptr;
@@ -1190,7 +1204,11 @@ RadTape c_tape_end(int keep) {
     if (rec->capturing) {
         (void)cuda_tape_close_seg(rec, /*launch_live=*/keep != 0 && !rec->failed);
     }
-    if (!keep || rec->failed || rec->segs.empty()) {
+    bool has_real_seg = false;
+    for (const CudaTapeSeg& s : rec->segs) {
+        if (s.exec) { has_real_seg = true; break; }
+    }
+    if (!keep || rec->failed || !has_real_seg) {
         for (CudaTapeSeg& s : rec->segs)
             if (s.exec) (void)cudaGraphExecDestroy(s.exec);
         delete rec;
@@ -1219,6 +1237,7 @@ int c_tape_play(RadTape t, int from, int to) {
     if (from < 0 || to < from || to > (int)tape->segs.size()) return RAD_E_INVAL;
     for (int i = from; i < to; ++i) {
         const CudaTapeSeg& seg = tape->segs[(size_t)i];
+        if (!seg.exec) continue;
         CUDA_TRY(cudaGraphLaunch(seg.exec, seg.stream));
     }
     return RAD_OK;

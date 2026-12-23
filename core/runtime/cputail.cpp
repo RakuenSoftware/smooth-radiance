@@ -1530,7 +1530,8 @@ int Ctx::ct_refresh_live(WeightTable& t) {
 int Ctx::ct_refresh_slot(int32_t slot) {
     if (slot < 0 || (size_t)slot >= wtabs_.size()) return RAD_OK;
     WeightTable& t = wtabs_[(size_t)slot];
-    if (rec_) {
+    const bool static_ready = !residency_ && t.checked && !t.full && t.pend.empty();
+    if (rec_ && !static_ready) {
         tape_cut();
         TapeStep st;
         st.kind = kTapeCtTable;
@@ -1543,7 +1544,7 @@ int Ctx::ct_refresh_slot(int32_t slot) {
     }
     int rc = RAD_OK;
     if (t.full || !t.pend.empty()) rc = ct_refresh_live(t);
-    if (rec_) tape_pause(false);
+    if (rec_ && !static_ready) tape_pause(false);
     return rc;
 }
 

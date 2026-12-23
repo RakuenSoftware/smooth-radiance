@@ -774,13 +774,18 @@ __global__ __launch_bounds__(kArThreads) void cu_all_gather_kernel(
  *   2 = FWHT-128 + group-128 int8 quant + optional out_bf16 (ar_rmsnorm_had_quant_i8g group=128)
  *   3 = FWHT-128 + group-256 int8 quant + optional out_bf16 (ar_rmsnorm_had_quant_i8g group=256)
  *   4 = unrotated group-128 int8 quant + optional out_bf16 (ar_rmsnorm_quant_i8g)
+ *   5 = per-row symmetric int8 quant in w4a8 fragment order + optional out_bf16 (ar_rmsnorm_quant_i8)
+ *
+ * Wire mode:
+ *   TI8 = false -> exact ascending-rank BF16/FP32 peer exchange (wire=0)
+ *   TI8 = true  -> compressed 32-elem int8+f16 peer exchange (wire=6, 1.88x PCIe BW savings)
  */
 __device__ __forceinline__ float load_weight_f(const void* w, bool wf32, int col, float wadd) {
     return (wf32 ? reinterpret_cast<const float*>(w)[col]
                  : bf16_to_f32(reinterpret_cast<const uint16_t*>(w)[col])) + wadd;
 }
 
-template <int MODE>
+template <int MODE, bool TI8 = false>
 __global__ __launch_bounds__(kNormThreads) void cu_ar_rmsnorm_fused_kernel(
     uint16_t* __restrict__ x, uint16_t* __restrict__ residual,
     const void* __restrict__ w, bool wf32,
@@ -818,60 +823,107 @@ __global__ __launch_bounds__(kNormThreads) void cu_ar_rmsnorm_fused_kernel(
 
         uint16_t* xr = x + (int64_t)row * n;
         int4* xr4 = reinterpret_cast<int4*>(xr);
-
-        /* Step 1: push row to all peers. */
-        for (int64_t k = tid; k < row_w16; k += nt) {
-            const int4 v = xr4[k];
-            for (int step = 1; step < world; ++step) {
-                const int dst = (rank + step) % world;
-                st_wt_i4(pt.scratch[dst] + base_me + k, v);
-            }
-        }
-
-        block_handshake(pt, rank, world, b, flag_val);
-
-        /* Step 2: ascending-rank FP32 sum -> round to BF16 -> write x in place.
-         * If there is no post-norm and no residual, accumulate sum-of-squares in the same pass! */
-        const int4* src[kMaxRanks];
-        for (int r = 0; r < world; ++r) {
-            src[r] = (r == rank) ? xr4
-                                 : (pt.scratch[rank] + ((int64_t)s_parity * world + r) * slot16 + blk_off);
-        }
-
+        uint16_t* rr = residual ? (residual + (int64_t)row * rp) : nullptr;
         float ss_post = 0.0f;
         float ss = 0.0f;
-        uint16_t* rr = residual ? (residual + (int64_t)row * rp) : nullptr;
 
-        for (int64_t k = tid; k < row_w16; k += nt) {
-            const int4 sum4 = vsum_i4<0>(src, rank, world, k, k);
-            xr4[k] = sum4;
-            uint16_t h[8];
-            std::memcpy(h, &sum4, 16);
-            if (w_post) {
-#pragma unroll
-                for (int j = 0; j < 8; ++j) {
-                    const float fv = bf16_to_f32(h[j]);
+        if constexpr (TI8) {
+            /* Compressed 32-element ti8 wire (n % 32 == 0): codes [0, n_grp*2) + f16 scales at n_grp*2. */
+            const int64_t n_grp = n >> 5;
+            const int64_t scale_off16 = n_grp * 2;
+            for (int64_t g = wave; g < n_grp; g += kNW) {
+                const float xv = bf16_to_f32(xr[g * 32 + lane]);
+                for (int step = 1; step < world; ++step) {
+                    const int dst = (rank + step) % world;
+                    ti8_encode_push_group(xv, lane, g, scale_off16,
+                                          pt.scratch[dst] + base_me, nullptr, nullptr);
+                }
+            }
+            block_handshake(pt, rank, world, b, flag_val);
+
+            for (int64_t g = wave; g < n_grp; g += kNW) {
+                float acc = 0.0f;
+                for (int r = 0; r < world; ++r) {
+                    if (r == rank) {
+                        const float xv = bf16_to_f32(xr[g * 32 + lane]);
+                        uint16_t sc_h = 0;
+                        int qi = 0;
+                        ti8_encode_push_group(xv, lane, 0, 0, nullptr, &sc_h, &qi);
+                        acc += (float)qi * f16_to_f32(sc_h);
+                    } else {
+                        const int4* rs =
+                            pt.scratch[rank] + ((int64_t)s_parity * world + r) * slot16 + blk_off;
+                        acc += ti8_decode_elem(rs, g, scale_off16, lane);
+                    }
+                }
+                const int col = (int)(g * 32 + lane);
+                const uint16_t hb = f32_to_bf16(acc);
+                xr[col] = hb;
+                const float fv = bf16_to_f32(hb);
+                if (w_post) {
                     ss_post += fv * fv;
-                }
-            } else if (rr) {
-                uint16_t rh[8];
-                const int4 r4 = reinterpret_cast<const int4*>(rr)[k];
-                std::memcpy(rh, &r4, 16);
-#pragma unroll
-                for (int j = 0; j < 8; ++j) {
-                    const float sv = bf16_to_f32(rh[j]) + bf16_to_f32(h[j]);
-                    rh[j] = f32_to_bf16(sv);
-                    const float nv = bf16_to_f32(rh[j]) * sc_mul;
+                } else if (rr) {
+                    const uint16_t rh = f32_to_bf16(bf16_to_f32(rr[col]) + fv);
+                    rr[col] = rh;
+                    const float nv = bf16_to_f32(rh) * sc_mul;
+                    ss += nv * nv;
+                } else {
+                    const float nv = fv * sc_mul;
                     ss += nv * nv;
                 }
-                int4 r_out;
-                std::memcpy(&r_out, rh, 16);
-                reinterpret_cast<int4*>(rr)[k] = r_out;
-            } else {
+            }
+            __syncthreads();
+        } else {
+            /* Step 1: exact push row to all peers. */
+            for (int64_t k = tid; k < row_w16; k += nt) {
+                const int4 v = xr4[k];
+                for (int step = 1; step < world; ++step) {
+                    const int dst = (rank + step) % world;
+                    st_wt_i4(pt.scratch[dst] + base_me + k, v);
+                }
+            }
+
+            block_handshake(pt, rank, world, b, flag_val);
+
+            /* Step 2: ascending-rank FP32 sum -> round to BF16 -> write x in place.
+             * If there is no post-norm and no residual, accumulate sum-of-squares in the same pass! */
+            const int4* src[kMaxRanks];
+            for (int r = 0; r < world; ++r) {
+                src[r] = (r == rank) ? xr4
+                                     : (pt.scratch[rank] + ((int64_t)s_parity * world + r) * slot16 + blk_off);
+            }
+
+            for (int64_t k = tid; k < row_w16; k += nt) {
+                const int4 sum4 = vsum_i4<0>(src, rank, world, k, k);
+                xr4[k] = sum4;
+                uint16_t h[8];
+                std::memcpy(h, &sum4, 16);
+                if (w_post) {
 #pragma unroll
-                for (int j = 0; j < 8; ++j) {
-                    const float nv = bf16_to_f32(h[j]) * sc_mul;
-                    ss += nv * nv;
+                    for (int j = 0; j < 8; ++j) {
+                        const float fv = bf16_to_f32(h[j]);
+                        ss_post += fv * fv;
+                    }
+                } else if (rr) {
+                    uint16_t rh[8];
+                    const int4 r4 = reinterpret_cast<const int4*>(rr)[k];
+                    std::memcpy(rh, &r4, 16);
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        const float sv = bf16_to_f32(rh[j]) + bf16_to_f32(h[j]);
+                        rh[j] = f32_to_bf16(sv);
+                        const float nv = bf16_to_f32(rh[j]) * sc_mul;
+                        ss += nv * nv;
+                    }
+                    int4 r_out;
+                    std::memcpy(&r_out, rh, 16);
+                    reinterpret_cast<int4*>(rr)[k] = r_out;
+                } else {
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        const float nv = bf16_to_f32(h[j]) * sc_mul;
+                        ss += nv * nv;
+                    }
                 }
             }
         }
@@ -1039,7 +1091,7 @@ __global__ __launch_bounds__(kNormThreads) void cu_ar_rmsnorm_fused_kernel(
                     *reinterpret_cast<uint32_t*>(qr + col_arr[sb]) = pk;
                 }
             }
-        } else {
+        } else if constexpr (MODE == 4) {
             /* MODE == 4: unrotated group-128 int8 quantizer (ar_rmsnorm_quant_i8g). */
             const int ng = n >> 7;
             int8_t* qr = reinterpret_cast<int8_t*>(q_out) + (int64_t)row * qp;
@@ -1072,6 +1124,57 @@ __global__ __launch_bounds__(kNormThreads) void cu_ar_rmsnorm_fused_kernel(
                     pk |= (uint32_t)(c & 0xff) << (8 * j);
                 }
                 *reinterpret_cast<uint32_t*>(qr + col) = pk;
+            }
+        } else {
+            /* MODE == 5: per-row symmetric int8 quantizer in w4a8 fragment order
+             * (ar_rmsnorm_quant_i8), matching quant_act_i8 bit-for-bit. */
+            const int n16 = n >> 4;
+            float amax = 0.0f;
+            for (int col = tid; col < n; col += nt) {
+                const float nv = bf16_to_f32(nr[col]) * sc_mul * inv_rms *
+                                 load_weight_f(w, wf32, col, wadd);
+                const float r = bf16_to_f32(f32_to_bf16(nv));
+                amax = fmaxf(amax, fabsf(r));
+            }
+            amax = wave_max(amax);
+            if (lane == 0) red[wave] = amax;
+            __syncthreads();
+            if (wave == 0) {
+                float t = lane < kNW ? red[lane] : 0.0f;
+                t = wave_max(t);
+                if (lane == 0) red[0] = fmaxf(t, 1e-8f) * (1.0f / 127.0f);
+            }
+            __syncthreads();
+            const float sc  = red[0];
+            const float inv = 1.0f / sc;
+            if (tid == 0) s_out[row] = sc;
+
+            int8_t* qr = reinterpret_cast<int8_t*>(q_out) + (int64_t)row * qp;
+            for (int s = tid; s < n16; s += nt) {
+                const int base = s << 4;
+                float    rv[16];
+                uint16_t oh[16];
+#pragma unroll
+                for (int j = 0; j < 16; ++j) {
+                    const float nv = bf16_to_f32(nr[base + j]) * sc_mul * inv_rms *
+                                     load_weight_f(w, wf32, base + j, wadd);
+                    oh[j] = f32_to_bf16(nv);
+                    rv[j] = bf16_to_f32(oh[j]);
+                }
+                if (yr) {
+#pragma unroll
+                    for (int j = 0; j < 16; ++j) yr[base + j] = oh[j];
+                }
+                uint32_t pk[4] = { 0u, 0u, 0u, 0u };
+#pragma unroll
+                for (int j = 0; j < 16; ++j) {
+                    const int src = 8 * ((j & 7) >> 2) + 4 * (j >> 3) + (j & 3);
+                    const int t = __float2int_rn(rv[src] * inv);
+                    const int c = t < -128 ? -128 : (t > 127 ? 127 : t);
+                    pk[j >> 2] |= (uint32_t)(c & 0xff) << ((j & 3) * 8);
+                }
+                reinterpret_cast<int4*>(qr)[s] =
+                    make_int4((int)pk[0], (int)pk[1], (int)pk[2], (int)pk[3]);
             }
         }
     }
@@ -1970,6 +2073,8 @@ int launch_ar_rmsnorm_common(const RadArgs* a, RadStream s,
         if ((n & 127) != 0) return RAD_E_SHAPE;
     } else if constexpr (MODE == 3) {
         if ((n & 255) != 0) return RAD_E_SHAPE;
+    } else if constexpr (MODE == 5) {
+        if ((n & 15) != 0) return RAD_E_SHAPE;
     }
 
     const int64_t row_w16 = n >> 3;
@@ -1977,6 +2082,7 @@ int launch_ar_rmsnorm_common(const RadArgs* a, RadStream s,
     if (max_blk_by_slot < 1) return RAD_E_SCRATCH;
 
     const int overlap = (int)rad_param_geti(a->p, a->n_p, "overlap", 0);
+    const int wire    = (int)rad_param_geti(a->p, a->n_p, "wire", 0);
     const int nb_cap  = std::min<int>(max_blk_by_slot, overlap ? kOverlapBlk : inst->max_blocks);
     const int nb      = (int)std::min<int64_t>(M, nb_cap);
 
@@ -1990,24 +2096,43 @@ int launch_ar_rmsnorm_common(const RadArgs* a, RadStream s,
     const int qp = (q && q->data && q->rank >= 2 && q->stride[0] > 0)
                        ? (int)q->stride[0] : (int)n;
     const int grp = (MODE == 3) ? 256 : 128;
-    const int sp = (sc && sc->data && sc->rank >= 2 && sc->stride[0] > 0)
-                       ? (int)sc->stride[0] : (int)(n / grp);
+    const int sp = (MODE == 5) ? 1
+                 : ((sc && sc->data && sc->rank >= 2 && sc->stride[0] > 0)
+                        ? (int)sc->stride[0] : (int)(n / grp));
 
     const cudaStream_t stream = reinterpret_cast<cudaStream_t>(s);
-    cu_ar_rmsnorm_fused_kernel<MODE><<<nb, kNormThreads, 0, stream>>>(
-        reinterpret_cast<uint16_t*>(x->data),
-        (res && res->data) ? reinterpret_cast<uint16_t*>(res->data) : nullptr,
-        w->data, w->dtype == RAD_F32,
-        (w_post && w_post->data) ? w_post->data : nullptr,
-        (w_post && w_post->data && w_post->dtype == RAD_F32),
-        (scalar && scalar->data) ? scalar->data : nullptr,
-        (scalar && scalar->data && scalar->dtype == RAD_F32),
-        (out_bf16 && out_bf16->data) ? reinterpret_cast<uint16_t*>(out_bf16->data) : nullptr,
-        (q && q->data) ? q->data : nullptr,
-        (sc && sc->data) ? reinterpret_cast<float*>(sc->data) : nullptr,
-        inst->peers, inst->my_seq,
-        (int)M, (int)n, eps, wadd, rp, yp, qp, sp,
-        inst->slot16, inst->rank, inst->world);
+    const bool use_ti8 = (wire == 6) && ((n & 31) == 0);
+    if (use_ti8) {
+        cu_ar_rmsnorm_fused_kernel<MODE, true><<<nb, kNormThreads, 0, stream>>>(
+            reinterpret_cast<uint16_t*>(x->data),
+            (res && res->data) ? reinterpret_cast<uint16_t*>(res->data) : nullptr,
+            w->data, w->dtype == RAD_F32,
+            (w_post && w_post->data) ? w_post->data : nullptr,
+            (w_post && w_post->data && w_post->dtype == RAD_F32),
+            (scalar && scalar->data) ? scalar->data : nullptr,
+            (scalar && scalar->data && scalar->dtype == RAD_F32),
+            (out_bf16 && out_bf16->data) ? reinterpret_cast<uint16_t*>(out_bf16->data) : nullptr,
+            (q && q->data) ? q->data : nullptr,
+            (sc && sc->data) ? reinterpret_cast<float*>(sc->data) : nullptr,
+            inst->peers, inst->my_seq,
+            (int)M, (int)n, eps, wadd, rp, yp, qp, sp,
+            inst->slot16, inst->rank, inst->world);
+    } else {
+        cu_ar_rmsnorm_fused_kernel<MODE, false><<<nb, kNormThreads, 0, stream>>>(
+            reinterpret_cast<uint16_t*>(x->data),
+            (res && res->data) ? reinterpret_cast<uint16_t*>(res->data) : nullptr,
+            w->data, w->dtype == RAD_F32,
+            (w_post && w_post->data) ? w_post->data : nullptr,
+            (w_post && w_post->data && w_post->dtype == RAD_F32),
+            (scalar && scalar->data) ? scalar->data : nullptr,
+            (scalar && scalar->data && scalar->dtype == RAD_F32),
+            (out_bf16 && out_bf16->data) ? reinterpret_cast<uint16_t*>(out_bf16->data) : nullptr,
+            (q && q->data) ? q->data : nullptr,
+            (sc && sc->data) ? reinterpret_cast<float*>(sc->data) : nullptr,
+            inst->peers, inst->my_seq,
+            (int)M, (int)n, eps, wadd, rp, yp, qp, sp,
+            inst->slot16, inst->rank, inst->world);
+    }
     return RAD_OK;
 }
 
@@ -2061,6 +2186,15 @@ extern "C" int cu_rad_ar_rmsnorm_quant_i8g(const RadArgs* a, RadStream s) {
     const RadTensor* w_post = a->n_t >= 7 ? &a->t[6] : nullptr;
     const RadTensor* scalar = a->n_t >= 8 ? &a->t[7] : nullptr;
     return launch_ar_rmsnorm_common<4>(a, s, &a->t[0], &a->t[1], &a->t[2], w_post, scalar,
+                                       ob, &a->t[3], &a->t[4]);
+}
+
+extern "C" int cu_rad_ar_rmsnorm_quant_i8(const RadArgs* a, RadStream s) {
+    if (!a || a->n_t < 5) return RAD_E_INVAL;
+    const RadTensor* ob     = a->n_t >= 6 ? &a->t[5] : nullptr;
+    const RadTensor* w_post = a->n_t >= 7 ? &a->t[6] : nullptr;
+    const RadTensor* scalar = a->n_t >= 8 ? &a->t[7] : nullptr;
+    return launch_ar_rmsnorm_common<5>(a, s, &a->t[0], &a->t[1], &a->t[2], w_post, scalar,
                                        ob, &a->t[3], &a->t[4]);
 }
 
