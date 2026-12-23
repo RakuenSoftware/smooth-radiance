@@ -2,10 +2,137 @@
 /* libxpu/xpu_rows.cpp -- ABI-52 kernel row table and plugin exports for Intel XPU (SYCL/oneMKL). */
 #include "rad_abi_layout.h"
 #include "rad_op_schemas.h"
+#include "rad_plugin.h"
 #include "rad_row_macros.h"
 #include "xpu_plugin.h"
 
 #include <cstring>
+
+namespace {
+
+bool xpu_w4_plane_dims(const RadTensor& t, long long r, long long c) {
+    return t.rank >= 2 && t.shape[t.rank - 2] == r && t.shape[t.rank - 1] == c;
+}
+
+bool xpu_w4_asym_geom(const RadParam* p, int n_p, long long* N, long long* K, long long* ng) {
+    const long long n = rad_param_getdim(p, n_p, "N", 0);
+    const long long k = rad_param_getdim(p, n_p, "K", 0);
+    const long long g = rad_param_getdim(p, n_p, "group", 128);
+    if (n <= 0 || k <= 0 || g != 128 || (k % g) != 0) return false;
+    *N = n; *K = k; *ng = k / g;
+    return true;
+}
+
+bool xpu_w4_asym_enc(const RadEncoding* e) {
+    if (!e || !rad_enc_is(e, "affine") || e->n_planes < 3) return false;
+    if (e->transform[0] && std::strncmp(e->transform, "fwht128", RAD_ENC_STR) != 0 &&
+        std::strncmp(e->transform, "givens", RAD_ENC_STR) != 0)
+        return false;
+    const int ci = rad_enc_find(e, "codes");
+    const int si = rad_enc_find(e, "scale");
+    const int zi = rad_enc_find(e, "zero");
+    if (ci < 0 || si < 0 || zi < 0) return false;
+    const RadEncPlane &cp = e->plane[ci], &sp = e->plane[si], &zp = e->plane[zi];
+    if (cp.dtype != RAD_U4 || cp.kind != RAD_PLANE_TILED || cp.block[0] != 1 || cp.block[1] != 1)
+        return false;
+    if (sp.dtype != RAD_F16 || sp.kind != RAD_PLANE_TILED || sp.block[0] != 1 || sp.block[1] != 128)
+        return false;
+    if ((zp.dtype != RAD_U4 && zp.dtype != RAD_U8) || zp.kind != RAD_PLANE_TILED ||
+        zp.block[0] != 1 || zp.block[1] != 128)
+        return false;
+    return true;
+}
+
+}  // namespace
+
+extern "C" int xpu_layout_w4_asym(const RadParam* p, int n_p, int operand,
+                                  const RadEncoding* enc, const int* sel, const RadTensor* pl,
+                                  int n_planes, RadLayout* out) {
+    if (!out || !pl) return RAD_E_INVAL;
+    if (operand != 2 && operand != 3) return RAD_E_UNSUPPORTED;
+    long long N = 0, K = 0, ng = 0;
+    if (!xpu_w4_asym_geom(p, n_p, &N, &K, &ng)) return RAD_E_SHAPE;
+    if (!xpu_w4_asym_enc(enc)) return RAD_E_DTYPE;
+    if (operand == 2) {
+        if (n_planes != 1 || std::strcmp(enc->plane[sel[0]].role, "codes") != 0) return RAD_E_SHAPE;
+        if (!xpu_w4_plane_dims(pl[0], N, K)) return RAD_E_SHAPE;
+        return RAD_E_UNSUPPORTED;
+    }
+    if (n_planes != 2) return RAD_E_SHAPE;
+    if (std::strcmp(enc->plane[sel[0]].role, "scale") != 0 ||
+        std::strcmp(enc->plane[sel[1]].role, "zero") != 0) return RAD_E_SHAPE;
+    const uint32_t zdt = enc->plane[sel[1]].dtype;
+    if (enc->plane[sel[0]].dtype != RAD_F16 || (zdt != RAD_U4 && zdt != RAD_U8)) return RAD_E_DTYPE;
+    if (!xpu_w4_plane_dims(pl[0], N, ng) || !xpu_w4_plane_dims(pl[1], N, ng)) return RAD_E_SHAPE;
+    std::memset(out, 0, sizeof(*out));
+    out->tag = "xpu.w4asym.sz.u32";
+    out->dtype = RAD_U32;
+    out->rank = 2;
+    out->shape[0] = N;
+    out->shape[1] = ng;
+    out->align = 4;
+    out->bytes = N * ng * 4;
+    return RAD_OK;
+}
+
+extern "C" int xpu_relayout_w4_asym(const RadParam* p, int n_p, int operand,
+                                    const RadEncoding* enc, const int* sel, const RadTensor* pl,
+                                    int n_planes, void* dst, int64_t dst_bytes) {
+    RadLayout L{};
+    const int rc = xpu_layout_w4_asym(p, n_p, operand, enc, sel, pl, n_planes, &L);
+    if (rc == RAD_E_UNSUPPORTED) return RAD_E_UNSUPPORTED;
+    if (rc != RAD_OK) return rc;
+    if (!dst || dst_bytes != L.bytes || !pl[0].data || !pl[1].data) return RAD_E_SHAPE;
+    const long long N = L.shape[0], ng = L.shape[1];
+    const long long s_rs = pl[0].rank >= 2 ? pl[0].stride[0] : ng;
+    const uint32_t zdt = enc->plane[sel[1]].dtype;
+    const int64_t z_cols = pl[1].rank >= 2 ? pl[1].shape[1] : ng;
+    const int64_t z_rb = rad_enc_row_bytes(zdt, z_cols);
+    const uint16_t* sp = (const uint16_t*)pl[0].data;
+    const uint8_t* zp = (const uint8_t*)pl[1].data;
+    uint32_t* d = (uint32_t*)dst;
+    for (long long r = 0; r < N; ++r) {
+        const uint16_t* srow = sp + r * s_rs;
+        const uint8_t* zrow = zp + r * z_rb;
+        for (long long g = 0; g < ng; ++g) {
+            const uint16_t sc_bits = srow[g];
+            const uint16_t zv = zdt == RAD_U8 ? (uint16_t)zrow[g] : (uint16_t)rad_load_bits(zrow, 4, g);
+            d[r * ng + g] = (uint32_t)sc_bits | ((uint32_t)zv << 16);
+        }
+    }
+    return RAD_OK;
+}
+
+extern "C" int xpu_unrelayout_w4_asym(const RadParam* p, int n_p, int operand,
+                                      const RadEncoding* enc, const int* sel, const void* src,
+                                      int64_t src_bytes, const RadTensor* pl, int n_planes) {
+    RadLayout L{};
+    const int rc = xpu_layout_w4_asym(p, n_p, operand, enc, sel, pl, n_planes, &L);
+    if (rc == RAD_E_UNSUPPORTED) return RAD_E_UNSUPPORTED;
+    if (rc != RAD_OK) return rc;
+    if (!src || src_bytes != L.bytes || !pl[0].data || !pl[1].data) return RAD_E_SHAPE;
+    const long long N = L.shape[0], ng = L.shape[1];
+    const long long s_rs = pl[0].rank >= 2 ? pl[0].stride[0] : ng;
+    const uint32_t zdt = enc->plane[sel[1]].dtype;
+    const int64_t z_cols = pl[1].rank >= 2 ? pl[1].shape[1] : ng;
+    const int64_t z_rb = rad_enc_row_bytes(zdt, z_cols);
+    uint16_t* sp = (uint16_t*)pl[0].data;
+    uint8_t* zp = (uint8_t*)pl[1].data;
+    const uint32_t* s = (const uint32_t*)src;
+    for (long long r = 0; r < N; ++r) {
+        uint16_t* srow = sp + r * s_rs;
+        uint8_t* zrow = zp + r * z_rb;
+        if (zdt == RAD_U4) std::memset(zrow, 0, (size_t)z_rb);
+        for (long long g = 0; g < ng; ++g) {
+            const uint32_t pk = s[r * ng + g];
+            srow[g] = (uint16_t)(pk & 0xFFFFu);
+            const uint32_t zv = pk >> 16;
+            if (zdt == RAD_U8) zrow[g] = (uint8_t)zv;
+            else               rad_store_code(zrow, RAD_U4, g, (int)zv);
+        }
+    }
+    return RAD_OK;
+}
 
 #ifndef XPU_BUILD_TARGETS
 #  define XPU_BUILD_TARGETS "xpu_spir64"
@@ -46,15 +173,15 @@ static const RadConstraint cXpuGemmQW4a8i8[] = {
 
 static const RadConstraint cXpuAttnPagedBf16[] = {
     C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"), C_GE("head_dim", 1), C_LE("head_dim", 512),
-    C_GE("gqa", 1), C_EQ("block_size", 16), C_GE("q_len", 1), C_GE("window", 0),
+    C_GE("gqa", 1), C_GE("block_size", 1), C_GE("q_len", 1), C_GE("window", 0),
 };
 static const RadConstraint cXpuAttnPagedI8[] = {
     C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"), C_GE("head_dim", 1), C_LE("head_dim", 512),
-    C_GE("gqa", 1), C_EQ("block_size", 16), C_GE("q_len", 1), C_GE("window", 0),
+    C_GE("gqa", 1), C_GE("block_size", 1), C_GE("q_len", 1), C_GE("window", 0),
 };
 static const RadConstraint cXpuAttnPagedFp8[] = {
     C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "fp8_e4m3"), C_GE("head_dim", 1), C_LE("head_dim", 512),
-    C_GE("gqa", 1), C_EQ("block_size", 16), C_GE("q_len", 1), C_GE("window", 0),
+    C_GE("gqa", 1), C_GE("block_size", 1), C_GE("q_len", 1), C_GE("window", 0),
 };
 static const RadConstraint cXpuAttnDenseBf16[] = {
     C_IN("dtype", "bf16"), C_GE("head_dim", 1), C_LE("head_dim", 512), C_GE("gqa", 1),
@@ -83,6 +210,21 @@ static const RadConstraint cXpuGatherScatter[] = {
 };
 static const RadConstraint cXpuQkNormRope[] = {
     C_GE("head_dim", 1), C_LE("head_dim", 512), C_IN("mode", "neox gptj"),
+};
+static const RadConstraint cXpuQkvNormRope[] = {
+    C_GE("head_dim", 1), C_LE("head_dim", 512), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cXpuQkvNormRopeKvBf16[] = {
+    C_GE("head_dim", 1), C_LE("head_dim", 512), C_GE("block_size", 1),
+    C_IN("dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
+static const RadConstraint cXpuQkvNormRopeKvI8[] = {
+    C_GE("head_dim", 1), C_LE("head_dim", 512), C_GE("block_size", 1),
+    C_IN("dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
+static const RadConstraint cXpuQkvNormRopeKvFp8[] = {
+    C_GE("head_dim", 1), C_LE("head_dim", 512), C_GE("block_size", 1),
+    C_IN("dtype", "bf16"), C_IN("kv_dtype", "fp8_e4m3"),
 };
 static const RadConstraint cXpuKvBf16[] = {
     C_GE("block_size", 1), C_IN("kv_dtype", "bf16"),
@@ -241,25 +383,39 @@ static const RadKernelInfo kKernels[] = {
                    XPU_PRIO, cXpuGemmQMxfp4, xpu_rad_gemm_nt_q_mxfp4),
     ROW_DEV_NOTUNE("xpu_gemm_nt_q_w4a16", "gemm_nt_q", "gemm_q",
                    "Intel XPU SYCL W4A16 asymmetric quantized GEMM",
-                   "w4a16_asym; group=128", "bf16/f16 a, u4 b, f16 sz -> bf16 y",
-                   XPU_PRIO, cXpuGemmQW4a16, xpu_rad_gemm_nt_q_w4a16),
+                   "w4a16_asym; group=128", "bf16/f16 a, u4 b, packed u32 sz -> bf16 y",
+                   XPU_PRIO, cXpuGemmQW4a16, xpu_rad_gemm_nt_q_w4a16, nullptr,
+                   xpu_layout_w4_asym, xpu_relayout_w4_asym, nullptr, xpu_unrelayout_w4_asym),
     ROW_DEV_NOTUNE("xpu_gemm_nt_q_w4a8i8", "gemm_nt_q", "gemm_q",
                    "Intel XPU SYCL W4A8I8 asymmetric quantized GEMM",
-                   "w4a8i8_asym; group=128", "i8 a, u4 b, f16 sz -> bf16 y",
-                   XPU_PRIO, cXpuGemmQW4a8i8, xpu_rad_gemm_nt_q_w4a8i8),
+                   "w4a8i8_asym; group=128", "i8 a, u4 b, packed u32 sz -> bf16 y",
+                   XPU_PRIO, cXpuGemmQW4a8i8, xpu_rad_gemm_nt_q_w4a8i8, nullptr,
+                   xpu_layout_w4_asym, xpu_relayout_w4_asym, nullptr, xpu_unrelayout_w4_asym),
 
     /* --- Attention --- */
     ROW_DEV_NOTUNE("xpu_attn_paged_bf16", "attn_paged", "attn",
                    "Intel XPU SYCL paged attention (BF16 KV)",
-                   "head_dim <= 512, any GQA/window", "bf16 Q/KV -> bf16 O",
+                   "head_dim <= 512, any GQA/window/block_size", "bf16 Q/KV -> bf16 O",
                    XPU_PRIO, cXpuAttnPagedBf16, xpu_rad_attn_paged_bf16),
     ROW_DEV_NOTUNE("xpu_attn_paged_i8", "attn_paged", "attn",
                    "Intel XPU SYCL paged attention (INT8 KV)",
-                   "head_dim <= 512, any GQA/window", "bf16 Q, i8 KV -> bf16 O",
+                   "head_dim <= 512, any GQA/window/block_size", "bf16 Q, i8 KV -> bf16 O",
                    XPU_PRIO, cXpuAttnPagedI8, xpu_rad_attn_paged_i8),
     ROW_DEV_NOTUNE("xpu_attn_paged_fp8", "attn_paged", "attn",
                    "Intel XPU SYCL paged attention (FP8 E4M3 KV)",
-                   "head_dim <= 512, any GQA/window", "bf16 Q, fp8_e4m3 KV -> bf16 O",
+                   "head_dim <= 512, any GQA/window/block_size", "bf16 Q, fp8_e4m3 KV -> bf16 O",
+                   XPU_PRIO, cXpuAttnPagedFp8, xpu_rad_attn_paged_fp8),
+    ROW_DEV_NOTUNE("xpu_attn_paged_qrow_bf16", "attn_paged_qrow", "attn",
+                   "Intel XPU SYCL paged attention with pitched Q (BF16 KV)",
+                   "head_dim <= 512, any GQA/window/block_size", "bf16 pitched Q, bf16 KV -> bf16 O",
+                   XPU_PRIO, cXpuAttnPagedBf16, xpu_rad_attn_paged_bf16),
+    ROW_DEV_NOTUNE("xpu_attn_paged_qrow_i8", "attn_paged_qrow", "attn",
+                   "Intel XPU SYCL paged attention with pitched Q (INT8 KV)",
+                   "head_dim <= 512, any GQA/window/block_size", "bf16 pitched Q, i8 KV -> bf16 O",
+                   XPU_PRIO, cXpuAttnPagedI8, xpu_rad_attn_paged_i8),
+    ROW_DEV_NOTUNE("xpu_attn_paged_qrow_fp8", "attn_paged_qrow", "attn",
+                   "Intel XPU SYCL paged attention with pitched Q (FP8 E4M3 KV)",
+                   "head_dim <= 512, any GQA/window/block_size", "bf16 pitched Q, fp8_e4m3 KV -> bf16 O",
                    XPU_PRIO, cXpuAttnPagedFp8, xpu_rad_attn_paged_fp8),
     ROW_DEV_NOTUNE("xpu_attn_dense_bf16", "attn_dense", "attn",
                    "Intel XPU SYCL dense attention (BF16)",
@@ -345,6 +501,22 @@ static const RadKernelInfo kKernels[] = {
     ROW_DEV_NOTUNE("xpu_kv_store_fp8", "kv_store", "attn",
                    "Intel XPU SYCL paged KV scatter (FP8 E4M3)", "any block_size >= 1", "bf16 -> fp8_e4m3",
                    XPU_PRIO, cXpuKvFp8, xpu_rad_kv_store_fp8),
+    ROW_DEV_NOTUNE("xpu_qkv_norm_rope", "qkv_norm_rope", "attn",
+                   "Intel XPU SYCL fused Q/K/V per-head RMSNorm + NeoX RoPE (rotary/head ladder)",
+                   "head_dim <= 512, separate bf16 q/k/v", "bf16 q/k/v, f32/bf16 gains, i32/f32 pos",
+                   XPU_PRIO, cXpuQkvNormRope, xpu_rad_qkv_norm_rope),
+    ROW_DEV_NOTUNE("xpu_qkv_norm_rope_kv_store_bf16", "qkv_norm_rope_kv_store", "attn",
+                   "Intel XPU SYCL fused Q/K/V RMSNorm + RoPE + BF16 paged KV scatter",
+                   "head_dim <= 512, block_size >= 1", "bf16 q/k/v -> bf16 paged KV",
+                   XPU_PRIO, cXpuQkvNormRopeKvBf16, xpu_rad_qkv_norm_rope_kv_store),
+    ROW_DEV_NOTUNE("xpu_qkv_norm_rope_kv_store_i8", "qkv_norm_rope_kv_store", "attn",
+                   "Intel XPU SYCL fused Q/K/V RMSNorm + RoPE + INT8 paged KV scatter",
+                   "head_dim <= 512, block_size >= 1", "bf16 q/k/v -> i8 paged KV",
+                   XPU_PRIO, cXpuQkvNormRopeKvI8, xpu_rad_qkv_norm_rope_kv_store),
+    ROW_DEV_NOTUNE("xpu_qkv_norm_rope_kv_store_fp8", "qkv_norm_rope_kv_store", "attn",
+                   "Intel XPU SYCL fused Q/K/V RMSNorm + RoPE + FP8 E4M3 paged KV scatter",
+                   "head_dim <= 512, block_size >= 1", "bf16 q/k/v -> fp8_e4m3 paged KV",
+                   XPU_PRIO, cXpuQkvNormRopeKvFp8, xpu_rad_qkv_norm_rope_kv_store),
 
     /* --- Quantizers --- */
     ROW_DEV_NOTUNE("xpu_quant_act_fp8", "quant_act_fp8", "quant",

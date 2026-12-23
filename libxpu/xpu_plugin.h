@@ -17,6 +17,12 @@ int xpu_rad_gemm_nt_q_fp8(const RadArgs*, RadStream);
 int xpu_rad_gemm_nt_q_mxfp4(const RadArgs*, RadStream);
 int xpu_rad_gemm_nt_q_w4a16(const RadArgs*, RadStream);
 int xpu_rad_gemm_nt_q_w4a8i8(const RadArgs*, RadStream);
+int xpu_layout_w4_asym(const RadParam*, int, int, const RadEncoding*, const int*,
+                       const RadTensor*, int, RadLayout*);
+int xpu_relayout_w4_asym(const RadParam*, int, int, const RadEncoding*, const int*,
+                         const RadTensor*, int, void*, int64_t);
+int xpu_unrelayout_w4_asym(const RadParam*, int, int, const RadEncoding*, const int*, const void*,
+                           int64_t, const RadTensor*, int);
 
 /* --- Attention (xpu_attn.cpp) --- */
 int xpu_rad_attn_paged_bf16(const RadArgs*, RadStream);
@@ -48,6 +54,8 @@ int xpu_rad_scatter_rows(const RadArgs*, RadStream);
 int xpu_rad_rope(const RadArgs*, RadStream);
 int xpu_rad_rope_table(const RadArgs*, RadStream);
 int xpu_rad_qk_norm_rope(const RadArgs*, RadStream);
+int xpu_rad_qkv_norm_rope(const RadArgs*, RadStream);
+int xpu_rad_qkv_norm_rope_kv_store(const RadArgs*, RadStream);
 int xpu_rad_kv_store_bf16(const RadArgs*, RadStream);
 int xpu_rad_kv_store_i8(const RadArgs*, RadStream);
 int xpu_rad_kv_store_fp8(const RadArgs*, RadStream);

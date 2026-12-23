@@ -1128,7 +1128,7 @@ extern "C" int xpu_rad_rope(const RadArgs* a, RadStream stream) {
 template <int HEAD_DIM>
 static int launch_qk_norm_rope_sg32(sycl::queue& q, uint16_t* qkvp, const void* posp,
                                     const void* qwp, const void* kwp, int M, int64_t ld,
-                                    int n_head, int n_rope, int n_norm, int rot, bool gptj,
+                                    int n_head, int n_rope, int n_norm, int rot, int freq_den, bool gptj,
                                     bool pos_f32, bool wf32, float theta, float eps,
                                     float div, float wadd) {
     constexpr int kSg = 32;
@@ -1140,7 +1140,7 @@ static int launch_qk_norm_rope_sg32(sycl::queue& q, uint16_t* qkvp, const void* 
     const int total_sgs = M * n_norm;
     const size_t nwg = (size_t)((total_sgs + kSgsPerWg - 1) / kSgsPerWg);
     const bool interleave_neox = (!gptj && rot == HEAD_DIM);
-    const float inv_rot = rot > 0 ? (1.0f / (float)rot) : 0.0f;
+    const float inv_rot = freq_den > 0 ? (1.0f / (float)freq_den) : 0.0f;
     try {
         sycl_submit_1d(q, nwg * kWg, kWg,
                        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(kSg)]] {
@@ -1268,6 +1268,8 @@ extern "C" int xpu_rad_qk_norm_rope(const RadArgs* a, RadStream stream) {
 
     const char* mode_s = gets(a, "mode");
     const bool gptj = (mode_s && std::strcmp(mode_s, "gptj") == 0);
+    const char* ladder_s = gets(a, "ladder");
+    const int freq_den = (ladder_s && std::strcmp(ladder_s, "head") == 0) ? (int)head_dim : (int)rot;
     const int64_t n_rope = n_head + n_head_kv;
     const int64_t n_norm = n_rope + (v_norm ? n_head_kv : 0);
     const int64_t lane = (n_head + 2 * n_head_kv) * head_dim;
@@ -1298,19 +1300,19 @@ extern "C" int xpu_rad_qk_norm_rope(const RadArgs* a, RadStream stream) {
         if (rot_ok) {
             if (head_dim == 64)
                 return launch_qk_norm_rope_sg32<64>(*q, qkvp, posp, qwp, kwp, (int)M, ld,
-                    (int)n_head, (int)n_rope, (int)n_norm, (int)rot, gptj, pos_f32, wf32,
+                    (int)n_head, (int)n_rope, (int)n_norm, (int)rot, freq_den, gptj, pos_f32, wf32,
                     theta, eps, div, wadd);
             if (head_dim == 128)
                 return launch_qk_norm_rope_sg32<128>(*q, qkvp, posp, qwp, kwp, (int)M, ld,
-                    (int)n_head, (int)n_rope, (int)n_norm, (int)rot, gptj, pos_f32, wf32,
+                    (int)n_head, (int)n_rope, (int)n_norm, (int)rot, freq_den, gptj, pos_f32, wf32,
                     theta, eps, div, wadd);
             if (head_dim == 256)
                 return launch_qk_norm_rope_sg32<256>(*q, qkvp, posp, qwp, kwp, (int)M, ld,
-                    (int)n_head, (int)n_rope, (int)n_norm, (int)rot, gptj, pos_f32, wf32,
+                    (int)n_head, (int)n_rope, (int)n_norm, (int)rot, freq_den, gptj, pos_f32, wf32,
                     theta, eps, div, wadd);
             if (head_dim == 512)
                 return launch_qk_norm_rope_sg32<512>(*q, qkvp, posp, qwp, kwp, (int)M, ld,
-                    (int)n_head, (int)n_rope, (int)n_norm, (int)rot, gptj, pos_f32, wf32,
+                    (int)n_head, (int)n_rope, (int)n_norm, (int)rot, freq_den, gptj, pos_f32, wf32,
                     theta, eps, div, wadd);
         }
     }
@@ -1351,7 +1353,7 @@ extern "C" int xpu_rad_qk_norm_rope(const RadArgs* a, RadStream stream) {
                                              : (float)reinterpret_cast<const int32_t*>(posp)[m]) / div;
                     const int half = (int)(rot / 2);
                     for (int i = tid; i < half; i += kWg) {
-                        const float ang = p / sycl::pow(theta, (float)(2 * i) / (float)rot);
+                        const float ang = p / sycl::pow(theta, (float)(2 * i) / (float)freq_den);
                         const float sn = sycl::sin(ang), cs = sycl::cos(ang);
                         const int i0 = gptj ? (2 * i) : i;
                         const int i1 = gptj ? (2 * i + 1) : (i + half);
@@ -1368,6 +1370,226 @@ extern "C" int xpu_rad_qk_norm_rope(const RadArgs* a, RadStream stream) {
     } catch (...) {
         return RAD_E_DEVICE;
     }
+}
+
+/* ================================================================== qkv_norm_rope (+ kv_store)
+ * Fused separate Q/K/V per-head RMSNorm + optional V weightless RMSNorm (or v_from_k) +
+ * NeoX RoPE (rotary or head ladder) + optional BF16/I8/FP8 paged KV scatter. */
+static int launch_qkv_norm_rope_common(const RadArgs* a, RadStream stream, bool store) {
+    auto* q = stream_queue(stream);
+    if (!q || !a || a->n_t < (store ? 8 : 6)) return RAD_E_INVAL;
+    const RadTensor *qt = opt(a, 0), *kt = opt(a, 1), *vt = opt(a, 2),
+                    *ps = opt(a, 3), *qw = opt(a, 4), *kw = opt(a, 5);
+    if (!kt || !vt || !ps || !qw || !kw) return RAD_E_INVAL;
+    if ((qt && qt->dtype != RAD_BF16) || kt->dtype != RAD_BF16 || vt->dtype != RAD_BF16 ||
+        (ps->dtype != RAD_I32 && ps->dtype != RAD_F32) ||
+        (qw->dtype != RAD_F32 && qw->dtype != RAD_BF16) || qw->dtype != kw->dtype)
+        return RAD_E_DTYPE;
+
+    const int64_t hd  = geti_or(a, "head_dim", 0);
+    const int64_t nq  = geti_or(a, "n_head", 0);
+    const int64_t nkv = geti_or(a, "n_head_kv", 0);
+    const int64_t rot = geti_or(a, "rotary_dim", hd);
+    const int vk      = (int)geti_or(a, "v_from_k", 0);
+    const int vn      = (int)geti_or(a, "v_norm", 1);
+    const char* lad   = gets(a, "ladder");
+    const int den     = (lad && std::strcmp(lad, "head") == 0) ? (int)hd : (int)rot;
+    if (hd <= 0 || hd > 512 || nkv <= 0 || nq < 0 || rot < 0 || rot > hd || (rot & 1))
+        return RAD_E_SHAPE;
+    if (nq > 0 && !qt) return RAD_E_INVAL;
+
+    int64_t M = 0, Mk = 0, Mv = 0;
+    const int64_t q_ld = nq > 0 ? rows_pitch(qt, nq * hd, &M) : 0;
+    const int64_t k_ld = rows_pitch(kt, nkv * hd, &Mk);
+    const int64_t v_ld = rows_pitch(vt, nkv * hd, &Mv);
+    if (q_ld < 0 || k_ld < 0 || v_ld < 0) return RAD_E_STRIDE;
+    if (nq == 0) M = Mk;
+    const int64_t Mp = numel(ps);
+    if (M <= 0 || Mp <= 0 || Mk != M || Mv != M) return RAD_E_SHAPE;
+
+    int kvw = 0;
+    const RadTensor *sm = nullptr, *kv = nullptr;
+    int64_t bs = 0, nblk = 0, nslot = 0, kv_sb = 0, kv_sh = 0, kv_so = 0;
+    float kinv = 1.0f, vinv = 1.0f;
+    if (store) {
+        sm = opt(a, 6);
+        kv = opt(a, 7);
+        if (!sm || !kv) return RAD_E_INVAL;
+        if ((sm->dtype != RAD_I32 && sm->dtype != RAD_U32) || !contig(sm) || !contig(kv))
+            return RAD_E_STRIDE;
+        bs = geti_or(a, "block_size", kv->rank == 4 ? kv->shape[2] : 0);
+        if (bs <= 0 || kv->rank != 4 || kv->shape[1] != nkv || kv->shape[2] != bs ||
+            kv->shape[3] != (kv->dtype == RAD_I8 ? 2 * hd + 4 : 2 * hd))
+            return RAD_E_SHAPE;
+        nblk  = kv->shape[0];
+        nslot = numel(sm);
+        kv_sb = kv->stride[0]; kv_sh = kv->stride[1]; kv_so = kv->stride[2];
+        if (nslot <= 0 || nslot > M) return RAD_E_SHAPE;
+        if (kv->dtype == RAD_F8E4M3) {
+            const double ks = getf_or(a, "k_scale", 1.0);
+            const double vs = getf_or(a, "v_scale", 1.0);
+            if (!(ks > 0.0) || !(vs > 0.0)) return RAD_E_INVAL;
+            kinv = 1.0f / (float)ks;
+            vinv = 1.0f / (float)vs;
+            kvw = 1;
+        } else if (kv->dtype == RAD_BF16) {
+            kvw = 2;
+        } else if (kv->dtype == RAD_I8) {
+            kvw = 3;
+        } else {
+            return RAD_E_DTYPE;
+        }
+    }
+
+    const float eps   = (float)getf_or(a, "eps", 1e-6);
+    const float wadd  = (float)getf_or(a, "wadd", 0.0);
+    const float theta = (float)getf_or(a, "theta", 10000.0);
+    const float rsc   = (float)getf_or(a, "scale", 1.0);
+    const float div   = rsc != 0.0f ? rsc : 1.0f;
+    const bool wf32   = (qw->dtype == RAD_F32);
+    const bool pos_f32 = (ps->dtype == RAD_F32);
+    const int64_t heads = nq + nkv + ((vk || (!vn && !store)) ? 0 : nkv);
+
+    auto* qp = qt ? reinterpret_cast<uint16_t*>(qt->data) : nullptr;
+    auto* kp = reinterpret_cast<uint16_t*>(kt->data);
+    auto* vp = reinterpret_cast<uint16_t*>(vt->data);
+    const void* posp = ps->data;
+    const void* qwp  = qw->data;
+    const void* kwp  = kw->data;
+    const auto* smp  = sm ? reinterpret_cast<const int32_t*>(sm->data) : nullptr;
+    void* kvp        = kv ? kv->data : nullptr;
+
+    constexpr int kWg = 64;
+    const size_t nwg = (size_t)M * (size_t)heads;
+    try {
+        q->submit([&](sycl::handler& h) {
+            sycl::local_accessor<float, 1> sBuf(sycl::range<1>(512), h);
+            sycl::local_accessor<float, 1> sVBuf(sycl::range<1>(512), h);
+            h.parallel_for(sycl::nd_range<1>(nwg * kWg, kWg), [=](sycl::nd_item<1> it) {
+                const int bidx = (int)it.get_group_linear_id();
+                const int tid  = (int)it.get_local_linear_id();
+                const int m    = bidx / (int)heads;
+                const int hh   = bidx - m * (int)heads;
+                const bool is_q = (hh < (int)nq);
+                const bool is_k = (!is_q && hh < (int)(nq + nkv));
+                const int h_idx = is_q ? hh : (is_k ? (hh - (int)nq) : (hh - (int)(nq + nkv)));
+
+                uint16_t* hr = is_q ? (qp + (int64_t)m * q_ld + (int64_t)h_idx * hd)
+                             : is_k ? (kp + (int64_t)m * k_ld + (int64_t)h_idx * hd)
+                                    : (vp + (int64_t)m * v_ld + (int64_t)h_idx * hd);
+
+                /* If v_from_k && is_k, also compute weightless RMSNorm of raw K -> V. */
+                float ss = 0.0f;
+                for (int d = tid; d < (int)hd; d += kWg) {
+                    const float v = bf2f(hr[d]);
+                    sBuf[d] = v;
+                    ss += v * v;
+                }
+                ss = sycl::reduce_over_group(it.get_group(), ss, sycl::plus<float>());
+                const float sc = sycl::rsqrt(ss / (float)hd + eps);
+
+                if (is_k && vk) {
+                    uint16_t* vr = vp + (int64_t)m * v_ld + (int64_t)h_idx * hd;
+                    for (int d = tid; d < (int)hd; d += kWg) {
+                        const uint16_t vb = f2bf(sBuf[d] * sc);
+                        vr[d] = vb;
+                        sVBuf[d] = bf2f(vb);
+                    }
+                }
+
+                if (is_q || is_k) {
+                    const void* w = is_q ? qwp : kwp;
+                    for (int d = tid; d < (int)hd; d += kWg) {
+                        const float g = (wf32 ? reinterpret_cast<const float*>(w)[d]
+                                              : bf2f(reinterpret_cast<const uint16_t*>(w)[d])) + wadd;
+                        sBuf[d] = bf2f(f2bf(sBuf[d] * sc * g));
+                    }
+                    sycl::group_barrier(it.get_group());
+                    if (rot > 0) {
+                        const int pm = (m < (int)Mp) ? m : ((int)Mp - 1);
+                        const float p = (pos_f32 ? reinterpret_cast<const float*>(posp)[pm]
+                                                 : (float)reinterpret_cast<const int32_t*>(posp)[pm]) / div;
+                        const int half = (int)(rot / 2);
+                        for (int i = tid; i < half; i += kWg) {
+                            const float ang = p / sycl::pow(theta, (float)(2 * i) / (float)den);
+                            const float sn = sycl::sin(ang), cs = sycl::cos(ang);
+                            const float x0 = sBuf[i], x1 = sBuf[i + half];
+                            sBuf[i]        = bf2f(f2bf(x0 * cs - x1 * sn));
+                            sBuf[i + half] = bf2f(f2bf(x0 * sn + x1 * cs));
+                        }
+                        sycl::group_barrier(it.get_group());
+                    }
+                    for (int d = tid; d < (int)hd; d += kWg) hr[d] = f2bf(sBuf[d]);
+                } else if (vn) {
+                    for (int d = tid; d < (int)hd; d += kWg) {
+                        const uint16_t vb = f2bf(sBuf[d] * sc);
+                        hr[d] = vb;
+                        sBuf[d] = bf2f(vb);
+                    }
+                    sycl::group_barrier(it.get_group());
+                }
+
+                /* Optional fused paged KV scatter. */
+                if (kvw != 0 && !is_q && m < (int)nslot) {
+                    const int32_t sl = smp[m];
+                    if (sl >= 0) {
+                        const int64_t blk = sl / bs;
+                        if (blk < nblk) {
+                            const int64_t off = sl - blk * bs;
+                            const int64_t base = blk * kv_sb + (int64_t)h_idx * kv_sh + off * kv_so;
+                            auto store_half = [&](bool is_v_half, const float* vals) {
+                                const int64_t hoff = is_v_half ? hd : 0;
+                                if (kvw == 2) {
+                                    auto* dst = reinterpret_cast<uint16_t*>(kvp) + base + hoff;
+                                    for (int d = tid; d < (int)hd; d += kWg) dst[d] = f2bf(vals[d]);
+                                } else if (kvw == 1) {
+                                    const float inv = is_v_half ? vinv : kinv;
+                                    auto* dst = reinterpret_cast<uint8_t*>(kvp) + base + hoff;
+                                    for (int d = tid; d < (int)hd; d += kWg)
+                                        dst[d] = f_to_e4m3(sycl::fmin(sycl::fmax(vals[d] * inv, -448.0f), 448.0f));
+                                } else {
+                                    float mx = 0.0f;
+                                    for (int d = tid; d < (int)hd; d += kWg) {
+                                        const float av = sycl::fabs(vals[d]);
+                                        if (av > mx) mx = av;
+                                    }
+                                    mx = sycl::reduce_over_group(it.get_group(), mx, sycl::maximum<float>());
+                                    const uint16_t sh = f2h(mx > 0.0f ? (mx * (1.0f / 127.0f)) : 1.0f);
+                                    const float sc_q = h2f(sh);
+                                    const float inv = sc_q > 0.0f ? (1.0f / sc_q) : 0.0f;
+                                    auto* dst = reinterpret_cast<int8_t*>(kvp) + base;
+                                    for (int d = tid; d < (int)hd; d += kWg) {
+                                        const int qi = (int)sycl::rint(sycl::fmin(sycl::fmax(vals[d] * inv, -127.0f), 127.0f));
+                                        dst[hoff + d] = (int8_t)qi;
+                                    }
+                                    if (tid == 0) {
+                                        reinterpret_cast<uint16_t*>(dst + 2 * hd)[is_v_half ? 1 : 0] = sh;
+                                    }
+                                }
+                            };
+                            if (is_k) {
+                                store_half(false, sBuf.get_multi_ptr<sycl::access::decorated::no>().get());
+                                if (vk) store_half(true, sVBuf.get_multi_ptr<sycl::access::decorated::no>().get());
+                            } else {
+                                store_half(true, sBuf.get_multi_ptr<sycl::access::decorated::no>().get());
+                            }
+                        }
+                    }
+                }
+            });
+        });
+        return RAD_OK;
+    } catch (...) {
+        return RAD_E_DEVICE;
+    }
+}
+
+extern "C" int xpu_rad_qkv_norm_rope(const RadArgs* a, RadStream stream) {
+    return launch_qkv_norm_rope_common(a, stream, false);
+}
+
+extern "C" int xpu_rad_qkv_norm_rope_kv_store(const RadArgs* a, RadStream stream) {
+    return launch_qkv_norm_rope_common(a, stream, true);
 }
 
 /* ================================================================== kv_store (bf16/i8/fp8)

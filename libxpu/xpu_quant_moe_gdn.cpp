@@ -56,6 +56,17 @@ inline float fp8_scale_from_amax(float amax, int ue8m0) {
     return sc;
 }
 
+inline void st_fp8_scale(void* sp, int64_t idx, float sc, bool s_e8m0) {
+    if (s_e8m0) {
+        const uint32_t u = __builtin_bit_cast(uint32_t, sc);
+        const uint32_t exp_up = ((u & 0x007fffffu) != 0u) ? ((u >> 23) + 1u) : (u >> 23);
+        const uint32_t clamped = exp_up > 254u ? 254u : (exp_up < 1u ? 1u : exp_up);
+        reinterpret_cast<uint8_t*>(sp)[idx] = (uint8_t)clamped;
+    } else {
+        reinterpret_cast<float*>(sp)[idx] = sc;
+    }
+}
+
 inline float gdn_ld_f_or_bf(const void* p, int64_t idx, int is_bf16) {
     return is_bf16 ? bf2f(reinterpret_cast<const uint16_t*>(p)[idx])
                    : reinterpret_cast<const float*>(p)[idx];
@@ -204,11 +215,13 @@ int launch_moe_gemm_q(const RadArgs* a, RadStream stream) {
     const int64_t ws1_es = (WS1 && WS1->rank >= 3) ? WS1->stride[0] : (N1 * (K1 / w_grp));
     const int64_t ws1_rs = (WS1 && WS1->rank >= 3) ? WS1->stride[1] : (K1 / w_grp);
     const uint32_t a_dt = A->dtype;
+    const uint32_t as_dt = AS ? AS->dtype : RAD_F32;
+    if (AS && as_dt != RAD_F32 && as_dt != RAD_E8M0 && as_dt != RAD_U8) return RAD_E_DTYPE;
     const uint32_t ws_dt = WS0 ? WS0->dtype : RAD_F32;
 
     const void *ap = A->data, *w0p = W0->data, *w1p = W1->data;
     const void *ws0p = WS0 ? WS0->data : nullptr, *ws1p = WS1 ? WS1->data : nullptr;
-    const float* asp = AS ? reinterpret_cast<const float*>(AS->data) : nullptr;
+    const void* asp = AS ? AS->data : nullptr;
     const auto* stp = reinterpret_cast<const int32_t*>(ST->data);
     const auto* offp = reinterpret_cast<const int32_t*>(OFF->data);
     auto* yp = reinterpret_cast<uint16_t*>(Y->data);
@@ -260,7 +273,7 @@ int launch_moe_gemm_q(const RadArgs* a, RadStream stream) {
                                 int32_t isum = 0;
                                 for (int i = lane; i < (int)w_grp; i += kSg)
                                     isum += (int32_t)ar[k0 + i] * (int32_t)br[k0 + i];
-                                const float sca = asp ? asp[(int64_t)a_row * as_ld + (k0 / (int)a_grp)] : 1.0f;
+                                const float sca = asp ? ld_scale_any(asp, (int64_t)a_row * as_ld + (k0 / (int)a_grp), as_dt) : 1.0f;
                                 const float scb = wsp ? ld_scale_any(wsp, ws_off + g, ws_dt) : 1.0f;
                                 acc += (float)isum * (sca * scb);
                             }
@@ -278,7 +291,7 @@ int launch_moe_gemm_q(const RadArgs* a, RadStream stream) {
                                     for (int i = lane; i < (int)w_grp; i += kSg)
                                         fsum += e4m3_to_f(ar[k0 + i]) * e4m3_to_f(br[k0 + i]);
                                 }
-                                const float sca = asp ? asp[(int64_t)a_row * as_ld + (k0 / (int)a_grp)] : 1.0f;
+                                const float sca = asp ? ld_scale_any(asp, (int64_t)a_row * as_ld + (k0 / (int)a_grp), as_dt) : 1.0f;
                                 const float scb = wsp ? ld_scale_any(wsp, ws_off + g, ws_dt) : 1.0f;
                                 acc += fsum * (sca * scb);
                             }
@@ -297,7 +310,7 @@ int launch_moe_gemm_q(const RadArgs* a, RadStream stream) {
                                                          : e4m3_to_f(ar[k]);
                                     fsum += av * fp4_to_f(nib);
                                 }
-                                const float sca = asp ? asp[(int64_t)a_row * as_ld + (k0 / (int)a_grp)] : 1.0f;
+                                const float sca = asp ? ld_scale_any(asp, (int64_t)a_row * as_ld + (k0 / (int)a_grp), as_dt) : 1.0f;
                                 const float scb = wsp ? ld_scale_any(wsp, ws_off + g, ws_dt) : 1.0f;
                                 acc += fsum * (sca * scb);
                             }
@@ -323,10 +336,13 @@ extern "C" int xpu_rad_quant_act_fp8(const RadArgs* a, RadStream stream) {
     auto* q = stream_queue(stream);
     const RadTensor *X = opt(a, 0), *Q = opt(a, 1), *S = opt(a, 2);
     if (!q || !X || !Q || !S) return RAD_E_INVAL;
-    if (X->dtype != RAD_BF16 || Q->dtype != RAD_F8E4M3 || S->dtype != RAD_F32) return RAD_E_DTYPE;
+    if (X->dtype != RAD_BF16 || Q->dtype != RAD_F8E4M3 ||
+        (S->dtype != RAD_F32 && S->dtype != RAD_E8M0 && S->dtype != RAD_U8))
+        return RAD_E_DTYPE;
+    const bool s_e8m0 = (S->dtype == RAD_E8M0 || S->dtype == RAD_U8);
     const int64_t n = geti_or(a, "n", X->shape[X->rank - 1]);
     const int64_t G = geti_or(a, "group", 128);
-    const int ue8m0 = (int)geti_or(a, "ue8m0", 0);
+    const int ue8m0 = s_e8m0 ? 1 : (int)geti_or(a, "ue8m0", 0);
     if (n <= 0 || G <= 0) return RAD_E_SHAPE;
     const int64_t nkb = (n + G - 1) / G;
     int64_t M = 0, Mq = 0, Ms = 0;
@@ -337,7 +353,7 @@ extern "C" int xpu_rad_quant_act_fp8(const RadArgs* a, RadStream stream) {
 
     const auto* xp = reinterpret_cast<const uint16_t*>(X->data);
     auto* qp = reinterpret_cast<uint8_t*>(Q->data);
-    auto* sp = reinterpret_cast<float*>(S->data);
+    void* sp = S->data;
     try {
         /* Fast path: G==128 (or multiple of 8), 16B BF16 load + PackedBytes<8> store, 1 SG16/group! */
         if (G == 128 && (n % 128 == 0) && (x_ld % 8 == 0) && (q_ld % 8 == 0) &&
@@ -370,7 +386,7 @@ extern "C" int xpu_rad_quant_act_fp8(const RadArgs* a, RadStream stream) {
                 mx = sycl::reduce_over_group(sg, mx, sycl::maximum<float>());
                 const float sc = fp8_scale_from_amax(mx, ue8m0);
                 const float inv = 1.0f / sc;
-                if (lane == 0) sp[(int64_t)m * s_ld + kb] = sc;
+                if (lane == 0) st_fp8_scale(sp, (int64_t)m * s_ld + kb, sc, s_e8m0);
                 PackedBytes<8> pk;
 #pragma unroll
                 for (int j = 0; j < 8; ++j) {
@@ -399,7 +415,7 @@ extern "C" int xpu_rad_quant_act_fp8(const RadArgs* a, RadStream stream) {
             mx = sycl::reduce_over_group(it.get_group(), mx, sycl::maximum<float>());
             const float sc = fp8_scale_from_amax(mx, ue8m0);
             const float inv = 1.0f / sc;
-            if (tid == 0) sp[(int64_t)m * s_ld + kb] = sc;
+            if (tid == 0) st_fp8_scale(sp, (int64_t)m * s_ld + kb, sc, s_e8m0);
             for (int i = tid; i < len; i += kWg) {
                 const float v = bf2f(xp[(int64_t)m * x_ld + k0 + i]) * inv;
                 qp[(int64_t)m * q_ld + k0 + i] = f_to_e4m3(sycl::fmin(sycl::fmax(v, -448.0f), 448.0f));
@@ -417,12 +433,15 @@ extern "C" int xpu_rad_rmsnorm_quant_fp8(const RadArgs* a, RadStream stream) {
     const RadTensor *X = opt(a, 0), *RES = opt(a, 1), *W = opt(a, 2),
                     *Q = opt(a, 3), *S = opt(a, 4), *OB = opt(a, 5);
     if (!X || !W || !Q || !S) return RAD_E_INVAL;
-    if (X->dtype != RAD_BF16 || Q->dtype != RAD_F8E4M3 || S->dtype != RAD_F32) return RAD_E_DTYPE;
+    if (X->dtype != RAD_BF16 || Q->dtype != RAD_F8E4M3 ||
+        (S->dtype != RAD_F32 && S->dtype != RAD_E8M0 && S->dtype != RAD_U8))
+        return RAD_E_DTYPE;
+    const bool s_e8m0 = (S->dtype == RAD_E8M0 || S->dtype == RAD_U8);
     if (RES && RES->dtype != RAD_BF16) return RAD_E_DTYPE;
     if (OB && OB->dtype != RAD_BF16) return RAD_E_DTYPE;
     const int64_t n = geti_or(a, "n", W->shape[W->rank - 1]);
     const int64_t G = geti_or(a, "group", 128);
-    const int ue8m0 = (int)geti_or(a, "ue8m0", 0);
+    const int ue8m0 = s_e8m0 ? 1 : (int)geti_or(a, "ue8m0", 0);
     const float eps = (float)getf_or(a, "eps", 1e-6);
     const float wadd = (float)getf_or(a, "wadd", 0.0);
     if (n <= 0 || G <= 0) return RAD_E_SHAPE;
@@ -441,7 +460,7 @@ extern "C" int xpu_rad_rmsnorm_quant_fp8(const RadArgs* a, RadStream stream) {
     auto* resp = RES ? reinterpret_cast<uint16_t*>(RES->data) : nullptr;
     const void* wp = W->data;
     auto* qp = reinterpret_cast<uint8_t*>(Q->data);
-    auto* sp = reinterpret_cast<float*>(S->data);
+    void* sp = S->data;
     auto* obp = OB ? reinterpret_cast<uint16_t*>(OB->data) : nullptr;
     try {
         /* Fast path: G==128, n%128==0, 1 SG16 owns each 128-element group (16x8B),
@@ -508,7 +527,7 @@ extern "C" int xpu_rad_rmsnorm_quant_fp8(const RadArgs* a, RadStream stream) {
                     mx = sycl::reduce_over_group(sg, mx, sycl::maximum<float>());
                     const float sc = fp8_scale_from_amax(mx, ue8m0);
                     const float inv = 1.0f / sc;
-                    if (lane == 0) sp[(int64_t)m * s_ld + kb] = sc;
+                    if (lane == 0) st_fp8_scale(sp, (int64_t)m * s_ld + kb, sc, s_e8m0);
                     PackedBytes<8> pk;
 #pragma unroll
                     for (int j = 0; j < 8; ++j) {
@@ -555,7 +574,7 @@ extern "C" int xpu_rad_rmsnorm_quant_fp8(const RadArgs* a, RadStream stream) {
                 mx = sycl::reduce_over_group(it.get_group(), mx, sycl::maximum<float>());
                 const float sc = fp8_scale_from_amax(mx, ue8m0);
                 const float inv = 1.0f / sc;
-                if (tid == 0) sp[(int64_t)m * s_ld + kb] = sc;
+                if (tid == 0) st_fp8_scale(sp, (int64_t)m * s_ld + kb, sc, s_e8m0);
                 for (int i = tid; i < len; i += kWg) {
                     const int c = k0 + i;
                     const float srcv = resp ? bf2f(resp[(int64_t)m * r_ld + c])
@@ -578,11 +597,14 @@ extern "C" int xpu_rad_gated_quant_fp8(const RadArgs* a, RadStream stream) {
     if (!q || !a || a->n_t < 3) return RAD_E_INVAL;
     const RadTensor *GU = opt(a, 0), *Q = opt(a, 1), *S = opt(a, 2), *Y = opt(a, 3);
     if (!GU || !Q || !S) return RAD_E_INVAL;
-    if (GU->dtype != RAD_BF16 || Q->dtype != RAD_F8E4M3 || S->dtype != RAD_F32) return RAD_E_DTYPE;
+    if (GU->dtype != RAD_BF16 || Q->dtype != RAD_F8E4M3 ||
+        (S->dtype != RAD_F32 && S->dtype != RAD_E8M0 && S->dtype != RAD_U8))
+        return RAD_E_DTYPE;
+    const bool s_e8m0 = (S->dtype == RAD_E8M0 || S->dtype == RAD_U8);
     if (Y && Y->dtype != RAD_BF16) return RAD_E_DTYPE;
     const int64_t n = geti_or(a, "n", Q->shape[Q->rank - 1]);
     const int64_t G = geti_or(a, "group", 128);
-    const int ue8m0 = (int)geti_or(a, "ue8m0", 0);
+    const int ue8m0 = s_e8m0 ? 1 : (int)geti_or(a, "ue8m0", 0);
     const float gcap = (float)getf_or(a, "gate_cap", 0.0);
     const float ucap = (float)getf_or(a, "up_cap", 0.0);
     const char* acts = gets(a, "act");
@@ -606,7 +628,7 @@ extern "C" int xpu_rad_gated_quant_fp8(const RadArgs* a, RadStream stream) {
     const auto* gup = reinterpret_cast<const uint16_t*>(GU->data);
     auto* yp = Y ? reinterpret_cast<uint16_t*>(Y->data) : nullptr;
     auto* qp = reinterpret_cast<uint8_t*>(Q->data);
-    auto* sp = reinterpret_cast<float*>(S->data);
+    void* sp = S->data;
     try {
         /* Fast path: G==128, single-pass register-cached gated_quant_fp8 with PackedBytes<8>! */
         if (G == 128 && (n % 128 == 0) && (gu_ld % 8 == 0) && (q_ld % 8 == 0) &&
@@ -653,7 +675,7 @@ extern "C" int xpu_rad_gated_quant_fp8(const RadArgs* a, RadStream stream) {
                 mx = sycl::reduce_over_group(sg, mx, sycl::maximum<float>());
                 const float sc = fp8_scale_from_amax(mx, ue8m0);
                 const float inv = 1.0f / sc;
-                if (lane == 0) sp[(int64_t)m * s_ld + kb] = sc;
+                if (lane == 0) st_fp8_scale(sp, (int64_t)m * s_ld + kb, sc, s_e8m0);
                 PackedBytes<8> pk;
 #pragma unroll
                 for (int j = 0; j < 8; ++j) {
@@ -694,7 +716,7 @@ extern "C" int xpu_rad_gated_quant_fp8(const RadArgs* a, RadStream stream) {
             mx = sycl::reduce_over_group(it.get_group(), mx, sycl::maximum<float>());
             const float sc = fp8_scale_from_amax(mx, ue8m0);
             const float inv = 1.0f / sc;
-            if (tid == 0) sp[(int64_t)m * s_ld + kb] = sc;
+            if (tid == 0) st_fp8_scale(sp, (int64_t)m * s_ld + kb, sc, s_e8m0);
             for (int i = tid; i < len; i += kWg) {
                 const float v = eval_gu(k0 + i) * inv;
                 qp[(int64_t)m * q_ld + k0 + i] = f_to_e4m3(sycl::fmin(sycl::fmax(v, -448.0f), 448.0f));

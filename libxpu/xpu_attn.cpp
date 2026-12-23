@@ -16,10 +16,11 @@
 #include <mutex>
 
 extern "C" {
-int xpu_launch_attn_paged_xmx_bf16(
-    sycl::queue& q, const uint16_t* Q, const uint16_t* KV,
-    const int32_t* block_table, const int32_t* seq_used, uint16_t* O,
-    int qrows, int qh, int gqa, int hd, int bs, int causal, int window,
+int xpu_launch_attn_paged_xmx(
+    sycl::queue& q, int form, const uint16_t* Q, const void* KV,
+    const int32_t* block_table, const int32_t* seq_used,
+    const float* k_descale, const float* v_descale, uint16_t* O,
+    int qrows, int qh, int kvh, int gqa, int hd, int bs, int causal, int window,
     float scale, int n_seq, int q_len, int64_t jcap,
     int64_t q_rs, int64_t q_hs, int64_t o_rs, int64_t o_hs,
     int64_t bt_rs, int64_t bt_cs, int64_t kv_bs, int64_t kv_hs, int64_t kv_ts);
@@ -178,8 +179,8 @@ int launch_attn_paged_splitkv(sycl::queue& q, const uint16_t* Q, const void* KV,
             const auto grp = it.get_group();
             float m_val = -1e30f;
             float l_val = 0.0f;
-            const float kd = (FORM == XKV_FP8 && k_descale) ? k_descale[kvh_i] : 1.0f;
-            const float vd = (FORM == XKV_FP8 && v_descale) ? v_descale[kvh_i] : 1.0f;
+            const float kd = (FORM == XKV_FP8 && k_descale) ? k_descale[(int64_t)seq * kvh + kvh_i] : 1.0f;
+            const float vd = (FORM == XKV_FP8 && v_descale) ? v_descale[(int64_t)seq * kvh + kvh_i] : 1.0f;
 
             for (int j = p_lo; j < p_hi; ++j) {
                 const int lb = j / bs;
@@ -205,15 +206,17 @@ int launch_attn_paged_splitkv(sycl::queue& q, const uint16_t* Q, const void* KV,
 #pragma unroll
                     for (int u = 0; u < 8; ++u) {
                         const int d = tid + u * kWg;
-                        if (d < hd) dot += qreg[u] * ((float)kp[d] * ksc);
+                        if (d < hd) dot += qreg[u] * (float)kp[d];
                     }
+                    dot *= ksc;
                 } else {
                     const auto* kp = reinterpret_cast<const uint8_t*>(KV) + kv_off;
 #pragma unroll
                     for (int u = 0; u < 8; ++u) {
                         const int d = tid + u * kWg;
-                        if (d < hd) dot += qreg[u] * (e4m3_to_f(kp[d]) * kd);
+                        if (d < hd) dot += qreg[u] * e4m3_to_f(kp[d]);
                     }
+                    dot *= kd;
                 }
 
                 const float score = sycl::reduce_over_group(grp, dot, sycl::plus<float>());
@@ -232,17 +235,19 @@ int launch_attn_paged_splitkv(sycl::queue& q, const uint16_t* Q, const void* KV,
                     }
                 } else if constexpr (FORM == XKV_I8) {
                     const auto* vp = reinterpret_cast<const int8_t*>(KV) + kv_off + hd;
+                    const float wv = w * vsc;
 #pragma unroll
                     for (int u = 0; u < 8; ++u) {
                         const int d = tid + u * kWg;
-                        if (d < hd) acc[u] = acc[u] * alpha + w * ((float)vp[d] * vsc);
+                        if (d < hd) acc[u] = acc[u] * alpha + wv * (float)vp[d];
                     }
                 } else {
                     const auto* vp = reinterpret_cast<const uint8_t*>(KV) + kv_off + hd;
+                    const float wv = w * vd;
 #pragma unroll
                     for (int u = 0; u < 8; ++u) {
                         const int d = tid + u * kWg;
-                        if (d < hd) acc[u] = acc[u] * alpha + w * (e4m3_to_f(vp[d]) * vd);
+                        if (d < hd) acc[u] = acc[u] * alpha + wv * e4m3_to_f(vp[d]);
                     }
                 }
             }
@@ -344,16 +349,14 @@ int launch_attn_paged(sycl::queue& q, const uint16_t* Q, const void* KV,
                       int causal, int window, float scale, int n_seq, int q_len, int64_t jcap,
                       int64_t q_rs, int64_t q_hs, int64_t o_rs, int64_t o_hs,
                       int64_t bt_rs, int64_t bt_cs, int64_t kv_bs, int64_t kv_hs, int64_t kv_ts) {
-    /* Engage XMX FlashAttention-2 prefill on Arc / PVC / Xe2 / Xe3 hardware. */
+    /* Engage XMX FlashAttention-2 prefill on Arc / PVC / Xe2 / Xe3 hardware (BF16/I8/FP8, hd <= 512). */
     const auto& caps = dev_caps(q);
-    if constexpr (FORM == XKV_BF16) {
-        if (caps.has_xmx && !cu_seqlens && q_len >= 16 && (hd % 16 == 0) && hd <= 256) {
-            const int rc = xpu_launch_attn_paged_xmx_bf16(
-                q, Q, reinterpret_cast<const uint16_t*>(KV), block_table, seq_used, O,
-                qrows, qh, gqa, hd, bs, causal, window, scale, n_seq, q_len, jcap,
-                q_rs, q_hs, o_rs, o_hs, bt_rs, bt_cs, kv_bs, kv_hs, kv_ts);
-            if (rc == RAD_OK) return RAD_OK;
-        }
+    if (caps.has_xmx && !cu_seqlens && q_len >= 16 && (hd % 16 == 0) && hd <= 512) {
+        const int rc = xpu_launch_attn_paged_xmx(
+            q, FORM, Q, KV, block_table, seq_used, k_descale, v_descale, O,
+            qrows, qh, kvh, gqa, hd, bs, causal, window, scale, n_seq, q_len, jcap,
+            q_rs, q_hs, o_rs, o_hs, bt_rs, bt_cs, kv_bs, kv_hs, kv_ts);
+        if (rc == RAD_OK) return RAD_OK;
     }
 
     /* Engage Split-KV decode when batch*heads cannot saturate all Xe cores and context is deep. */
@@ -426,8 +429,8 @@ int launch_attn_paged(sycl::queue& q, const uint16_t* Q, const void* KV,
 
             float m_val = -1e30f;
             float l_val = 0.0f;
-            const float kd = (FORM == XKV_FP8 && k_descale) ? k_descale[kvh_i] : 1.0f;
-            const float vd = (FORM == XKV_FP8 && v_descale) ? v_descale[kvh_i] : 1.0f;
+            const float kd = (FORM == XKV_FP8 && k_descale) ? k_descale[(int64_t)seq * kvh + kvh_i] : 1.0f;
+            const float vd = (FORM == XKV_FP8 && v_descale) ? v_descale[(int64_t)seq * kvh + kvh_i] : 1.0f;
 
             for (int j = j_lo; j < j_hi; ++j) {
                 const int lb = j / bs;
@@ -453,15 +456,17 @@ int launch_attn_paged(sycl::queue& q, const uint16_t* Q, const void* KV,
 #pragma unroll
                     for (int u = 0; u < 8; ++u) {
                         const int d = tid + u * kWg;
-                        if (d < hd) dot += qreg[u] * ((float)kp[d] * ksc);
+                        if (d < hd) dot += qreg[u] * (float)kp[d];
                     }
+                    dot *= ksc;
                 } else {
                     const auto* kp = reinterpret_cast<const uint8_t*>(KV) + kv_off;
 #pragma unroll
                     for (int u = 0; u < 8; ++u) {
                         const int d = tid + u * kWg;
-                        if (d < hd) dot += qreg[u] * (e4m3_to_f(kp[d]) * kd);
+                        if (d < hd) dot += qreg[u] * e4m3_to_f(kp[d]);
                     }
+                    dot *= kd;
                 }
 
                 const float score = sycl::reduce_over_group(grp, dot, sycl::plus<float>());
@@ -480,17 +485,19 @@ int launch_attn_paged(sycl::queue& q, const uint16_t* Q, const void* KV,
                     }
                 } else if constexpr (FORM == XKV_I8) {
                     const auto* vp = reinterpret_cast<const int8_t*>(KV) + kv_off + hd;
+                    const float wv = w * vsc;
 #pragma unroll
                     for (int u = 0; u < 8; ++u) {
                         const int d = tid + u * kWg;
-                        if (d < hd) acc[u] = acc[u] * alpha + w * ((float)vp[d] * vsc);
+                        if (d < hd) acc[u] = acc[u] * alpha + wv * (float)vp[d];
                     }
                 } else {
                     const auto* vp = reinterpret_cast<const uint8_t*>(KV) + kv_off + hd;
+                    const float wv = w * vd;
 #pragma unroll
                     for (int u = 0; u < 8; ++u) {
                         const int d = tid + u * kWg;
-                        if (d < hd) acc[u] = acc[u] * alpha + w * (e4m3_to_f(vp[d]) * vd);
+                        if (d < hd) acc[u] = acc[u] * alpha + wv * e4m3_to_f(vp[d]);
                     }
                 }
             }

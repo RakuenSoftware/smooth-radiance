@@ -47,22 +47,24 @@ constexpr int kSg = 16;
 
 }  // namespace
 
-/* ================================================================== 1) XMX FlashAttention-2 Paged Prefill */
-extern "C" int xpu_launch_attn_paged_xmx_bf16(
-    sycl::queue& q, const uint16_t* Q, const uint16_t* KV,
-    const int32_t* block_table, const int32_t* seq_used, uint16_t* O,
-    int qrows, int qh, int gqa, int hd, int bs, int causal, int window,
+/* ================================================================== 1) XMX FlashAttention-2 Paged Prefill
+ * FORM: 0 = BF16 KV, 1 = INT8 KV (per-token f16 ksc/vsc), 2 = FP8 E4M3 KV (k_descale/v_descale).
+ * Supports head_dim <= 512 (kSgs=4 / Br=32 for hd<=256; kSgs=1 / Br=8 for hd=512 to stay <= 42 KiB SLM). */
+namespace {
+
+template <int FORM, int kSgs>
+int launch_attn_paged_xmx_impl(
+    sycl::queue& q, const uint16_t* Q, const void* KV,
+    const int32_t* block_table, const int32_t* seq_used,
+    const float* k_descale, const float* v_descale, uint16_t* O,
+    int qrows, int qh, int kvh, int gqa, int hd, int bs, int causal, int window,
     float scale, int n_seq, int q_len, int64_t jcap,
     int64_t q_rs, int64_t q_hs, int64_t o_rs, int64_t o_hs,
     int64_t bt_rs, int64_t bt_cs, int64_t kv_bs, int64_t kv_hs, int64_t kv_ts) {
 #ifdef SYCL_EXT_ONEAPI_MATRIX
-    if (hd <= 0 || hd > 256 || (hd % kTk) != 0 || q_len < kTm) return RAD_E_UNSUPPORTED;
-
-    /* 4 SG16 sub-groups per WG -> Br = 32 query rows per WG, Bc = 16 KV tokens per tile. */
-    constexpr int kSgs = 4;
-    constexpr int kBr  = kSgs * kTm;  /* 32 */
-    constexpr int kBc  = kTn;         /* 16 */
-    constexpr int kWg  = kSgs * kSg;  /* 64 */
+    constexpr int kBr = kSgs * kTm;
+    constexpr int kBc = kTn;
+    constexpr int kWg = kSgs * kSg;
     const int n_qtiles = (q_len + kBr - 1) / kBr;
     const size_t nwg = (size_t)n_seq * (size_t)qh * (size_t)n_qtiles;
 
@@ -88,14 +90,16 @@ extern "C" int xpu_launch_attn_paged_xmx_bf16(
                     const int sh   = bidx / n_qtiles;
                     const int seq  = sh / qh;
                     const int head = sh - seq * qh;
-                    const int kvh  = head / gqa;
+                    const int kvh_i = head / gqa;
                     const int q0   = qt * kBr;
 
                     int used = seq_used[seq];
                     if (used < 0) used = 0;
                     if ((int64_t)used > jcap) used = (int)jcap;
 
-                    /* Load Q tile [kBr, hd] into SLM and zero O accumulator [kBr, hd]. */
+                    const float kd = (FORM == 2 && k_descale) ? k_descale[(int64_t)seq * kvh + kvh_i] : 1.0f;
+                    const float vd = (FORM == 2 && v_descale) ? v_descale[(int64_t)seq * kvh + kvh_i] : 1.0f;
+
                     for (int idx = tid; idx < kBr * hd; idx += kWg) {
                         const int r = idx / hd;
                         const int d = idx - r * hd;
@@ -107,13 +111,10 @@ extern "C" int xpu_launch_attn_paged_xmx_bf16(
                         sO[idx] = 0.0f;
                     }
 
-                    /* Per-row online softmax state (4 sub-groups x 8 rows = 32 rows;
-                     * thread tid < 32 owns row tid for softmax scalar updates). */
                     float m_row = -1e30f;
                     float l_row = 0.0f;
                     const int my_qpos = used - q_len + (q0 + (tid < kBr ? tid : 0));
 
-                    /* Compute active KV span for this Q tile. */
                     const int qpos_first = used - q_len + q0;
                     const int qpos_last  = used - q_len + std::min(q_len - 1, q0 + kBr - 1);
                     int tile_lo = 0;
@@ -138,7 +139,6 @@ extern "C" int xpu_launch_attn_paged_xmx_bf16(
                     float*  pT = sT.get_multi_ptr<sycl::access::decorated::no>().get();
 
                     for (int j0 = tile_lo; j0 < tile_hi; j0 += kBc) {
-                        /* Stage K^T [hd, kBc] and V [kBc, hd] into SLM from paged block table. */
                         for (int idx = tid; idx < kBc * hd; idx += kWg) {
                             const int c = idx / hd;
                             const int d = idx - c * hd;
@@ -150,10 +150,24 @@ extern "C" int xpu_launch_attn_paged_xmx_bf16(
                                 const int to = j - lb * bs;
                                 const int pb = block_table[(int64_t)seq * bt_rs + (int64_t)lb * bt_cs];
                                 if (pb >= 0) {
-                                    const int64_t off = (int64_t)pb * kv_bs + (int64_t)kvh * kv_hs +
+                                    const int64_t off = (int64_t)pb * kv_bs + (int64_t)kvh_i * kv_hs +
                                                         (int64_t)to * kv_ts;
-                                    kv_k = u16_to_bf16(KV[off + d]);
-                                    kv_v = u16_to_bf16(KV[off + hd + d]);
+                                    if constexpr (FORM == 0) {
+                                        const auto* kvp = reinterpret_cast<const uint16_t*>(KV);
+                                        kv_k = u16_to_bf16(kvp[off + d]);
+                                        kv_v = u16_to_bf16(kvp[off + hd + d]);
+                                    } else if constexpr (FORM == 1) {
+                                        const auto* kvp = reinterpret_cast<const int8_t*>(KV) + off;
+                                        const auto* sp  = reinterpret_cast<const uint16_t*>(kvp + 2 * hd);
+                                        const float ksc = h2f(sp[0]);
+                                        const float vsc = h2f(sp[1]);
+                                        kv_k = f32_to_bf16((float)kvp[d] * ksc);
+                                        kv_v = f32_to_bf16((float)kvp[hd + d] * vsc);
+                                    } else {
+                                        const auto* kvp = reinterpret_cast<const uint8_t*>(KV) + off;
+                                        kv_k = f32_to_bf16(e4m3_to_f(kvp[d]) * kd);
+                                        kv_v = f32_to_bf16(e4m3_to_f(kvp[hd + d]) * vd);
+                                    }
                                 }
                             }
                             pK[d * kBc + c] = kv_k;
@@ -161,7 +175,6 @@ extern "C" int xpu_launch_attn_paged_xmx_bf16(
                         }
                         sycl::group_barrier(it.get_group());
 
-                        /* XMX DPAS: S[sg_id*8 .. +8, 0..16] = Q[sg_id*8 .. +8, 0..hd] @ K^T[0..hd, 0..16]. */
                         xmx::joint_matrix<sycl::sub_group, float, xmx::use::accumulator,
                                           kTm, kTn, xmx::layout::dynamic> cS;
                         xmx::joint_matrix_fill(sg, cS, 0.0f);
@@ -178,7 +191,6 @@ extern "C" int xpu_launch_attn_paged_xmx_bf16(
                                                 (size_t)kBc, xmx::layout::row_major);
                         sycl::group_barrier(it.get_group());
 
-                        /* Online softmax over this Bc=16 tile (threads 0..31 own rows 0..31). */
                         float alpha = 1.0f;
                         if (tid < kBr) {
                             const int r = tid;
@@ -213,12 +225,10 @@ extern "C" int xpu_launch_attn_paged_xmx_bf16(
                             }
                             l_row = l_row * alpha + psum;
                             m_row = row_max;
-                            /* Stash alpha in sS[r * kBc + 0] so all threads can rescale sO. */
                             pS[r * kBc] = alpha;
                         }
                         sycl::group_barrier(it.get_group());
 
-                        /* Rescale sO by alpha and add XMX DPAS: P[8,16] @ V[16,16] per head_dim block. */
                         for (int d0 = 0; d0 < hd; d0 += kTn) {
                             xmx::joint_matrix<sycl::sub_group, bf16_t, xmx::use::a,
                                               kTm, kTk, xmx::layout::row_major> mP;
@@ -242,7 +252,6 @@ extern "C" int xpu_launch_attn_paged_xmx_bf16(
                         }
                     }
 
-                    /* Store inv_l in pS[r * kBc] and write normalized BF16 output. */
                     if (tid < kBr) {
                         pS[tid * kBc] = (l_row > 0.0f) ? (1.0f / l_row) : 0.0f;
                     }
@@ -264,13 +273,51 @@ extern "C" int xpu_launch_attn_paged_xmx_bf16(
         return RAD_E_UNSUPPORTED;
     }
 #else
-    (void)q; (void)Q; (void)KV; (void)block_table; (void)seq_used; (void)O;
-    (void)qrows; (void)qh; (void)gqa; (void)hd; (void)bs; (void)causal; (void)window;
+    (void)q; (void)Q; (void)KV; (void)block_table; (void)seq_used;
+    (void)k_descale; (void)v_descale; (void)O;
+    (void)qrows; (void)qh; (void)kvh; (void)gqa; (void)hd; (void)bs; (void)causal; (void)window;
     (void)scale; (void)n_seq; (void)q_len; (void)jcap;
     (void)q_rs; (void)q_hs; (void)o_rs; (void)o_hs;
     (void)bt_rs; (void)bt_cs; (void)kv_bs; (void)kv_hs; (void)kv_ts;
     return RAD_E_UNSUPPORTED;
 #endif
+}
+
+}  // namespace
+
+extern "C" int xpu_launch_attn_paged_xmx(
+    sycl::queue& q, int form, const uint16_t* Q, const void* KV,
+    const int32_t* block_table, const int32_t* seq_used,
+    const float* k_descale, const float* v_descale, uint16_t* O,
+    int qrows, int qh, int kvh, int gqa, int hd, int bs, int causal, int window,
+    float scale, int n_seq, int q_len, int64_t jcap,
+    int64_t q_rs, int64_t q_hs, int64_t o_rs, int64_t o_hs,
+    int64_t bt_rs, int64_t bt_cs, int64_t kv_bs, int64_t kv_hs, int64_t kv_ts) {
+    if (hd <= 0 || hd > 512 || (hd % kTk) != 0 || q_len < kTm) return RAD_E_UNSUPPORTED;
+    if (hd <= 256) {
+        if (form == 0)
+            return launch_attn_paged_xmx_impl<0, 4>(q, Q, KV, block_table, seq_used, k_descale, v_descale, O,
+                qrows, qh, kvh, gqa, hd, bs, causal, window, scale, n_seq, q_len, jcap,
+                q_rs, q_hs, o_rs, o_hs, bt_rs, bt_cs, kv_bs, kv_hs, kv_ts);
+        if (form == 1)
+            return launch_attn_paged_xmx_impl<1, 4>(q, Q, KV, block_table, seq_used, k_descale, v_descale, O,
+                qrows, qh, kvh, gqa, hd, bs, causal, window, scale, n_seq, q_len, jcap,
+                q_rs, q_hs, o_rs, o_hs, bt_rs, bt_cs, kv_bs, kv_hs, kv_ts);
+        return launch_attn_paged_xmx_impl<2, 4>(q, Q, KV, block_table, seq_used, k_descale, v_descale, O,
+            qrows, qh, kvh, gqa, hd, bs, causal, window, scale, n_seq, q_len, jcap,
+            q_rs, q_hs, o_rs, o_hs, bt_rs, bt_cs, kv_bs, kv_hs, kv_ts);
+    }
+    if (form == 0)
+        return launch_attn_paged_xmx_impl<0, 1>(q, Q, KV, block_table, seq_used, k_descale, v_descale, O,
+            qrows, qh, kvh, gqa, hd, bs, causal, window, scale, n_seq, q_len, jcap,
+            q_rs, q_hs, o_rs, o_hs, bt_rs, bt_cs, kv_bs, kv_hs, kv_ts);
+    if (form == 1)
+        return launch_attn_paged_xmx_impl<1, 1>(q, Q, KV, block_table, seq_used, k_descale, v_descale, O,
+            qrows, qh, kvh, gqa, hd, bs, causal, window, scale, n_seq, q_len, jcap,
+            q_rs, q_hs, o_rs, o_hs, bt_rs, bt_cs, kv_bs, kv_hs, kv_ts);
+    return launch_attn_paged_xmx_impl<2, 1>(q, Q, KV, block_table, seq_used, k_descale, v_descale, O,
+        qrows, qh, kvh, gqa, hd, bs, causal, window, scale, n_seq, q_len, jcap,
+        q_rs, q_hs, o_rs, o_hs, bt_rs, bt_cs, kv_bs, kv_hs, kv_ts);
 }
 
 /* ================================================================== 2) XMX FlashAttention-2 Dense Prefill */
@@ -642,10 +689,10 @@ extern "C" int xpu_launch_gemm_w4a16_xmx(
                             if (nn < N) {
                                 const uint32_t pair = BS[(int64_t)nn * bs_ld + g];
                                 const float sc = h2f((uint16_t)(pair & 0xffffu));
-                                const float zp = h2f((uint16_t)(pair >> 16));
+                                const float zv = (float)(int32_t)(pair >> 16);
                                 const uint8_t pk = B[(int64_t)nn * b_ld + ((k0 + kk) >> 1)];
                                 const int nib = ((k0 + kk) & 1) ? (pk >> 4) : (pk & 0xfu);
-                                wv = f32_to_bf16((float)nib * sc + zp);
+                                wv = f32_to_bf16(((float)nib - zv) * sc);
                             }
                             pW[idx] = wv;
                         }
@@ -752,10 +799,10 @@ extern "C" int xpu_launch_gemm_w4a8_xmx(
                             if (nn < N) {
                                 const uint32_t pair = BS[(int64_t)nn * bs_ld + g];
                                 const float sc = h2f((uint16_t)(pair & 0xffffu));
-                                const float zp = h2f((uint16_t)(pair >> 16));
+                                const float zv = (float)(int32_t)(pair >> 16);
                                 const uint8_t pk = B[(int64_t)nn * b_ld + ((k0 + kk) >> 1)];
                                 const int nib = ((k0 + kk) & 1) ? (pk >> 4) : (pk & 0xfu);
-                                wv = f32_to_bf16((float)nib * sc + zp);
+                                wv = f32_to_bf16(((float)nib - zv) * sc);
                             }
                             pW[idx] = wv;
                         }
