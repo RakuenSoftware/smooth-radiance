@@ -104,5 +104,16 @@ int cu_bw_launch_moe_gemm_mxfp4a8(
     int64_t a_ld, int64_t as_ld, int64_t w0_es, int64_t w0_rs, int64_t ws0_es, int64_t ws0_rs,
     int64_t w1_es, int64_t w1_rs, int64_t ws1_es, int64_t ws1_rs, int64_t y_ld);
 
+int cu_bw_launch_moe_gemm_nvfp4a8(
+    cudaStream_t cs,
+    const void* A, uint32_t a_dt, const float* AS, int a_grp,
+    const uint8_t* W0, const void* WS0, uint32_t ws0_dt,
+    const uint8_t* W1, const void* WS1, uint32_t ws1_dt,
+    const int32_t* sorted_tok, const int32_t* expert_off,
+    uint16_t* Y, int T, int AR, int N, int N0, int N1, int K0, int K1,
+    int parts, int n_expert, int top_k, int sorted_a,
+    int64_t a_ld, int64_t as_ld, int64_t w0_es, int64_t w0_rs, int64_t ws0_es, int64_t ws0_rs,
+    int64_t w1_es, int64_t w1_rs, int64_t ws1_es, int64_t ws1_rs, int64_t y_ld);
+
 #endif /* CU_HAVE_BW_TC || CU_HAVE_SM120A || CU_HAVE_SM121A */
 #endif /* CU_BLACKWELL_TC_H */

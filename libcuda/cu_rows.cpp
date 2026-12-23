@@ -197,6 +197,10 @@ static const RadConstraint cMoeGemmMxfp4a8[] = {
     C_IN("dtype", "mxfp4a8"), C_EQ("group", 32), C_GE("M", 1), C_GE("N", 1), C_GE("K", 1),
     C_GE("n_expert", 1), C_LE("n_expert", 65535), C_GE("top_k", 1),
 };
+static const RadConstraint cMoeGemmNvfp4a8[] = {
+    C_IN("dtype", "nvfp4a8"), C_IN("group", "16 128"), C_DIV("K", 16), C_GE("M", 1), C_GE("N", 1),
+    C_GE("n_expert", 1), C_LE("n_expert", 65535), C_GE("top_k", 1),
+};
 static const RadConstraint cRouterGemmTopkScatter[] = {
     C_IN("dtype", "bf16"), C_GE("M", 1), C_LE("M", 64), C_GE("K", 1),
     C_GE("n_expert", 1), C_LE("n_expert", 512), C_GE("top_k", 1), C_LE("top_k", 32),
@@ -662,6 +666,10 @@ static const RadKernelInfo kKernels[] = {
                    "CUDA grouped OCP MXFP4 MoE GEMM (2-class parity split)",
                    "dtype=mxfp4a8, group=32", "fp8/bf16 a, fp4 w0/w1, u8 scales -> bf16 y",
                    CU_PRIO, cMoeGemmMxfp4a8, cu_rad_moe_gemm_mxfp4a8),
+    ROW_DEV_NOTUNE("cu_moe_gemm_nvfp4a8", "moe_gemm_q", "moe",
+                   "CUDA grouped NVFP4 E2M1 block-16 MoE GEMM (Blackwell TC + decode)",
+                   "dtype=nvfp4a8, group 16/128, K%16==0", "fp8/bf16 a, fp4 w0/w1, f32/e4m3 scales -> bf16 y",
+                   CU_PRIO, cMoeGemmNvfp4a8, cu_rad_moe_gemm_nvfp4a8),
     ROW_DEV_NOTUNE("cu_router_gemm_topk_scatter", "router_gemm_topk_scatter", "moe",
                    "CUDA fused router bf16 GEMM + optional shared gate + softmax top-k + stable sort",
                    "dtype=bf16, M<=64, n_expert<=512, top_k<=32",

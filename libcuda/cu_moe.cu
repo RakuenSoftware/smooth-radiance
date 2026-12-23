@@ -502,7 +502,7 @@ __device__ __forceinline__ void moe_e4m3x2_to_f32(uint16_t p, float& f0, float& 
 }
 
 /* ================================================================== moe_gemm_q (i8a8h / fp8a8 / mxfp4a8) */
-template <int MODE> /* 0 = i8a8h, 1 = fp8a8/mxfp8a8, 2 = mxfp4a8 */
+template <int MODE> /* 0 = i8a8h, 1 = fp8a8/mxfp8a8, 2 = mxfp4a8 (g32), 3 = nvfp4a8 (g16) */
 __global__ __launch_bounds__(128) void moe_gemm_q_kernel(
     const void* __restrict__ A, uint32_t a_dt, const float* __restrict__ AS, int a_grp,
     const void* __restrict__ W0, const void* __restrict__ WS0, uint32_t ws0_dt, int ws0_rblk,
@@ -584,6 +584,7 @@ __global__ __launch_bounds__(128) void moe_gemm_q_kernel(
             if (ws_dt == RAD_F32)  return reinterpret_cast<const float*>(WS)[idx];
             if (ws_dt == RAD_BF16) return bf16_to_f32(reinterpret_cast<const uint16_t*>(WS)[idx]);
             if (ws_dt == RAD_F16)  return f16_to_f32(reinterpret_cast<const uint16_t*>(WS)[idx]);
+            if (ws_dt == RAD_F8E4M3) return e4m3_to_f32(reinterpret_cast<const uint8_t*>(WS)[idx]);
             if (ws_dt == RAD_U8 || ws_dt == RAD_E8M0) return ue8m0_to_f32(reinterpret_cast<const uint8_t*>(WS)[idx]);
             return 1.0f;
         };
@@ -667,8 +668,8 @@ __global__ __launch_bounds__(128) void moe_gemm_q_kernel(
                     const float sb = ld_ws(g);
                     acc += (sub * sa) * sb;
                 }
-            } else {
-                /* mxfp4a8: w_grp == 32, packed nibbles */
+            } else if constexpr (MODE == 2) {
+                /* mxfp4a8: w_grp == 32, packed nibbles (4 elems per lane across 8 lanes) */
                 const uint8_t* w_row = reinterpret_cast<const uint8_t*>(W) + (int64_t)ix * w_es + (int64_t)wr_idx * w_rs;
                 const int k = k0 + kl * 4;
                 const uint8_t p0 = w_row[k >> 1];
@@ -692,6 +693,28 @@ __global__ __launch_bounds__(128) void moe_gemm_q_kernel(
                     a2 = bf16_to_f32(ap[2]); a3 = bf16_to_f32(ap[3]);
                 }
                 float sub = a0 * b0 + a1 * b1 + a2 * b2 + a3 * b3;
+                sub = xor_sum<kKL>(sub);
+                if (kl == 0) {
+                    const float sa = AS ? AS[(int64_t)tok * as_ld + k0 / a_grp] : 1.0f;
+                    const float sb = ld_ws(g);
+                    acc += (sub * sa) * sb;
+                }
+            } else {
+                /* nvfp4a8: w_grp == 16, packed nibbles (2 elems = 1 byte per lane across 8 lanes) */
+                const uint8_t* w_row = reinterpret_cast<const uint8_t*>(W) + (int64_t)ix * w_es + (int64_t)wr_idx * w_rs;
+                const int k = k0 + kl * 2;
+                const uint8_t p0 = w_row[k >> 1];
+                const float b0 = e2m1_to_f32(p0 & 0xfu);
+                const float b1 = e2m1_to_f32(p0 >> 4);
+                float a0, a1;
+                if (a_dt == RAD_F8E4M3) {
+                    const uint8_t* ap = reinterpret_cast<const uint8_t*>(A) + (int64_t)tok * a_ld + k;
+                    moe_e4m3x2_to_f32((uint16_t)ap[0] | ((uint16_t)ap[1] << 8), a0, a1);
+                } else {
+                    const uint16_t* ap = reinterpret_cast<const uint16_t*>(A) + (int64_t)tok * a_ld + k;
+                    a0 = bf16_to_f32(ap[0]); a1 = bf16_to_f32(ap[1]);
+                }
+                float sub = a0 * b0 + a1 * b1;
                 sub = xor_sum<kKL>(sub);
                 if (kl == 0) {
                     const float sa = AS ? AS[(int64_t)tok * as_ld + k0 / a_grp] : 1.0f;
@@ -937,8 +960,8 @@ static int launch_moe_gemm_q(const RadArgs* a, RadStream stream, int mode) {
     const int64_t parts = cu_geti_or(a, "parts", 1);
     const int64_t n_expert = cu_geti_or(a, "n_expert", 0);
     const int64_t top_k = cu_geti_or(a, "top_k", 1);
-    int64_t w_grp = cu_geti_or(a, "group", mode == 2 ? 32 : 128);
-    int64_t a_grp = cu_geti_or(a, "a_group", w_grp);
+    int64_t w_grp = (mode == 3) ? 16 : cu_geti_or(a, "group", mode == 2 ? 32 : 128);
+    int64_t a_grp = cu_geti_or(a, "a_group", cu_geti_or(a, "group", w_grp));
     const bool ws0_u8 = WS0 && (WS0->dtype == RAD_E8M0 || WS0->dtype == RAD_U8);
     const bool ws1_u8 = WS1 && (WS1->dtype == RAD_E8M0 || WS1->dtype == RAD_U8);
     if (mode == 1 && (ws0_u8 || ws1_u8)) {
@@ -970,7 +993,7 @@ static int launch_moe_gemm_q(const RadArgs* a, RadStream stream, int mode) {
     if (AS && !cu_row_pitch(AS, K / a_grp, AR, &as_ld)) return RAD_E_STRIDE;
 
     auto w_strides = [&](const RadTensor* W, int64_t n, int64_t k, int64_t* es, int64_t* rs) {
-        if (mode == 2) {
+        if (mode == 2 || mode == 3) {
             *rs = k / 2;
             *es = n * (*rs);
             return true;
@@ -1061,6 +1084,17 @@ static int launch_moe_gemm_q(const RadArgs* a, RadStream stream, int mode) {
             a_ld, as_ld, w0_es, w0_rs, ws0_es, ws0_rs, w1_es, w1_rs, ws1_es, ws1_rs, y_ld)) {
         return cudaGetLastError() == cudaSuccess ? RAD_OK : RAD_E_DEVICE;
     }
+    if (mode == 3 && ws0_rblk == 1 && ws1_rblk == 1 && cu_bw_tc_supported(cc) &&
+        cu_bw_launch_moe_gemm_nvfp4a8(
+            cs, A->data, A->dtype, AS ? (const float*)AS->data : nullptr, (int)a_grp,
+            (const uint8_t*)W0->data, WS0 ? WS0->data : nullptr, WS0 ? WS0->dtype : RAD_F32,
+            (const uint8_t*)W1->data, WS1 ? WS1->data : nullptr, WS1 ? WS1->dtype : RAD_F32,
+            (const int32_t*)ST->data, (const int32_t*)OFF->data, (uint16_t*)Y->data,
+            (int)T, (int)AR, (int)N, (int)N0, (int)N1, (int)K0, (int)K1,
+            (int)parts, (int)n_expert, (int)top_k, sorted_a,
+            a_ld, as_ld, w0_es, w0_rs, ws0_es, ws0_rs, w1_es, w1_rs, ws1_es, ws1_rs, y_ld)) {
+        return cudaGetLastError() == cudaSuccess ? RAD_OK : RAD_E_DEVICE;
+    }
 #endif
 #ifdef CU_HAVE_SM89
     if (tc_moe_fp8_ok && cc >= 89 &&
@@ -1143,7 +1177,8 @@ static int launch_moe_gemm_q(const RadArgs* a, RadStream stream, int mode) {
                a_ld, as_ld, w0_es, w0_rs, ws0_es, ws0_rs, w1_es, w1_rs, ws1_es, ws1_rs, y_ld)
     if (mode == 0)      CU_MQ(0);
     else if (mode == 1) CU_MQ(1);
-    else                CU_MQ(2);
+    else if (mode == 2) CU_MQ(2);
+    else                CU_MQ(3);
 #undef CU_MQ
     return cudaGetLastError() == cudaSuccess ? RAD_OK : RAD_E_DEVICE;
 }
@@ -1158,6 +1193,10 @@ extern "C" int cu_rad_moe_gemm_fp8a8(const RadArgs* a, RadStream stream) {
 
 extern "C" int cu_rad_moe_gemm_mxfp4a8(const RadArgs* a, RadStream stream) {
     return launch_moe_gemm_q(a, stream, 2);
+}
+
+extern "C" int cu_rad_moe_gemm_nvfp4a8(const RadArgs* a, RadStream stream) {
+    return launch_moe_gemm_q(a, stream, 3);
 }
 
 extern "C" int cu_rad_router_gemm_topk_scatter(const RadArgs* a, RadStream stream) {
