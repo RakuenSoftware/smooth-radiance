@@ -128,7 +128,7 @@ TEST(wave2_ggml_q8_all_types) {
     CHECK(rad_ggml_uses_q8_1(RAD_GG_IQ3_XXS));
     CHECK(rad_ggml_uses_q8_1(RAD_GG_IQ3_S));
     CHECK(rad_ggml_uses_q8_1(RAD_GG_IQ1_S));
-    CHECK(!rad_ggml_uses_q8_1(RAD_GG_IQ1_M));
+    CHECK(rad_ggml_uses_q8_1(RAD_GG_IQ1_M));
 
     verify_q8_type<RAD_GG_IQ4_NL>("iq4_nl", 18, 32);
     verify_q8_type<RAD_GG_Q6_K>("q6_K", 210, 256);

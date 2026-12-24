@@ -1,7 +1,7 @@
 #!/usr/bin/env sh
 # plugin_symbols.sh -- Fast ABI & undefined-internal-symbol audit across every built plugin .so.
 # Catches missing cross-TU symbols (both extern "C" and C++ mangled: halo_*, r3d_*, r3dh_*, r4d_*,
-# r2d_*, cdna_*, v20_*, gen_*, rad_iqr_*, rad_gpu_*) that only fail later at dlopen(RTLD_NOW).
+# r2d_*, cdna_*, v20_*, gen_*, cu_*, xpu_*, rad_iqr_*, rad_gpu_*) that only fail later at dlopen(RTLD_NOW).
 set -eu
 
 HOME_DIR="${1:?usage: plugin_symbols.sh <radiance_home>}"
@@ -46,7 +46,7 @@ for kind in kernels architectures quantizers; do
         # are intentionally excluded because they resolve against the radiance executable.
         undef="$(nm -u -C "$so" 2>/dev/null \
             | sed 's/^[[:space:]]*[A-Za-z][[:space:]]*//' \
-            | grep -E '(^|::)(halo_|r3d_|r3dh_|r4d_|r2d_|cdna_|v20_|gen_|rad_iqr_|rad_gpu_)' \
+            | grep -E '(^|::)(halo_|r3d_|r3dh_|r4d_|r2d_|cdna_|v20_|gen_|cu_|xpu_|rad_iqr_|rad_gpu_)' \
             || true)"
         if [ -n "$undef" ]; then
             echo "FAIL ${kind}/${base}: undefined internal symbol(s):" >&2

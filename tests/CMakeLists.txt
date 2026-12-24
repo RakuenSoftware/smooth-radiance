@@ -25,7 +25,6 @@ set(RAD_TESTS_NO_CORE qwen3vl_arch_test minimaxh3_limits_test ltx2_vocoder_names
 set(RAD_SUITE_STANDALONE_TESTS
     wan_patch_test wan_unipc_test convert_work_queue_test r4d_bf16_gemm_rows_test
     expert_restore_test r4d_ar_links_test v20_signed_iqr_test rank_cards_test calib_rows_test
-    strata_opt_test
     wave2_ggml_pool_test
     wave2_kernels_test
     wave2_serving_kv_test
@@ -66,7 +65,7 @@ set(RAD_SUITE_SERVER_TESTS
     dashboard_test documents_test front_test images_test lifecycle_test server_test shapes_test
     speech_align_test speech_stream_test speech_test stream_test transport_test videos_test)
 set(RAD_SUITE_SCHED_TESTS
-    audio_gen_test gen_test sched_test shape_test video_gen_test)
+    audio_gen_test gen_test sched_test shape_test strata_opt_test video_gen_test)
 set(RAD_SUITE_E2E_TESTS
     engine_e2e_test convert_test clef_decision_test laya_decision_test readout_decision_test
     spark25_convert_test modernbert_e2e_test)
@@ -244,7 +243,7 @@ set(RAD_TEST_OMP_ENV "OMP_WAIT_POLICY=passive" "OMP_NUM_THREADS=${RAD_TEST_OMP_T
 set(RAD_TEST_CARD_ENV "RADIANCE_HOME=${CMAKE_BINARY_DIR}/radiance_home" ${RAD_TEST_OMP_ENV}
                       "RAD_TEST_STRICT=1" "RAD_TEST_TMPDIR=${CMAKE_BINARY_DIR}/tmp"
                       ${RAD_TEST_SAN_ENV})
-set(RAD_TEST_ENV ${RAD_TEST_CARD_ENV} "ROCR_VISIBLE_DEVICES=99")
+set(RAD_TEST_ENV ${RAD_TEST_CARD_ENV} "ROCR_VISIBLE_DEVICES=99" "CUDA_VISIBLE_DEVICES=" "ZE_AFFINITY_MASK=")
 
 # Binaries that need more CPU than the default budget, and what costs it. Lower an entry when its
 # cost comes down, so the tripwire stays tight.
@@ -584,6 +583,24 @@ foreach(t ${RAD_TESTS})
         TIMEOUT ${RAD_TEST_TIMEOUT}
         ENVIRONMENT "${RAD_TEST_CARD_ENV}")
     endif()
+  elseif(n STREQUAL "gpu_kernel_parity_device_test")
+    # Backend-agnostic GPU kernel parity guardrails (CUDA, ROCm, Intel XPU): KV_FP8/KV_I8 paged
+    # attention across HD 64..512 (with NaN tail poison & multi-seq descale), w4a16_asym/w4a8i8_asym
+    # zero-point math + layout/relayout, nvfp4a8 & OCP E8M0 mxfp8a8, qk_norm_rope (standard +
+    # ladder=head), and embed_lookup. Exits 77 (SKIP) when no GPU is present.
+    set_target_properties(${n} PROPERTIES ENABLE_EXPORTS ON)
+    target_link_libraries(${n} PRIVATE ${CMAKE_DL_LIBS})
+    foreach(_p libref libgeneric libr4d libr3d libhalo libgfx1030 libr2d libcdna libv20 libcuda libxpu)
+      if(TARGET ${_p})
+        add_dependencies(${n} ${_p})
+      endif()
+    endforeach()
+    add_test(NAME ${n} COMMAND ${n} ${RAD_PLUGIN_OUT}/kernels)
+    set_tests_properties(${n} PROPERTIES
+      LABELS gpu
+      SKIP_RETURN_CODE 77
+      TIMEOUT ${RAD_TEST_TIMEOUT}
+      ENVIRONMENT "${RAD_TEST_CARD_ENV}")
   elseif(n STREQUAL "dspark_device_test")
     if(RAD_HIP_FOUND AND TARGET libr4d AND TARGET libgeneric)
       add_dependencies(${n} libr4d libgeneric)
@@ -1238,7 +1255,7 @@ set_tests_properties(ops_doc PROPERTIES
 # libr3d and libhalo are only loaded beside the others where a build has gfx11 targets (the image
 # builds all five). tests/kernel_schema_sync.sh diffs every one this build produced at once.
 set(RAD_SCHEMA_SYNC_PLUGINS)
-foreach(p libref libavx libgeneric libr4d libr3d libhalo libgfx1030 libr2d libcdna libv20 glm spechub)
+foreach(p libref libavx libgeneric libr4d libr3d libhalo libgfx1030 libr2d libcdna libv20 libcuda libxpu glm spechub)
   if(TARGET ${p})
     list(APPEND RAD_SCHEMA_SYNC_PLUGINS ${RAD_PLUGIN_OUT}/kernels/${p}.so)
   endif()
@@ -1249,15 +1266,15 @@ add_test(NAME kernel_schema_sync
 set_tests_properties(kernel_schema_sync PROPERTIES
   SKIP_RETURN_CODE 77
   TIMEOUT ${RAD_TEST_TIMEOUT}
-  ENVIRONMENT "ROCR_VISIBLE_DEVICES=99")
+  ENVIRONMENT "ROCR_VISIBLE_DEVICES=99;CUDA_VISIBLE_DEVICES=;ZE_AFFINITY_MASK=")
 
 # Fast host-only table/constraint/tunable/schema audit over EVERY built kernel plugin
-# (gives libgeneric, libr2d, libv20, libcdna, libr3d, libhalo, libr4d, spechub, glm, libavx, libref
-# instant fast-tier coverage in milliseconds).
+# (gives libgeneric, libr2d, libv20, libcdna, libr3d, libhalo, libr4d, libcuda, libxpu, spechub,
+# glm, libavx, libref instant fast-tier coverage in milliseconds).
 add_executable(kernel_table_selftest kernel_table_selftest.cpp)
 target_link_libraries(kernel_table_selftest PRIVATE radiance::abi ${CMAKE_DL_LIBS})
 set_target_properties(kernel_table_selftest PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
-foreach(p libref libavx libgeneric libr4d libr3d libhalo libgfx1030 libr2d libcdna libv20 glm spechub)
+foreach(p libref libavx libgeneric libr4d libr3d libhalo libgfx1030 libr2d libcdna libv20 libcuda libxpu glm spechub)
   if(TARGET ${p})
     add_dependencies(kernel_table_selftest ${p})
   endif()
@@ -1362,7 +1379,9 @@ set_tests_properties(oot_plugins PROPERTIES
 # depth sweep's cases differ in their operand shapes and all run. OpenMP waits passively: the host
 # libraries' teams would otherwise spin between launches and starve what ctest -j runs beside them.
 set(RAD_KBENCH_LABELS "kbench")
-if(RAD_HIP_FOUND AND (TARGET libr4d OR TARGET libr3d OR TARGET libhalo OR TARGET libgfx1030 OR TARGET libr2d OR TARGET libv20 OR TARGET libcdna))
+if((RAD_HIP_FOUND AND (TARGET libr4d OR TARGET libr3d OR TARGET libhalo OR TARGET libgfx1030 OR TARGET libr2d OR TARGET libv20 OR TARGET libcdna))
+   OR (RAD_CUDA_FOUND AND TARGET libcuda)
+   OR (RAD_XPU_FOUND AND TARGET libxpu))
   set(RAD_KBENCH_LABELS "kbench;gpu")
 endif()
 set(RAD_KBENCH_ROWS ${CMAKE_SOURCE_DIR}/data/kbench_rows)

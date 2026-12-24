@@ -23,7 +23,7 @@ import sys
 
 KERNEL_DIRS = (
     "libr4d", "libr3d", "libhalo", "libgfx1030", "libr2d", "libcdna", "libv20",
-    "libgeneric", "kernelcommon", "plugin",
+    "libgeneric", "libcuda", "libxpu", "kernelcommon", "plugin",
 )
 
 
@@ -73,7 +73,9 @@ def collect_files(root: pathlib.Path) -> list[pathlib.Path]:
         if not d.is_dir():
             continue
         for p in sorted(d.rglob("*")):
-            if p.is_file() and p.suffix in (".hip", ".h", ".inc"):
+            if not p.is_file():
+                continue
+            if p.suffix in (".hip", ".cu", ".cuh", ".h", ".inc") or (dname == "libxpu" and p.suffix == ".cpp"):
                 files.append(p)
     core_dir = root / "core"
     if core_dir.is_dir():
@@ -87,7 +89,7 @@ def enclosing_fn_returns_int(code_lines: list[str], idx1: int) -> bool:
     """Walk backwards from 1-based line `idx1` to the nearest top-level function signature."""
     re_top_fn = re.compile(
         r"^(?:extern\s+\"C\"\s+)?(?:static\s+|inline\s+)*"
-        r"(hipError_t|int|void|bool|long|size_t|int64_t|uint32_t|float|double)\b"
+        r"(hipError_t|cudaError_t|int|void|bool|long|size_t|int64_t|uint32_t|float|double)\b"
     )
     for j in range(idx1 - 1, -1, -1):
         raw = code_lines[j]
@@ -187,7 +189,8 @@ def main() -> int:
     files = collect_files(root)
 
     re_raw_hip_ret = re.compile(
-        r"\breturn\s+(hipGetLastError|hipStreamSynchronize|hipDeviceSynchronize|hipMalloc|hipLaunchKernelGGL)\s*\([^;)]*\)\s*;"
+        r"\breturn\s+(hipGetLastError|hipStreamSynchronize|hipDeviceSynchronize|hipMalloc|hipLaunchKernelGGL"
+        r"|cudaGetLastError|cudaStreamSynchronize|cudaDeviceSynchronize|cudaMalloc|cudaMemcpy|cudaMemcpyAsync|cudaMemsetAsync)\s*\([^;)]*\)\s*;"
     )
     re_2arg_sort = re.compile(r"\bstd::sort\s*\(\s*([^,()]+)\s*,\s*([^,()]+)\s*\)")
     re_raw_row_dim = re.compile(r"^(?:\(\s*(?:unsigned|uint32_t|int)\s*\)\s*)?(M|rows|total_q|qg_tiles|n_tok|n_rows)$")
@@ -211,7 +214,7 @@ def main() -> int:
             if p.suffix == ".hip" and re.search(r"#\s*(?:ifdef|ifndef|if\b).*?\b__HIP__\b", code):
                 fails.append(f"{rel}:{idx}: dead __HIP__ emulator guard in .hip file")
 
-            # Rule 3: Never return raw hipError_t directly from an int launcher.
+            # Rule 3: Never return raw hipError_t / cudaError_t directly from an int launcher.
             m_ret = re_raw_hip_ret.search(code)
             if m_ret and enclosing_fn_returns_int(code_lines, idx):
                 fails.append(f"{rel}:{idx}: raw `return {m_ret.group(1)}(...)` in int function (must map to RAD_OK/RAD_E_DEVICE)")
@@ -229,7 +232,7 @@ def main() -> int:
                     fails.append(f"{rel}:{idx}: 2-arg std::sort on float container `{var}` without NaN-safe comparator")
 
             # Rule 6: Unchecked raw row count placed directly in dim3 grid.y / grid.z.
-            if p.suffix == ".hip" and "dim3" in code:
+            if p.suffix in (".hip", ".cu") and "dim3" in code:
                 for args in find_dim3_args(code):
                     for dim_idx in (1, 2):
                         if dim_idx >= len(args):
