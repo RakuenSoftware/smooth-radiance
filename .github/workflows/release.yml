@@ -108,7 +108,10 @@ jobs:
           set -euo pipefail
           if ! ctest --test-dir build-host --output-on-failure -L '^fast$' --parallel "$(nproc)"; then
             echo "=== Re-running failed fast-tier tests serially for clean diagnostics ==="
-            ctest --test-dir build-host --rerun-failed --output-on-failure -j1
+            rc=0
+            ctest --test-dir build-host --rerun-failed --output-on-failure -j1 > /tmp/ctest-rerun.log 2>&1 || rc=$?
+            grep -vE '^  ok   |^[0-9]+:   ok   ' /tmp/ctest-rerun.log || cat /tmp/ctest-rerun.log
+            exit "$rc"
           fi
 
   build-deb:
