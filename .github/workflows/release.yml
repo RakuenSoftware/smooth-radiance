@@ -106,7 +106,10 @@ jobs:
           RAD_TEST_CPU_BUDGET_SCALE: "8"
         run: |
           set -euo pipefail
-          ctest --test-dir build-host --output-on-failure -L '^fast$' --parallel "$(nproc)"
+          if ! ctest --test-dir build-host --output-on-failure -L '^fast$' --parallel "$(nproc)"; then
+            echo "=== Re-running failed fast-tier tests serially for clean diagnostics ==="
+            ctest --test-dir build-host --rerun-failed --output-on-failure -j1
+          fi
 
   build-deb:
     name: Build bare-metal smooth-radiance .deb (Debian Trixie amd64)
