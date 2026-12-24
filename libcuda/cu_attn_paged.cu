@@ -4743,9 +4743,10 @@ int launch_attn_paged(const RadArgs* a, RadStream stream) {
                 bool launched_tc = false;
 #define CU_TC_DEC(H_VAL, EPL_VAL)                                                                       \
                 do {                                                                                    \
-                    static int s_tc_dec_smem[64] = {};                                                  \
+                    static std::atomic<int> s_tc_dec_smem[64]{};                                        \
                     const int smem_b = (int)sizeof(TcDecSmem<H_VAL, FORM>);                             \
-                    if (dev >= 0 && dev < 64 && s_tc_dec_smem[dev] == 0) {                              \
+                    int st_dec = (dev >= 0 && dev < 64) ? s_tc_dec_smem[dev].load(std::memory_order_acquire) : -1; \
+                    if (dev >= 0 && dev < 64 && st_dec == 0) {                                          \
                         cudaFuncSetAttribute(attn_paged_decode_tc_splitkv_kernel<H_VAL, FORM>,          \
                                              cudaFuncAttributePreferredSharedMemoryCarveout,            \
                                              cudaSharedmemCarveoutMaxShared);                           \
@@ -4753,9 +4754,10 @@ int launch_attn_paged(const RadArgs* a, RadStream stream) {
                             attn_paged_decode_tc_splitkv_kernel<H_VAL, FORM>,                           \
                             cudaFuncAttributeMaxDynamicSharedMemorySize, smem_b);                       \
                         if (e != cudaSuccess) (void)cudaGetLastError();                                 \
-                        s_tc_dec_smem[dev] = (e == cudaSuccess) ? 1 : -1;                               \
+                        st_dec = (e == cudaSuccess) ? 1 : -1;                                           \
+                        s_tc_dec_smem[dev].store(st_dec, std::memory_order_release);                    \
                     }                                                                                   \
-                    if (dev >= 0 && dev < 64 && s_tc_dec_smem[dev] > 0) {                               \
+                    if (st_dec > 0) {                                                                   \
                         launch_pdl(attn_paged_decode_tc_splitkv_kernel<H_VAL, FORM>, grid, dim3(128),   \
                                    (size_t)smem_b, cs,                                                  \
                                    (const uint16_t*)Q->data, KV->data, (const int32_t*)BT->data,        \
@@ -4825,9 +4827,10 @@ int launch_attn_paged(const RadArgs* a, RadStream stream) {
             const unsigned max_tiles = (unsigned)((max_q + 63) / 64);
             const dim3 grid(max_tiles, (unsigned)n_seq, (unsigned)qh);
             if (hd == 512) {
-                static int s_fp8_512_smem[64] = {};
+                static std::atomic<int> s_fp8_512_smem[64]{};
                 const int dev = device_index();
-                if (dev >= 0 && dev < 64 && s_fp8_512_smem[dev] == 0) {
+                int st = (dev >= 0 && dev < 64) ? s_fp8_512_smem[dev].load(std::memory_order_acquire) : -1;
+                if (dev >= 0 && dev < 64 && st == 0) {
                     cudaFuncSetAttribute(attn_paged_flash_prefill_fp8_hd512_kernel,
                                          cudaFuncAttributePreferredSharedMemoryCarveout,
                                          cudaSharedmemCarveoutMaxShared);
@@ -4835,9 +4838,10 @@ int launch_attn_paged(const RadArgs* a, RadStream stream) {
                                                          cudaFuncAttributeMaxDynamicSharedMemorySize,
                                                          (int)sizeof(Fp8Fa512Smem));
                     if (e != cudaSuccess) (void)cudaGetLastError();
-                    s_fp8_512_smem[dev] = (e == cudaSuccess) ? 1 : -1;
+                    st = (e == cudaSuccess) ? 1 : -1;
+                    s_fp8_512_smem[dev].store(st, std::memory_order_release);
                 }
-                if (dev >= 0 && dev < 64 && s_fp8_512_smem[dev] > 0) {
+                if (st > 0) {
                     attn_paged_flash_prefill_fp8_hd512_kernel<<<grid, 256, sizeof(Fp8Fa512Smem), cs>>>(
                         (const uint16_t*)Q->data, KV->data, (const int32_t*)BT->data,
                         (const int32_t*)SU->data, KDES ? (const float*)KDES->data : nullptr,
@@ -4864,14 +4868,14 @@ int launch_attn_paged(const RadArgs* a, RadStream stream) {
                     causal, window, scale, (int)n_seq, (int)q_len, jcap,
                     q_rs, q_hs, o_rs, o_hs, bt_rs, bt_cs, KV->stride[0], KV->stride[1], KV->stride[2]);
             } else {
-                static int s_fp8_256_carve[64] = {};
+                static std::atomic<int> s_fp8_256_carve[64]{};
                 const int dev = device_index();
-                if (dev >= 0 && dev < 64 && !s_fp8_256_carve[dev]) {
+                if (dev >= 0 && dev < 64 && !s_fp8_256_carve[dev].load(std::memory_order_acquire)) {
                     cudaFuncSetAttribute(attn_paged_flash_prefill_fp8_kernel<256>,
                                          cudaFuncAttributePreferredSharedMemoryCarveout,
                                          cudaSharedmemCarveoutMaxShared);
                     (void)cudaGetLastError();
-                    s_fp8_256_carve[dev] = 1;
+                    s_fp8_256_carve[dev].store(1, std::memory_order_release);
                 }
                 attn_paged_flash_prefill_fp8_kernel<256><<<grid, 128, 0, cs>>>(
                     (const uint16_t*)Q->data, KV->data, (const int32_t*)BT->data,
@@ -4894,9 +4898,10 @@ int launch_attn_paged(const RadArgs* a, RadStream stream) {
             const unsigned max_tiles = (unsigned)((max_q + 63) / 64);
             const dim3 grid(max_tiles, (unsigned)n_seq, (unsigned)qh);
             if (hd == 512) {
-                static int s_i8_512_smem[64] = {};
+                static std::atomic<int> s_i8_512_smem[64]{};
                 const int dev = device_index();
-                if (dev >= 0 && dev < 64 && s_i8_512_smem[dev] == 0) {
+                int st = (dev >= 0 && dev < 64) ? s_i8_512_smem[dev].load(std::memory_order_acquire) : -1;
+                if (dev >= 0 && dev < 64 && st == 0) {
                     cudaFuncSetAttribute(attn_paged_flash_prefill_i8_hd512_kernel,
                                          cudaFuncAttributePreferredSharedMemoryCarveout,
                                          cudaSharedmemCarveoutMaxShared);
@@ -4904,9 +4909,10 @@ int launch_attn_paged(const RadArgs* a, RadStream stream) {
                                                          cudaFuncAttributeMaxDynamicSharedMemorySize,
                                                          (int)sizeof(I8Fa512Smem));
                     if (e != cudaSuccess) (void)cudaGetLastError();
-                    s_i8_512_smem[dev] = (e == cudaSuccess) ? 1 : -1;
+                    st = (e == cudaSuccess) ? 1 : -1;
+                    s_i8_512_smem[dev].store(st, std::memory_order_release);
                 }
-                if (dev >= 0 && dev < 64 && s_i8_512_smem[dev] > 0) {
+                if (st > 0) {
                     attn_paged_flash_prefill_i8_hd512_kernel<<<grid, 256, sizeof(I8Fa512Smem), cs>>>(
                         (const uint16_t*)Q->data, KV->data, (const int32_t*)BT->data,
                         (const int32_t*)SU->data, CUS ? (const int32_t*)CUS->data : nullptr,
@@ -4916,14 +4922,14 @@ int launch_attn_paged(const RadArgs* a, RadStream stream) {
                     return cudaGetLastError() == cudaSuccess ? RAD_OK : RAD_E_DEVICE;
                 }
             } else if (hd == 256) {
-                static int s_i8_256_carve[64] = {};
+                static std::atomic<int> s_i8_256_carve[64]{};
                 const int dev = device_index();
-                if (dev >= 0 && dev < 64 && !s_i8_256_carve[dev]) {
+                if (dev >= 0 && dev < 64 && !s_i8_256_carve[dev].load(std::memory_order_acquire)) {
                     cudaFuncSetAttribute(attn_paged_flash_prefill_i8_kernel<256>,
                                          cudaFuncAttributePreferredSharedMemoryCarveout,
                                          cudaSharedmemCarveoutMaxShared);
                     (void)cudaGetLastError();
-                    s_i8_256_carve[dev] = 1;
+                    s_i8_256_carve[dev].store(1, std::memory_order_release);
                 }
                 attn_paged_flash_prefill_i8_kernel<256><<<grid, 128, 0, cs>>>(
                     (const uint16_t*)Q->data, KV->data, (const int32_t*)BT->data,
@@ -4959,9 +4965,10 @@ int launch_attn_paged(const RadArgs* a, RadStream stream) {
         const int64_t max_q = CUS ? qrows : q_len;
         if (hd == 512) {
             if constexpr (FORM == KV_BF16) {
-                static int s_bf_512_8w[64] = {};
+                static std::atomic<int> s_bf_512_8w[64]{};
                 const int dev = device_index();
-                if (dev >= 0 && dev < 64 && s_bf_512_8w[dev] == 0) {
+                int st = (dev >= 0 && dev < 64) ? s_bf_512_8w[dev].load(std::memory_order_acquire) : -1;
+                if (dev >= 0 && dev < 64 && st == 0) {
                     cudaFuncSetAttribute(attn_paged_flash_prefill_bf16_hd512_kernel,
                                          cudaFuncAttributePreferredSharedMemoryCarveout,
                                          cudaSharedmemCarveoutMaxShared);
@@ -4969,9 +4976,10 @@ int launch_attn_paged(const RadArgs* a, RadStream stream) {
                                                          cudaFuncAttributeMaxDynamicSharedMemorySize,
                                                          (int)sizeof(Bf16Fa512Smem));
                     if (e != cudaSuccess) (void)cudaGetLastError();
-                    s_bf_512_8w[dev] = (e == cudaSuccess) ? 1 : -1;
+                    st = (e == cudaSuccess) ? 1 : -1;
+                    s_bf_512_8w[dev].store(st, std::memory_order_release);
                 }
-                if (dev >= 0 && dev < 64 && s_bf_512_8w[dev] > 0) {
+                if (st > 0) {
                     const unsigned max_tiles = (unsigned)((max_q + 63) / 64);
                     const dim3 grid(max_tiles, (unsigned)n_seq, (unsigned)qh);
                     attn_paged_flash_prefill_bf16_hd512_kernel<<<grid, 256, sizeof(Bf16Fa512Smem), cs>>>(

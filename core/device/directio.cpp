@@ -443,6 +443,7 @@ int DirectFile::read_batch(const DirectRead* ops, int count) {
     if (all_aligned) {
         DirectRead filtered[kAsyncMaxBatch];
         int i = 0;
+        bool fallback = false;
         while (i < count) {
             int nb = 0;
             while (i < count && nb < kAsyncMaxBatch) {
@@ -451,10 +452,13 @@ int DirectFile::read_batch(const DirectRead* ops, int count) {
             }
             if (nb == 0) continue;
             const int rc = dio_ring().read_exact_batch(fd_, filtered, nb);
-            if (rc == RAD_E_UNSUPPORTED) break;
+            if (rc == RAD_E_UNSUPPORTED) {
+                fallback = true;
+                break;
+            }
             if (rc != RAD_OK) return rc;
         }
-        if (i == count) return RAD_OK;
+        if (!fallback) return RAD_OK;
     }
 #endif
 

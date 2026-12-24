@@ -141,7 +141,9 @@ void ggml_dot_rows_q8_k(lq::ggml::ggml_type t, const uint8_t* wbase, int64_t rb,
 
 bool product_int_simd(const Mat& ma, const lq::ggml::PlaneKind* k, const uint8_t* wbase,
                       int64_t rb, const RadTensor* Y, int64_t M, int64_t N, int64_t K) {
-    if (!k || !wbase || !ggml_fast_kind(k->type)) return false;
+    /* Q8_0/Q8_K activation quantization (~3e-3 rel_l2) is intended for bf16/f16 activations;
+     * f32 calls require exact f32 dot products (tol 2e-5 against libref). */
+    if (!k || !wbase || !ggml_fast_kind(k->type) || !ma.t || ma.t->dtype == RAD_F32) return false;
     const bool use_q8k = ggml_uses_q8_k(k->type);
     const int64_t nb = use_q8k ? (K >> 8) : (K >> 5);
     const int64_t ys_r = row_stride(Y, N), ys_c = laststride(Y);
@@ -156,13 +158,14 @@ bool product_int_simd(const Mat& ma, const lq::ggml::PlaneKind* k, const uint8_t
             rad_ggml_avx::quantize_q8_K_avx2(arow.data(), qx.data() + m * nb, K);
         }
         const int64_t n4 = (N + 3) / 4;
+        const rad_ggml_avx::BlockQ8_K* const qxp = qx.data();
         AVX_PARALLEL_FOR_IF(M * N * K >= AVX_PAR_MIN)
         for (int64_t ng = 0; ng < n4; ++ng) {
             const int64_t n0 = ng * 4;
             const int64_t cnt = std::min<int64_t>(4, N - n0);
             float tmp[4];
             for (int64_t m = 0; m < M; ++m) {
-                ggml_dot_rows_q8_k(k->type, wbase + n0 * rb, rb, cnt, K, qx.data() + m * nb, tmp);
+                ggml_dot_rows_q8_k(k->type, wbase + n0 * rb, rb, cnt, K, qxp + m * nb, tmp);
                 for (int64_t c = 0; c < cnt; ++c) stt(Y, m * ys_r + (n0 + c) * ys_c, tmp[c]);
             }
         }
@@ -174,13 +177,14 @@ bool product_int_simd(const Mat& ma, const lq::ggml::PlaneKind* k, const uint8_t
             rad_ggml_avx::quantize_q8_0_avx2(arow.data(), qx.data() + m * nb, K);
         }
         const int64_t n4 = (N + 3) / 4;
+        const rad_ggml_avx::BlockQ8_0* const qxp = qx.data();
         AVX_PARALLEL_FOR_IF(M * N * K >= AVX_PAR_MIN)
         for (int64_t ng = 0; ng < n4; ++ng) {
             const int64_t n0 = ng * 4;
             const int64_t cnt = std::min<int64_t>(4, N - n0);
             float tmp[4];
             for (int64_t m = 0; m < M; ++m) {
-                ggml_dot_rows_q8_0(k->type, wbase + n0 * rb, rb, cnt, K, qx.data() + m * nb, tmp);
+                ggml_dot_rows_q8_0(k->type, wbase + n0 * rb, rb, cnt, K, qxp + m * nb, tmp);
                 for (int64_t c = 0; c < cnt; ++c) stt(Y, m * ys_r + (n0 + c) * ys_c, tmp[c]);
             }
         }
@@ -356,7 +360,7 @@ AVX_KERNEL(moe_gemm_ggml) {
     /* Direct AVX2 integer SIMD path for native GGML MoE experts: avoids scalar F32 dequant
      * through TileJob/dequant_of and reuses each 4-row weight fetch across all tokens hitting
      * that expert. */
-    if (native && ggml_fast_kind(k->type) && T <= 64) {
+    if (native && ggml_fast_kind(k->type) && T <= 64 && ma.t && ma.t->dtype != RAD_F32) {
         const bool use_q8k = ggml_uses_q8_k(k->type);
         const int64_t nb = use_q8k ? (K >> 8) : (K >> 5);
         thread_local std::vector<float> arow;
@@ -371,6 +375,7 @@ AVX_KERNEL(moe_gemm_ggml) {
                 widen_cols(ma, atok[(size_t)i], 0, K, arow.data());
                 rad_ggml_avx::quantize_q8_K_avx2(arow.data(), qx.data() + i * nb, K);
             }
+            const rad_ggml_avx::BlockQ8_K* const qxp = qx.data();
             AVX_PARALLEL_FOR_IF(T * N * K >= AVX_PAR_MIN)
             for (int64_t idx = 0; idx < n_jobs * n4; ++idx) {
                 const int64_t ji = idx / n4;
@@ -383,7 +388,7 @@ AVX_KERNEL(moe_gemm_ggml) {
                 for (int64_t r = 0; r < jb.M; ++r) {
                     const int64_t i = jb.a0 + r;
                     if (atok[(size_t)i] < 0) continue;
-                    ggml_dot_rows_q8_k(k->type, wbase + n0 * rb, rb, cnt, K, qx.data() + i * nb, tmp);
+                    ggml_dot_rows_q8_k(k->type, wbase + n0 * rb, rb, cnt, K, qxp + i * nb, tmp);
                     for (int64_t c = 0; c < cnt; ++c) stt(&Y, i * y_rs + (n0 + c) * y_cs, tmp[c]);
                 }
             }
@@ -395,6 +400,7 @@ AVX_KERNEL(moe_gemm_ggml) {
                 widen_cols(ma, atok[(size_t)i], 0, K, arow.data());
                 rad_ggml_avx::quantize_q8_0_avx2(arow.data(), qx.data() + i * nb, K);
             }
+            const rad_ggml_avx::BlockQ8_0* const qxp = qx.data();
             AVX_PARALLEL_FOR_IF(T * N * K >= AVX_PAR_MIN)
             for (int64_t idx = 0; idx < n_jobs * n4; ++idx) {
                 const int64_t ji = idx / n4;
@@ -407,7 +413,7 @@ AVX_KERNEL(moe_gemm_ggml) {
                 for (int64_t r = 0; r < jb.M; ++r) {
                     const int64_t i = jb.a0 + r;
                     if (atok[(size_t)i] < 0) continue;
-                    ggml_dot_rows_q8_0(k->type, wbase + n0 * rb, rb, cnt, K, qx.data() + i * nb, tmp);
+                    ggml_dot_rows_q8_0(k->type, wbase + n0 * rb, rb, cnt, K, qxp + i * nb, tmp);
                     for (int64_t c = 0; c < cnt; ++c) stt(&Y, i * y_rs + (n0 + c) * y_cs, tmp[c]);
                 }
             }

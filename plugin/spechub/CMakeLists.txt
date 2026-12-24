@@ -49,7 +49,7 @@ elseif(RAD_CUDA_FOUND)
     string(APPEND _sh_targets_str "sm_${_sm}")
   endforeach()
   if(NOT _sh_targets_str)
-    set(_sh_targets_str "sm_75,sm_80,sm_86,sm_89,sm_120")
+    set(_sh_targets_str "sm_75,sm_80,sm_86,sm_89,sm_90,sm_100,sm_120,sm_121")
   endif()
   rad_add_plugin(spechub kernels SOURCES ${SPECHUB_COMMON}
                   CUDA_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/spechub.hip)

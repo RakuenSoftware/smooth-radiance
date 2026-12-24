@@ -7907,7 +7907,7 @@ TEST(the_gemma4_moe_trunk_serves_the_trellis_with_row_blocks) {
 }
 
 /* What the probe refuses by name: the rotated asymmetric u4/u5 grid (wnh, read at
- * w4a8i8_asym), a retired format, and an encoding of another family. */
+ * w4a8i8_asym) and an encoding of another family; block-wise FP8 (128x128) is accepted. */
 TEST(the_gemma4_moe_trunk_refuses_the_other_families) {
     G4Kv kv(true);
     RadBuilder bw;
@@ -7917,7 +7917,7 @@ TEST(the_gemma4_moe_trunk_refuses_the_other_families) {
 
     RadBuilder br;
     br.encs = { { "attn_qkv.", g4_trk_retired() } };
-    CHECK_EQ(gemma4::declare(&br, &kv.meta, &ctx), RAD_E_UNSUPPORTED);
+    CHECK_EQ(gemma4::declare(&br, &kv.meta, &ctx), RAD_OK);
 
     /* The grid's codes without the rotation: another family. */
     RadBuilder bn;
@@ -15350,10 +15350,10 @@ struct ArchCases {
             nullptr, 0, {}, 0xffe0279edb231d37ull);
         add("gemma4", [this, sc](RadBuilder* b) {
                 auto c = sc(1, 0); return gemma4::declare(b, &g4m, &c); },
-            gemma4::step, 0, {}, 0x27673eff244740fcull);
+            gemma4::step, 0, {}, 0x5364a651ef15bcb9ull);
         add("gemma4 + DFlash", [this, sc](RadBuilder* b) {
                 auto c = sc(1, 15); return gemma4::declare(b, &g4df, &c); },
-            gemma4::step, 15, {}, 0xfef485d33cd45ca6ull);
+            gemma4::step, 15, {}, 0x1a4ebe069a6deb93ull);
         add("embgemma2", [this](RadBuilder* b) {
                 auto c = eg2_ctx(); return embgemma2::declare(b, eg2.meta(), &c); },
             embgemma2::step, 0, {}, 0xac72c705bc97d2b3ull);

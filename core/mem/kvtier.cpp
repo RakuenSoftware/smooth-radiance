@@ -505,9 +505,11 @@ void IdleTiers::plan(int budget, std::vector<TierJob>* out) {
     }
 
     /* Proactive host RAM shedding under Linux PSI memory pressure (Basalt-style):
-     * when host memory is tight, spill cold unpinned host entries to the NVMe disk tier
-     * (if configured) and release host arena slots before the OS OOM killer intervenes. */
-    if (k < budget && it != host_lru_.end()) {
+     * when host memory is tight and this host tier actually holds a meaningful share of RAM
+     * (>= 64 MiB), spill cold unpinned host entries to the NVMe disk tier (if configured) and
+     * release host arena slots before the OS OOM killer intervenes. */
+    const int64_t arena_bytes = (int64_t)arena_.capacity() * cfg_.entry_bytes;
+    if (k < budget && it != host_lru_.end() && arena_bytes >= (64LL << 20)) {
         const MemoryPressure mp = psi_.poll().level;
         int64_t psi_want = 0;
         if (mp == MemoryPressure::Critical) {

@@ -310,16 +310,65 @@ __attribute__((target("avx2,fma,avxvnni"))) void dot_any_256(
     }
 }
 
+/* Exact signed int8 x int8 dot product on plain AVX2+FMA (Zen 2/3, Skylake, CI runners without
+ * AVX-VNNI). Widens 16 bytes at a time via vpmovsxbw + vpmaddwd, so all [-128, 127]^2 products are
+ * exact with zero saturation and no bias subtraction required. */
+__attribute__((target("avx2,fma"))) void prep_row_avx2(const int8_t* q, int n,
+                                                       int8_t* dst_q, int32_t* bias) {
+    std::memcpy(dst_q, q, (size_t)n);
+    std::memset(bias, 0, (size_t)((n / 128) * 16) * sizeof(int32_t));
+}
+
+template <int R>
+__attribute__((target("avx2,fma"))) inline void dot_rows_avx2(
+    const int8_t* w, const uint16_t* ws, int nb, const int8_t* const* aq,
+    const int32_t* const* /*abias*/, const float* const* asc, int ash, float* out) {
+    __m256 f[R];
+    for (int r = 0; r < R; ++r) f[r] = _mm256_setzero_ps();
+    for (int b = 0; b < nb; ++b) {
+        __m256i w16[8];
+        for (int k = 0; k < 8; ++k)
+            w16[k] = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i*)(w + b * 128 + 16 * k)));
+        const float wsc = rad_bf16_to_f32(ws[b]);
+        for (int r = 0; r < R; ++r) {
+            __m256i acc = _mm256_setzero_si256();
+            for (int k = 0; k < 8; ++k) {
+                const __m256i a16 =
+                    _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i*)(aq[r] + b * 128 + 16 * k)));
+                acc = _mm256_add_epi32(acc, _mm256_madd_epi16(w16[k], a16));
+            }
+            f[r] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(acc), _mm256_set1_ps(asc[r][b >> ash] * wsc),
+                                   f[r]);
+        }
+    }
+    for (int r = 0; r < R; ++r) out[r] = hsum_256(f[r]);
+}
+
+__attribute__((target("avx2,fma"))) void dot_any_avx2(
+    const int8_t* w, const uint16_t* ws, int nb, const int8_t* const* aq,
+    const int32_t* const* abias, const float* const* asc, int ash, int nr, float* out) {
+    int r = 0;
+    for (; r + 4 <= nr; r += 4) dot_rows_avx2<4>(w, ws, nb, aq + r, abias + r, asc + r, ash, out + r);
+    switch (nr - r) {
+    case 3: dot_rows_avx2<3>(w, ws, nb, aq + r, abias + r, asc + r, ash, out + r); break;
+    case 2: dot_rows_avx2<2>(w, ws, nb, aq + r, abias + r, asc + r, ash, out + r); break;
+    case 1: dot_rows_avx2<1>(w, ws, nb, aq + r, abias + r, asc + r, ash, out + r); break;
+    default: break;
+    }
+}
+
 /* The kernels the host runs (ct_isa(): 3=AVX-512 VNNI, 2=AVX-VNNI, 1=AVX2+FMA). */
 inline void prep_sel(int isa, const int8_t* q, int n, int8_t* dst_q, int32_t* bias) {
     if (isa >= 3) prep_row(q, n, dst_q, bias);
-    else prep_row_256(q, n, dst_q, bias);
+    else if (isa == 2) prep_row_256(q, n, dst_q, bias);
+    else prep_row_avx2(q, n, dst_q, bias);
 }
 inline void dot_sel(int isa, const int8_t* w, const uint16_t* ws, int nb, const int8_t* const* aq,
                     const int32_t* const* abias, const float* const* asc, int ash, int nr,
                     float* out) {
     if (isa >= 3) dot_any(w, ws, nb, aq, abias, asc, ash, nr, out);
-    else dot_any_256(w, ws, nb, aq, abias, asc, ash, nr, out);
+    else if (isa == 2) dot_any_256(w, ws, nb, aq, abias, asc, ash, nr, out);
+    else dot_any_avx2(w, ws, nb, aq, abias, asc, ash, nr, out);
 }
 
 /* ================================================================ MXFP4 / MXFP8 AVX2+FMA kernels */
@@ -1552,7 +1601,7 @@ int Ctx::ct_post(const RadCpuTail* d) {
     if (!ct_ || !d) return 0;
     CtState& x = *ct_;
     const bool is_mx = (d->kind == kCtKindMxFp4Relu2 || d->kind == kCtKindMxFp8Relu2);
-    if (!is_mx && ct_isa() < 2) return 0;
+    if (!is_mx && ct_isa() < 1) return 0;
     const bool ag_ok = is_mx ? (d->a_group == 32 || d->a_group == 128)
                              : (d->a_group == 128 || d->a_group == 256);
     const bool fb_ok = is_mx ? (d->n_embd <= kCtMaxEmbd && d->wmax <= kCtMaxFf)

@@ -195,19 +195,33 @@ extern "C" void rad_cu_cublas_warm(void) {
         (void)cudaGetLastError();
         return;
     }
-    (void)get_dev_handle();
+    int prev = 0;
+    const bool got_prev = (cudaGetDevice(&prev) == cudaSuccess);
+    if (!got_prev) (void)cudaGetLastError();
+    for (int d = 0; d < dev_count; ++d) {
+        if (cudaSetDevice(d) == cudaSuccess) (void)get_dev_handle();
+        else (void)cudaGetLastError();
+    }
+    if (got_prev) (void)cudaSetDevice(prev);
 }
 
 extern "C" void rad_cu_cublas_shutdown(void) {
     const CublasTable& t = cublas_tbl();
+    int prev = 0;
+    const bool got_prev = (cudaGetDevice(&prev) == cudaSuccess);
+    if (!got_prev) (void)cudaGetLastError();
     std::lock_guard<std::mutex> lk(g_handles_mu);
     for (auto& kv : g_handles) {
         if (kv.second) {
-            if (kv.second->h && t.loaded) (void)t.cublasDestroy_v2(kv.second->h);
+            if (kv.second->h && t.loaded) {
+                (void)cudaSetDevice(kv.first);
+                (void)t.cublasDestroy_v2(kv.second->h);
+            }
             delete kv.second;
         }
     }
     g_handles.clear();
+    if (got_prev) (void)cudaSetDevice(prev);
 }
 
 extern "C" int rad_cu_cublas_gemm_bf16(const void* A, int lda, const void* B, int ldb, void* Y,
