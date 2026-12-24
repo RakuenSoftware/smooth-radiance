@@ -25,7 +25,6 @@ set(RAD_TESTS_NO_CORE qwen3vl_arch_test minimaxh3_limits_test ltx2_vocoder_names
 set(RAD_SUITE_STANDALONE_TESTS
     wan_patch_test wan_unipc_test convert_work_queue_test r4d_bf16_gemm_rows_test
     expert_restore_test r4d_ar_links_test v20_signed_iqr_test rank_cards_test calib_rows_test
-    strata_opt_test
     wave2_ggml_pool_test
     wave2_kernels_test
     wave2_serving_kv_test
@@ -66,7 +65,7 @@ set(RAD_SUITE_SERVER_TESTS
     dashboard_test documents_test front_test images_test lifecycle_test server_test shapes_test
     speech_align_test speech_stream_test speech_test stream_test transport_test videos_test)
 set(RAD_SUITE_SCHED_TESTS
-    audio_gen_test gen_test sched_test shape_test video_gen_test)
+    audio_gen_test gen_test sched_test shape_test strata_opt_test video_gen_test)
 set(RAD_SUITE_E2E_TESTS
     engine_e2e_test convert_test clef_decision_test laya_decision_test readout_decision_test
     spark25_convert_test modernbert_e2e_test)

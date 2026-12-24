@@ -42,7 +42,7 @@ jobs:
   test-host:
     name: Run host fast-tier unit tests & static kernel audit (Debian Trixie amd64)
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 60
     container:
       image: debian:trixie
     steps:
