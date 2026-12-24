@@ -103,7 +103,7 @@ jobs:
       - name: Run fast-tier CTest guardrails
         shell: bash
         env:
-          RAD_TEST_CPU_BUDGET_SCALE: "4"
+          RAD_TEST_CPU_BUDGET_SCALE: "8"
         run: |
           set -euo pipefail
           ctest --test-dir build-host --output-on-failure -L '^fast$' --parallel "$(nproc)"

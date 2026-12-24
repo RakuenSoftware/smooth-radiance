@@ -1732,14 +1732,29 @@ int Scheduler::suffix_propose(SchedReq& s, int32_t* out, int* match) {
         for (int64_t i = (int64_t)s.sticky_suffix->size(); i < seq.size(); ++i)
             s.sticky_suffix->append(seq[i]);
         const int sn = s.sticky_suffix->propose(out, max_spec);
-        if (sn > 0) {
-            const int eff_match = s.sticky_suffix->last_match_len();
-            if (eff_match >= cfg_.draft_suffix_min_match) {
-                s.last_suffix_match = eff_match;
-                if (match) *match = eff_match;
-                return sn;
-            }
+        const int eff_match = sn > 0 ? s.sticky_suffix->last_match_len() : 0;
+        if (sn >= max_spec && eff_match >= cfg_.draft_suffix_min_match) {
+            s.last_suffix_match = eff_match;
+            if (match) *match = eff_match;
+            return sn;
         }
+        /* If sticky matched near the tail (fewer than max_spec continuation tokens, e.g. a
+         * repeating cycle), let SuffixIndex search for a longer continuation first. */
+        const SuffixIndex::Out o =
+            s.suffix_ix.propose(seq, r.id, cfg_.draft_suffix_min_match,
+                                max_spec, cfg_.draft_suffix_min_score, out, digit0_);
+        if (o.n > 0) {
+            s.last_suffix_match = o.match;
+            if (match) *match = o.match;
+            return o.n;
+        }
+        if (sn > 0 && eff_match >= cfg_.draft_suffix_min_match) {
+            (void)s.sticky_suffix->propose(out, max_spec);
+            s.last_suffix_match = eff_match;
+            if (match) *match = eff_match;
+            return sn;
+        }
+        return 0;
     }
     const SuffixIndex::Out o =
         s.suffix_ix.propose(seq, r.id, cfg_.draft_suffix_min_match,
@@ -3136,25 +3151,37 @@ const RadBatch* Scheduler::step(int* status) {
         int64_t ckpt = -1;
         int64_t want;
         if (prefill && hold_prefill) { ++held_prefill_; ++i; continue; }
-        /* Cooperative short-prompt prefill yield (CoopPrefillYield): if a long chunked prefill has
-         * a shorter running OR waiting prompt behind it, yield up to max_yields_per_req steps so
-         * interactive short requests get low TTFT without starving the long prompt. */
-        if (prefill) {
+        /* Cooperative short-prompt prefill yield (CoopPrefillYield, active when
+         * --prefill-itl-target-ms > 0): if a multi-chunk prefill (my_rem > budget) has a shorter
+         * same-or-higher-priority prefill behind it, yield up to max_yields_per_req steps so
+         * interactive short prompts get low TTFT without disturbing default busy_prefill_chunk
+         * scheduling. */
+        if (prefill && cfg_.prefill_itl_target_ms > 0.0) {
             const int64_t my_rem = target - r.n_computed;
             bool shorter_behind = false;
-            for (size_t j = i + 1; j < running_.size() && !shorter_behind; ++j) {
-                const SchedReq& o = *reqs_[(size_t)running_[j]];
-                if (!o.req || !o.running) continue;
-                const int64_t o_rem = o.seq_len() - o.req->n_computed;
-                if (coop_yield_.should_yield(my_rem, s.prefill_yields, o_rem))
-                    shorter_behind = true;
-            }
-            for (size_t j = 0; j < waiting_.size() && !shorter_behind; ++j) {
-                const SchedReq& o = *reqs_[(size_t)waiting_[j]];
-                if (!o.req) continue;
-                const int64_t o_rem = o.seq_len() - o.req->n_computed;
-                if (coop_yield_.should_yield(my_rem, s.prefill_yields, o_rem))
-                    shorter_behind = true;
+            if (my_rem > budget) {
+                for (size_t j = i + 1; j < running_.size() && !shorter_behind; ++j) {
+                    const SchedReq& o = *reqs_[(size_t)running_[j]];
+                    if (!o.req || !o.running || o.req->priority < r.priority) continue;
+                    const int64_t o_tgt = o.seq_len();
+                    const bool o_pf = (o.req->n_computed < (int64_t)o.req->prompt.size()) ||
+                                      (o.req->n_computed + 1 < o_tgt);
+                    if (!o_pf) continue;
+                    const int64_t o_rem = o_tgt - o.req->n_computed;
+                    if (coop_yield_.should_yield(my_rem, s.prefill_yields, o_rem))
+                        shorter_behind = true;
+                }
+                for (size_t j = 0; j < waiting_.size() && !shorter_behind; ++j) {
+                    const SchedReq& o = *reqs_[(size_t)waiting_[j]];
+                    if (!o.req || o.req->priority < r.priority) continue;
+                    const int64_t o_tgt = o.seq_len();
+                    const bool o_pf = (o.req->n_computed < (int64_t)o.req->prompt.size()) ||
+                                      (o.req->n_computed + 1 < o_tgt);
+                    if (!o_pf) continue;
+                    const int64_t o_rem = o_tgt - o.req->n_computed;
+                    if (coop_yield_.should_yield(my_rem, s.prefill_yields, o_rem))
+                        shorter_behind = true;
+                }
             }
             if (shorter_behind) {
                 ++s.prefill_yields;
