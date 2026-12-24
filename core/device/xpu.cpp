@@ -1465,8 +1465,8 @@ const DeviceBackend g_xpu = {
     x_link_hold, x_link_gate,
 #if defined(SYCL_EXT_ONEAPI_GRAPH)
     /* Recorded passes (tapes) via sycl_ext_oneapi_graph. */
-    x_tape_begin, x_tape_end, x_tape_mark, x_tape_pause, x_tape_len,
-    x_tape_play, x_tape_diff, x_tape_destroy, x_tape_record, x_tape_set_stream,
+    x_tape_begin, x_tape_mark, x_tape_pause, x_tape_end, x_tape_len,
+    x_tape_play, x_tape_diff, x_tape_destroy, x_tape_record, nullptr,
 #else
     nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
 #endif
@@ -1505,7 +1505,11 @@ const DeviceBackend g_xpu = {
     x_memcpy_list_event,
     nullptr,
     nullptr,
+#if defined(SYCL_EXT_ONEAPI_GRAPH)
+    x_tape_set_stream,
+#else
     nullptr,
+#endif
 };
 
 }  // namespace
