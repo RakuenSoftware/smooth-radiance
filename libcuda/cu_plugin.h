@@ -13,6 +13,12 @@ extern "C" {
 int cu_rad_gemm_bf16(const RadArgs*, RadStream);
 int cu_rad_gemm_f16(const RadArgs*, RadStream);
 int cu_rad_gemm_nt_bias(const RadArgs*, RadStream);
+int cu_rad_gemm_nt_f32(const RadArgs*, RadStream);
+
+/* --- Runtime LoRA (cu_lora.cu) --- */
+int cu_rad_lora_shrink(const RadArgs*, RadStream);
+int cu_rad_lora_expand(const RadArgs*, RadStream);
+int cu_rad_lora_expand_mm(const RadArgs*, RadStream);
 
 /* --- LM-Head Logits GEMM (cu_logits.cu, cu_layout.cpp) --- */
 int cu_rad_logits_gemm_bf16(const RadArgs*, RadStream);
@@ -48,6 +54,15 @@ int64_t cu_rad_attn_paged_scratch(const RadArgs*);
 int cu_rad_attn_paged_bf16(const RadArgs*, RadStream);
 int cu_rad_attn_paged_i8(const RadArgs*, RadStream);
 int cu_rad_attn_paged_fp8(const RadArgs*, RadStream);
+int cu_rad_attn_paged_sink_bf16(const RadArgs*, RadStream);
+int cu_rad_attn_paged_sink_i8(const RadArgs*, RadStream);
+int cu_rad_attn_paged_sink_fp8(const RadArgs*, RadStream);
+int cu_rad_attn_paged_tree_bf16(const RadArgs*, RadStream);
+int cu_rad_attn_paged_tree_i8(const RadArgs*, RadStream);
+int cu_rad_attn_paged_tree_fp8(const RadArgs*, RadStream);
+int cu_rad_attn_paged_anchor_window_bf16(const RadArgs*, RadStream);
+int cu_rad_attn_paged_anchor_window_i8(const RadArgs*, RadStream);
+int cu_rad_attn_paged_anchor_window_fp8(const RadArgs*, RadStream);
 int cu_rad_attn_dense_bf16(const RadArgs*, RadStream);
 int cu_rad_sam_attn_bf16(const RadArgs*, RadStream);
 
@@ -68,6 +83,8 @@ int cu_rad_gated_had_quant_i8g(const RadArgs*, RadStream);
 int cu_rad_quant_act_fp8(const RadArgs*, RadStream);
 int cu_rad_rmsnorm_quant_fp8(const RadArgs*, RadStream);
 int cu_rad_gated_quant_fp8(const RadArgs*, RadStream);
+int cu_rad_gelu_mul_quant_i8g(const RadArgs*, RadStream);
+int cu_rad_rmsnorm_quant_i8g(const RadArgs*, RadStream);
 
 /* --- MoE GEMM, Router, Scatter & Gather (cu_moe.cu) --- */
 int cu_rad_moe_gemm_bf16(const RadArgs*, RadStream);
@@ -76,6 +93,9 @@ int cu_rad_moe_gemm_fp8a8(const RadArgs*, RadStream);
 int cu_rad_moe_gemm_mxfp4a8(const RadArgs*, RadStream);
 int cu_rad_moe_gemm_nvfp4a8(const RadArgs*, RadStream);
 int cu_rad_router_gemm_topk_scatter(const RadArgs*, RadStream);
+int cu_rad_router_topk_scatter(const RadArgs*, RadStream);
+int cu_rad_moe_scatter(const RadArgs*, RadStream);
+int cu_rad_moe_gather(const RadArgs*, RadStream);
 
 /* --- Native Multi-GPU Collectives (cu_collectives.cu, cu_nccl.cpp) --- */
 int  cu_ar_init(const RadParam*, int, int, int, void**);
@@ -136,6 +156,10 @@ int cu_rad_act_mul(const RadArgs*, RadStream);
 int cu_rad_add(const RadArgs*, RadStream);
 int cu_rad_mul_weight(const RadArgs*, RadStream);
 int cu_rad_embed_lookup_bf16(const RadArgs*, RadStream);
+int cu_rad_logit_softcap(const RadArgs*, RadStream);
+int cu_rad_swiglu_oss(const RadArgs*, RadStream);
+int cu_rad_qk_norm_rope_gate(const RadArgs*, RadStream);
+int cu_rad_qk_norm_rope_gate_kv_store(const RadArgs*, RadStream);
 int cu_probe_device_image(void);
 
 /* --- Operand shape hooks (cu_shapes.cpp) --- */

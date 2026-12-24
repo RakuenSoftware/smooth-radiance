@@ -312,7 +312,7 @@ __global__ __launch_bounds__(128) void attn_paged_decode_splitkv_kernel(
     const uint16_t* __restrict__ q, const void* __restrict__ kv,
     const int32_t* __restrict__ bt, const int32_t* __restrict__ su,
     const float* __restrict__ kdes, const float* __restrict__ vdes,
-    const int32_t* __restrict__ cus, uint16_t* __restrict__ out,
+    const int32_t* __restrict__ cus, const float* __restrict__ sinks, uint16_t* __restrict__ out,
     float* __restrict__ partials, int num_splits,
     int rows, int q_heads, int kv_heads, int gqa, int hd, int block_size,
     int causal, int window, float scale, int n_seq, int q_len, int64_t jcap,
@@ -598,6 +598,14 @@ __global__ __launch_bounds__(128) void attn_paged_decode_splitkv_kernel(
             }
 
             if (num_splits == 1) {
+                if (sinks && m_blk > -INFINITY) {
+                    const float sk = sinks[h0 + g];
+                    const float m_new = (sk > m_blk) ? sk : m_blk;
+                    const float a = attn_exp(m_blk - m_new);
+                    l_tot = fmaf(l_tot, a, attn_exp(sk - m_new));
+                    #pragma unroll
+                    for (int d = 0; d < EPL; ++d) out_v[d] *= a;
+                }
                 const float inv = (l_tot > 0.0f) ? (vds / l_tot) : 0.0f;
                 uint16_t* op = out + (int64_t)tok * o_rs + (int64_t)(h0 + g) * o_hs + lane * EPL;
                 #pragma unroll
@@ -618,7 +626,7 @@ __global__ __launch_bounds__(128) void attn_paged_decode_splitkv_kernel(
 
 template <int EPL>
 __global__ __launch_bounds__(32) void attn_paged_combine_kernel(
-    const float* __restrict__ partials, uint16_t* __restrict__ out,
+    const float* __restrict__ partials, const float* __restrict__ sinks, uint16_t* __restrict__ out,
     int num_splits, int q_heads, int64_t o_rs, int64_t o_hs) {
     constexpr int kHD = EPL * 32;
     const int64_t unit_h = (int64_t)blockIdx.x;
@@ -642,17 +650,19 @@ __global__ __launch_bounds__(32) void attn_paged_combine_kernel(
     for (int d = 0; d < EPL; ++d) acc[d] = 0.0f;
 
     if (m_all > -INFINITY) {
+        const float m_eff = (sinks && sinks[h] > m_all) ? sinks[h] : m_all;
         for (int s = 0; s < num_splits; ++s) {
             const float* pp = base + (int64_t)s * part_stride;
             const float ls = pp[kHD + 1];
             if (ls > 0.0f) {
                 const float ms = pp[kHD];
-                const float aw = attn_exp(ms - m_all);
+                const float aw = attn_exp(ms - m_eff);
                 l_all = fmaf(aw, ls, l_all);
                 #pragma unroll
                 for (int d = 0; d < EPL; ++d) acc[d] = fmaf(aw, pp[lane * EPL + d], acc[d]);
             }
         }
+        if (sinks) l_all += attn_exp(sinks[h] - m_eff);
     }
 
     const float inv = (l_all > 0.0f) ? (1.0f / l_all) : 0.0f;
@@ -4422,11 +4432,166 @@ __global__ __launch_bounds__(256) void attn_paged_kernel(
     for (int d = 0; d < EPL; ++d) op[d] = f32_to_bf16(acc[d] * inv);
 }
 
+/* Extended paged attention kernel for sink (prefill), speculative tree verification, and
+ * shared anchor window attention. MODE: 0 = SINK, 1 = TREE, 2 = ANCHOR_WINDOW. */
+template <int EPL, int FORM, int MODE>
+__global__ __launch_bounds__(256) void attn_paged_ext_kernel(
+    const uint16_t* __restrict__ q, const void* __restrict__ kv,
+    const int32_t* __restrict__ bt, const int32_t* __restrict__ su,
+    const float* __restrict__ kdes, const float* __restrict__ vdes,
+    const int32_t* __restrict__ cus, const float* __restrict__ sinks,
+    const int32_t* __restrict__ tpar, uint16_t* __restrict__ out,
+    int rows, int q_heads, int kv_heads, int gqa, int hd, int block_size,
+    int causal, int window, float scale, int n_seq, int q_len, int64_t jcap,
+    int64_t q_rs, int64_t q_hs, int64_t o_rs, int64_t o_hs,
+    int64_t bt_rs, int64_t bt_cs, int64_t sb, int64_t sh, int64_t so) {
+    const int lane = (int)threadIdx.x & 31;
+    const int wave = (int)threadIdx.x >> 5;
+    const int unit = (int)blockIdx.x * 8 + wave;
+    pdl_wait();
+    if (unit >= rows * q_heads) {
+        pdl_launch_dependents();
+        return;
+    }
+
+    const int tok = unit / q_heads;
+    const int h   = unit % q_heads;
+    const int kh  = h / gqa;
+
+    int s = 0, i = 0, qlen = 0;
+    if (cus) {
+        while (s + 1 < n_seq && cus[s + 1] <= tok) ++s;
+        const int lo = cus[s], hi = cus[s + 1];
+        i = tok - lo;
+        qlen = hi - lo;
+    } else {
+        s = tok / (q_len > 0 ? q_len : 1);
+        i = tok - s * q_len;
+        qlen = q_len;
+    }
+    if (s >= n_seq || qlen <= 0 || i < 0 || i >= qlen) {
+        pdl_launch_dependents();
+        return;
+    }
+
+    const int64_t ctx  = (int64_t)su[s];
+    const int64_t base = ctx - qlen;
+    const int64_t pos  = base + i;
+
+    bool tree = false;
+    uint64_t tmask = 0;
+    int64_t tdep = 0;
+    if constexpr (MODE == 1) {
+        if (tpar) {
+            const int first = tok - i;
+            int pj = tpar[tok];
+            if (pj != -2 && i < 64) {
+                tree = true;
+                tmask = 1ull << i;
+                for (int at = i; pj >= 0 && pj < at; ) {
+                    tmask |= 1ull << pj;
+                    ++tdep;
+                    at = pj;
+                    pj = tpar[first + pj];
+                }
+            }
+        }
+    }
+
+    const int64_t mask_pos = (MODE == 2) ? base : pos;
+    const int64_t wpos = (MODE == 2) ? base : (tree ? (base + tdep) : pos);
+
+    int64_t jlo = 0, jhi = (ctx < jcap) ? ctx : jcap;
+    if (causal && mask_pos + 1 < jhi) jhi = mask_pos + 1;
+    if (window > 0) {
+        const int64_t lo = wpos - window + 1;
+        if (lo > jlo) jlo = lo;
+        if (MODE != 2 && !causal) {
+            const int64_t hi = wpos + window;
+            if (hi < jhi) jhi = hi;
+        }
+    }
+
+    uint16_t* op = out + (int64_t)tok * o_rs + (int64_t)h * o_hs + lane * EPL;
+    if (jhi <= jlo) {
+#pragma unroll
+        for (int d = 0; d < EPL; ++d) op[d] = 0;
+        pdl_launch_dependents();
+        return;
+    }
+
+    float qv[EPL];
+    ld_bf16_epl<EPL>(q + (int64_t)tok * q_rs + (int64_t)h * q_hs + lane * EPL, qv);
+
+    float acc[EPL];
+#pragma unroll
+    for (int d = 0; d < EPL; ++d) acc[d] = 0.0f;
+
+    float m = -INFINITY, l = 0.0f;
+    const float kds = (FORM != KV_I8 && kdes) ? kdes[(int64_t)s * kv_heads + kh] : 1.0f;
+    const float vds = (FORM != KV_I8 && vdes) ? vdes[(int64_t)s * kv_heads + kh] : 1.0f;
+    const int64_t bt_row = (int64_t)s * bt_rs;
+    const int64_t kv_tok = (int64_t)kh * sh + lane * EPL;
+    constexpr size_t kElemBytes = (FORM == KV_BF16) ? 2 : 1;
+    const uint8_t* kv_bytes = reinterpret_cast<const uint8_t*>(kv);
+
+    for (int64_t j = jlo; j < jhi; ++j) {
+        if constexpr (MODE == 1) {
+            if (tree && j >= base && !((tmask >> (j - base)) & 1ull)) continue;
+        }
+        const int blk = bt[bt_row + (j / block_size) * bt_cs];
+        if (blk < 0) continue;
+        const int64_t kbase = (int64_t)blk * sb + kv_tok + (j % block_size) * so;
+
+        float ks = kds, vs = vds;
+        if constexpr (FORM == KV_I8) {
+            const int64_t row_base = kbase - lane * EPL;
+            const uint16_t* sw = reinterpret_cast<const uint16_t*>(kv_bytes + row_base + 2 * hd);
+            ks = f16_to_f32(sw[0]);
+            vs = f16_to_f32(sw[1]);
+        }
+
+        float kvv[EPL];
+        ld_kv_epl<EPL, FORM>(kv_bytes + kbase * kElemBytes, ks, kvv);
+        float dot = 0.0f;
+#pragma unroll
+        for (int d = 0; d < EPL; ++d) dot += qv[d] * kvv[d];
+        dot = wave_sum(dot) * scale;
+
+        const float mn = dot > m ? dot : m;
+        const float a = attn_exp(m - mn);
+        const float p = attn_exp(dot - mn);
+        l = l * a + p;
+        m = mn;
+
+        ld_kv_epl<EPL, FORM>(kv_bytes + (kbase + hd) * kElemBytes, vs, kvv);
+#pragma unroll
+        for (int d = 0; d < EPL; ++d) acc[d] = acc[d] * a + p * kvv[d];
+    }
+
+    if constexpr (MODE == 0) {
+        if (sinks && m > -INFINITY) {
+            const float sk = sinks[h];
+            const float mn = (sk > m) ? sk : m;
+            const float a = attn_exp(m - mn);
+            l = l * a + attn_exp(sk - mn);
+#pragma unroll
+            for (int d = 0; d < EPL; ++d) acc[d] *= a;
+        }
+    }
+
+    const float inv = l > 0.0f ? (1.0f / l) : 0.0f;
+    pdl_launch_dependents();
+#pragma unroll
+    for (int d = 0; d < EPL; ++d) op[d] = f32_to_bf16(acc[d] * inv);
+}
+
 /* Dispatch helper for GQA Split-KV decode. */
 template <int EPL, int FORM>
 void launch_splitkv_epl(cudaStream_t cs,
                         const uint16_t* q, const void* kv, const int32_t* bt, const int32_t* su,
-                        const float* kdes, const float* vdes, const int32_t* cus, uint16_t* out,
+                        const float* kdes, const float* vdes, const int32_t* cus,
+                        const float* sinks, uint16_t* out,
                         float* partials, int num_splits,
                         int qrows, int qh, int kvh, int gqa, int hd, int bs,
                         int causal, int window, float scale, int n_seq, int q_len, int64_t jcap,
@@ -4438,7 +4603,7 @@ void launch_splitkv_epl(cudaStream_t cs,
         if ((gqa % 8) == 0) {
             const dim3 g_g8((unsigned)(qrows * (qh / 8)), (unsigned)num_splits, 1u);
             launch_pdl(attn_paged_decode_splitkv_kernel<EPL, 8, FORM>, g_g8, dim3(128), 0, cs,
-                       q, kv, bt, su, kdes, vdes, cus, out, partials, num_splits,
+                       q, kv, bt, su, kdes, vdes, cus, sinks, out, partials, num_splits,
                        qrows, qh, kvh, gqa, hd, bs, causal, window, scale, n_seq, q_len, jcap,
                        q_rs, q_hs, o_rs, o_hs, bt_rs, bt_cs, sb, sh, so);
             launched = true;
@@ -4447,27 +4612,27 @@ void launch_splitkv_epl(cudaStream_t cs,
     if (!launched && (gqa % 4) == 0) {
         const dim3 g_g4((unsigned)(qrows * (qh / 4)), (unsigned)num_splits, 1u);
         launch_pdl(attn_paged_decode_splitkv_kernel<EPL, 4, FORM>, g_g4, dim3(128), 0, cs,
-                   q, kv, bt, su, kdes, vdes, cus, out, partials, num_splits,
+                   q, kv, bt, su, kdes, vdes, cus, sinks, out, partials, num_splits,
                    qrows, qh, kvh, gqa, hd, bs, causal, window, scale, n_seq, q_len, jcap,
                    q_rs, q_hs, o_rs, o_hs, bt_rs, bt_cs, sb, sh, so);
         launched = true;
     } else if (!launched && (gqa % 2) == 0) {
         const dim3 g_g2((unsigned)(qrows * (qh / 2)), (unsigned)num_splits, 1u);
         launch_pdl(attn_paged_decode_splitkv_kernel<EPL, 2, FORM>, g_g2, dim3(128), 0, cs,
-                   q, kv, bt, su, kdes, vdes, cus, out, partials, num_splits,
+                   q, kv, bt, su, kdes, vdes, cus, sinks, out, partials, num_splits,
                    qrows, qh, kvh, gqa, hd, bs, causal, window, scale, n_seq, q_len, jcap,
                    q_rs, q_hs, o_rs, o_hs, bt_rs, bt_cs, sb, sh, so);
         launched = true;
     }
     if (!launched) {
         launch_pdl(attn_paged_decode_splitkv_kernel<EPL, 1, FORM>, g_qh, dim3(128), 0, cs,
-                   q, kv, bt, su, kdes, vdes, cus, out, partials, num_splits,
+                   q, kv, bt, su, kdes, vdes, cus, sinks, out, partials, num_splits,
                    qrows, qh, kvh, gqa, hd, bs, causal, window, scale, n_seq, q_len, jcap,
                    q_rs, q_hs, o_rs, o_hs, bt_rs, bt_cs, sb, sh, so);
     }
     if (num_splits > 1) {
         launch_pdl(attn_paged_combine_kernel<EPL>, dim3((unsigned)(qrows * qh)), dim3(32), 0, cs,
-                   partials, out, num_splits, qh, o_rs, o_hs);
+                   partials, sinks, out, num_splits, qh, o_rs, o_hs);
     }
 }
 
@@ -4556,9 +4721,9 @@ int launch_attn_paged(const RadArgs* a, RadStream stream) {
             const bool tc_ok = (FORM == KV_I8)
                 ? cu_attn_has_bf16_mma((const void*)attn_paged_decode_tc_splitkv_kernel<128, KV_I8>)
                 : cu_attn_has_fp8_mma((const void*)attn_paged_decode_tc_splitkv_kernel<128, KV_FP8>);
-            if (tc_ok && (gqa % 8) == 0 && (hd == 128 || hd == 256 || hd == 512) &&
+            if (tc_ok && (gqa % 4) == 0 && (hd == 128 || hd == 256 || hd == 512) &&
                 kv_align && (((uintptr_t)Q->data & 3u) == 0u) && max_blocks >= 8) {
-                const int gqa_t_tc = ((gqa % 16) == 0) ? 16 : 8;
+                const int gqa_t_tc = ((gqa % 16) == 0) ? 16 : (((gqa % 8) == 0) ? 8 : 4);
                 const int64_t base_blocks = qrows * (qh / gqa_t_tc);
                 const int64_t target_blocks = (int64_t)device_sms() * 2;
                 const int64_t split_goal = target_blocks > 128 ? target_blocks : 128;
@@ -4603,8 +4768,8 @@ int launch_attn_paged(const RadArgs* a, RadStream stream) {
                                    KV->stride[0], KV->stride[1], KV->stride[2]);                        \
                         if (splits > 1) {                                                               \
                             launch_pdl(attn_paged_combine_kernel<EPL_VAL>, dim3((unsigned)(qrows * qh)),\
-                                       dim3(32), 0, cs, partials, (uint16_t*)O->data, splits, (int)qh,  \
-                                       o_rs, o_hs);                                                     \
+                                       dim3(32), 0, cs, partials, nullptr, (uint16_t*)O->data, splits,  \
+                                       (int)qh, o_rs, o_hs);                                            \
                         }                                                                               \
                         launched_tc = true;                                                             \
                     }                                                                                   \
@@ -4640,7 +4805,7 @@ int launch_attn_paged(const RadArgs* a, RadStream stream) {
             cs, (const uint16_t*)Q->data, KV->data, (const int32_t*)BT->data,                       \
             (const int32_t*)SU->data, KDES ? (const float*)KDES->data : nullptr,                    \
             VDES ? (const float*)VDES->data : nullptr, CUS ? (const int32_t*)CUS->data : nullptr,   \
-            (uint16_t*)O->data, partials, splits, (int)qrows, (int)qh, (int)kvh, (int)gqa,          \
+            nullptr, (uint16_t*)O->data, partials, splits, (int)qrows, (int)qh, (int)kvh, (int)gqa, \
             (int)hd, (int)bs, causal, window, scale, (int)n_seq, (int)q_len, jcap,                  \
             q_rs, q_hs, o_rs, o_hs, bt_rs, bt_cs, KV->stride[0], KV->stride[1], KV->stride[2])
         if (hd == 64)       CU_SPLIT(2);
@@ -4877,6 +5042,146 @@ int launch_attn_paged(const RadArgs* a, RadStream stream) {
     else if (hd == 256) CU_AP(8);
     else                CU_AP(16);
 #undef CU_AP
+    return cudaGetLastError() == cudaSuccess ? RAD_OK : RAD_E_DEVICE;
+}
+
+/* Extended launcher for attn_paged_sink (MODE=0), attn_paged_tree/qrow_tree (MODE=1), and
+ * attn_paged_anchor_window (MODE=2). */
+template <int FORM, int MODE>
+int launch_attn_paged_ext(const RadArgs* a, RadStream stream) {
+    const int need_t = (MODE == 2) ? 8 : 9;
+    if (!a || !a->t || a->n_t < need_t) return RAD_E_INVAL;
+    const RadTensor* Q     = cu_opt(a, 0);
+    const RadTensor* KV    = cu_opt(a, 1);
+    const RadTensor* BT    = cu_opt(a, 2);
+    const RadTensor* SU    = cu_opt(a, 3);
+    const RadTensor* KDES  = cu_opt(a, 4);
+    const RadTensor* VDES  = cu_opt(a, 5);
+    const RadTensor* CUS   = cu_opt(a, 6);
+    const RadTensor* SINKS = (MODE == 0) ? cu_opt(a, 7) : nullptr;
+    const RadTensor* O     = (MODE == 0) ? cu_opt(a, 8) : cu_opt(a, 7);
+    const RadTensor* TPAR  = (MODE == 1) ? cu_opt(a, 8) : nullptr;
+    if (!Q || !KV || !BT || !SU || !O) return RAD_E_INVAL;
+    if constexpr (MODE == 0) { if (!SINKS) return RAD_E_INVAL; }
+    if constexpr (MODE == 1) { if (!TPAR) return RAD_E_INVAL; }
+    if (Q->dtype != RAD_BF16 || O->dtype != RAD_BF16) return RAD_E_DTYPE;
+
+    if constexpr (FORM == KV_BF16) {
+        if (KV->dtype != RAD_BF16) return RAD_E_DTYPE;
+    } else if constexpr (FORM == KV_I8) {
+        if (KV->dtype != RAD_I8) return RAD_E_DTYPE;
+    } else {
+        if (KV->dtype != RAD_F8E4M3) return RAD_E_DTYPE;
+    }
+    if (BT->dtype != RAD_I32 || SU->dtype != RAD_I32) return RAD_E_DTYPE;
+    if constexpr (FORM == KV_FP8) {
+        if (KDES && KDES->dtype != RAD_F32) return RAD_E_DTYPE;
+        if (VDES && VDES->dtype != RAD_F32) return RAD_E_DTYPE;
+    }
+    if (CUS && CUS->dtype != RAD_I32 && CUS->dtype != RAD_U32) return RAD_E_DTYPE;
+    if (SINKS && (SINKS->dtype != RAD_F32 || !cu_contig(SINKS))) return RAD_E_DTYPE;
+    if (TPAR && (TPAR->dtype != RAD_I32 || !cu_contig(TPAR))) return RAD_E_DTYPE;
+
+    const int64_t hd = cu_geti_or(a, "head_dim", Q->rank >= 3 ? Q->shape[Q->rank - 1] : 0);
+    const int64_t gqa = cu_geti_or(a, "gqa", 1);
+    const int64_t bs = cu_geti_or(a, "block_size", KV->rank == 4 ? KV->shape[2] : 0);
+    const int causal = (int)cu_geti_or(a, "causal", 1);
+    const int window = (int)cu_geti_or(a, "window", 0);
+    if (gqa <= 0 || bs <= 0 || window < 0) return RAD_E_SHAPE;
+    if constexpr (MODE == 2) { if (window <= 0) return RAD_E_SHAPE; }
+    if (hd != 64 && hd != 128 && hd != 256 && hd != 512) return RAD_E_UNSUPPORTED;
+
+    if (KV->rank != 4 || KV->stride[3] != 1) return RAD_E_STRIDE;
+    const int64_t kvh = KV->shape[1];
+    if (kvh <= 0 || KV->shape[2] != bs) return RAD_E_SHAPE;
+    if constexpr (FORM == KV_I8) {
+        if (KV->shape[3] != 2 * hd + 4) return RAD_E_SHAPE;
+    } else {
+        if (KV->shape[3] < 2 * hd) return RAD_E_SHAPE;
+    }
+
+    const int64_t qh = gqa * kvh;
+    if (SINKS && cu_numel(SINKS) != qh) return RAD_E_SHAPE;
+    int64_t qrows = 0, qh_t = 0, q_hs = 0, q_rs = 0;
+    int64_t orows = 0, oh_t = 0, o_hs = 0, o_rs = 0;
+    if (!cu_plane3(Q, hd, &qrows, &qh_t, &q_hs, &q_rs) ||
+        !cu_plane3(O, hd, &orows, &oh_t, &o_hs, &o_rs))
+        return RAD_E_SHAPE;
+    if (qh_t != qh || oh_t != qh || qrows <= 0 || orows != qrows) return RAD_E_SHAPE;
+    if ((q_hs | q_rs | o_hs | o_rs) & 1) return RAD_E_STRIDE;
+    if (TPAR && cu_numel(TPAR) < qrows) return RAD_E_SHAPE;
+
+    const int64_t n_seq = cu_numel(SU);
+    if (n_seq <= 0) return RAD_E_SHAPE;
+    if (!CUS && (qrows % n_seq) != 0) return RAD_E_SHAPE;
+    if (CUS && cu_numel(CUS) != n_seq + 1) return RAD_E_SHAPE;
+    const int64_t q_len = CUS ? 0 : (qrows / n_seq);
+
+    const int64_t max_blocks = BT->rank >= 2 ? BT->shape[BT->rank - 1] : (cu_numel(BT) / n_seq);
+    const int64_t bt_rs = BT->rank >= 2 ? BT->stride[BT->rank - 2] : max_blocks;
+    const int64_t bt_cs = BT->rank >= 2 ? BT->stride[BT->rank - 1] : 1;
+    const int64_t jcap = max_blocks * bs;
+    const float scale = (float)rad_args_getf_or(a, "scale", 1.0 / sqrt((double)hd));
+    cudaStream_t cs = (cudaStream_t)stream;
+
+    /* For attn_paged_sink decode, run the fast GQA Split-KV FlashDecoding path with sinks folded in! */
+    if constexpr (MODE == 0) {
+        const int64_t avg_qlen = CUS ? ((qrows + n_seq - 1) / n_seq) : q_len;
+        if (avg_qlen <= 16 && qrows <= 64) {
+            const int max_s = (qrows <= 16) ? 64 : 32;
+            int gqa_t = 1;
+            if (hd <= 128 && (gqa % 8) == 0) gqa_t = 8;
+            else if ((gqa % 4) == 0)         gqa_t = 4;
+            else if ((gqa % 2) == 0)         gqa_t = 2;
+            const int64_t base_blocks = qrows * (qh / gqa_t);
+            const int64_t target_blocks = (int64_t)device_sms() * 4;
+            const int64_t split_goal = target_blocks > 128 ? target_blocks : 128;
+            int splits = 1;
+            const int64_t blk_splits = (max_blocks > 0) ? ((max_blocks + 3) / 4) : 1;
+            const int cap = (blk_splits > max_s) ? max_s : (int)(blk_splits > 0 ? blk_splits : 1);
+            while (splits < cap && base_blocks * splits < split_goal) splits *= 2;
+            if (splits > max_s) splits = max_s;
+            while (splits > 1) {
+                const int64_t need = qrows * qh * (int64_t)splits * (hd + 2) * (int64_t)sizeof(float);
+                if (a->scratch && a->scratch_bytes >= need) break;
+                splits /= 2;
+            }
+            float* partials = (splits > 1) ? reinterpret_cast<float*>(a->scratch) : nullptr;
+#define CU_SPLIT_SINK(EPL)                                                                          \
+            launch_splitkv_epl<EPL, FORM>(                                                          \
+                cs, (const uint16_t*)Q->data, KV->data, (const int32_t*)BT->data,                   \
+                (const int32_t*)SU->data, KDES ? (const float*)KDES->data : nullptr,                \
+                VDES ? (const float*)VDES->data : nullptr, CUS ? (const int32_t*)CUS->data : nullptr,\
+                (const float*)SINKS->data, (uint16_t*)O->data, partials, splits, (int)qrows,        \
+                (int)qh, (int)kvh, (int)gqa, (int)hd, (int)bs, causal, window, scale, (int)n_seq,   \
+                (int)q_len, jcap, q_rs, q_hs, o_rs, o_hs, bt_rs, bt_cs,                             \
+                KV->stride[0], KV->stride[1], KV->stride[2])
+            if (hd == 64)       CU_SPLIT_SINK(2);
+            else if (hd == 128) CU_SPLIT_SINK(4);
+            else if (hd == 256) CU_SPLIT_SINK(8);
+            else                CU_SPLIT_SINK(16);
+#undef CU_SPLIT_SINK
+            return cudaGetLastError() == cudaSuccess ? RAD_OK : RAD_E_DEVICE;
+        }
+    }
+
+    const int64_t units = qrows * qh;
+    const unsigned grid = (unsigned)((units + 7) / 8);
+#define CU_AP_EXT(EPL)                                                                              \
+    launch_pdl(attn_paged_ext_kernel<EPL, FORM, MODE>, dim3(grid), dim3(256), 0, cs,                \
+               (const uint16_t*)Q->data, KV->data, (const int32_t*)BT->data,                        \
+               (const int32_t*)SU->data, KDES ? (const float*)KDES->data : nullptr,                 \
+               VDES ? (const float*)VDES->data : nullptr, CUS ? (const int32_t*)CUS->data : nullptr,\
+               SINKS ? (const float*)SINKS->data : nullptr,                                         \
+               TPAR ? (const int32_t*)TPAR->data : nullptr,                                         \
+               (uint16_t*)O->data, (int)qrows, (int)qh, (int)kvh, (int)gqa, (int)hd, (int)bs,       \
+               causal, window, scale, (int)n_seq, (int)q_len, jcap, q_rs, q_hs, o_rs, o_hs,         \
+               bt_rs, bt_cs, KV->stride[0], KV->stride[1], KV->stride[2])
+    if (hd == 64)       CU_AP_EXT(2);
+    else if (hd == 128) CU_AP_EXT(4);
+    else if (hd == 256) CU_AP_EXT(8);
+    else                CU_AP_EXT(16);
+#undef CU_AP_EXT
     return cudaGetLastError() == cudaSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 
@@ -5200,6 +5505,55 @@ extern "C" int cu_rad_attn_paged_i8(const RadArgs* a, RadStream stream) {
 
 extern "C" int cu_rad_attn_paged_fp8(const RadArgs* a, RadStream stream) {
     return launch_attn_paged_dyn(a, stream);
+}
+
+static int launch_attn_paged_ext_dyn(const RadArgs* a, RadStream stream, int mode) {
+    if (!a || !a->t || a->n_t < 2) return RAD_E_INVAL;
+    const uint32_t dt = a->t[1].dtype;
+    if (mode == 0) {
+        if (dt == RAD_BF16)   return launch_attn_paged_ext<KV_BF16, 0>(a, stream);
+        if (dt == RAD_I8)     return launch_attn_paged_ext<KV_I8,   0>(a, stream);
+        if (dt == RAD_F8E4M3) return launch_attn_paged_ext<KV_FP8,  0>(a, stream);
+    } else if (mode == 1) {
+        if (dt == RAD_BF16)   return launch_attn_paged_ext<KV_BF16, 1>(a, stream);
+        if (dt == RAD_I8)     return launch_attn_paged_ext<KV_I8,   1>(a, stream);
+        if (dt == RAD_F8E4M3) return launch_attn_paged_ext<KV_FP8,  1>(a, stream);
+    } else {
+        if (dt == RAD_BF16)   return launch_attn_paged_ext<KV_BF16, 2>(a, stream);
+        if (dt == RAD_I8)     return launch_attn_paged_ext<KV_I8,   2>(a, stream);
+        if (dt == RAD_F8E4M3) return launch_attn_paged_ext<KV_FP8,  2>(a, stream);
+    }
+    return RAD_E_DTYPE;
+}
+
+extern "C" int cu_rad_attn_paged_sink_bf16(const RadArgs* a, RadStream stream) {
+    return launch_attn_paged_ext_dyn(a, stream, 0);
+}
+extern "C" int cu_rad_attn_paged_sink_i8(const RadArgs* a, RadStream stream) {
+    return launch_attn_paged_ext_dyn(a, stream, 0);
+}
+extern "C" int cu_rad_attn_paged_sink_fp8(const RadArgs* a, RadStream stream) {
+    return launch_attn_paged_ext_dyn(a, stream, 0);
+}
+
+extern "C" int cu_rad_attn_paged_tree_bf16(const RadArgs* a, RadStream stream) {
+    return launch_attn_paged_ext_dyn(a, stream, 1);
+}
+extern "C" int cu_rad_attn_paged_tree_i8(const RadArgs* a, RadStream stream) {
+    return launch_attn_paged_ext_dyn(a, stream, 1);
+}
+extern "C" int cu_rad_attn_paged_tree_fp8(const RadArgs* a, RadStream stream) {
+    return launch_attn_paged_ext_dyn(a, stream, 1);
+}
+
+extern "C" int cu_rad_attn_paged_anchor_window_bf16(const RadArgs* a, RadStream stream) {
+    return launch_attn_paged_ext_dyn(a, stream, 2);
+}
+extern "C" int cu_rad_attn_paged_anchor_window_i8(const RadArgs* a, RadStream stream) {
+    return launch_attn_paged_ext_dyn(a, stream, 2);
+}
+extern "C" int cu_rad_attn_paged_anchor_window_fp8(const RadArgs* a, RadStream stream) {
+    return launch_attn_paged_ext_dyn(a, stream, 2);
 }
 
 extern "C" int cu_rad_attn_dense_bf16(const RadArgs* a, RadStream stream) {

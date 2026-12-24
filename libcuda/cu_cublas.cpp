@@ -137,7 +137,7 @@ DevHandle* get_dev_handle() {
 int run_gemm_ex(const void* A, cudaDataType a_dt, int lda,
                 const void* B, cudaDataType b_dt, int ldb,
                 void* Y, cudaDataType y_dt, int ldy,
-                int M, int N, int K, cudaStream_t stream) {
+                int M, int N, int K, float beta, cudaStream_t stream) {
     const CublasTable& t = cublas_tbl();
     if (!t.loaded) return RAD_E_UNSUPPORTED;
     /* cublasCreate_v2 is forbidden during CUDA stream graph capture; decline cleanly so callers
@@ -168,7 +168,6 @@ int run_gemm_ex(const void* A, cudaDataType a_dt, int lda,
      *   op(A^T) = CUBLAS_OP_N -> [K, M], lda_cm = lda (elements)
      *   C       = Y^T         -> [N, M], ldc_cm = ldy (elements) */
     const float alpha = 1.0f;
-    const float beta  = 0.0f;
     const cublasStatus_t st = t.cublasGemmEx(
         dh->h, CUBLAS_OP_T, CUBLAS_OP_N,
         N, M, K,
@@ -214,17 +213,30 @@ extern "C" void rad_cu_cublas_shutdown(void) {
 extern "C" int rad_cu_cublas_gemm_bf16(const void* A, int lda, const void* B, int ldb, void* Y,
                                        int ldy, int M, int N, int K, cudaStream_t stream) {
     return run_gemm_ex(A, CUDA_R_16BF, lda, B, CUDA_R_16BF, ldb, Y, CUDA_R_16BF, ldy, M, N, K,
-                       stream);
+                       0.0f, stream);
+}
+
+extern "C" int rad_cu_cublas_gemm_bf16_beta(const void* A, int lda, const void* B, int ldb, void* Y,
+                                            int ldy, int M, int N, int K, float beta,
+                                            cudaStream_t stream) {
+    return run_gemm_ex(A, CUDA_R_16BF, lda, B, CUDA_R_16BF, ldb, Y, CUDA_R_16BF, ldy, M, N, K,
+                       beta, stream);
 }
 
 extern "C" int rad_cu_cublas_gemm_f16(const void* A, int lda, const void* B, int ldb, void* Y,
                                       int ldy, int M, int N, int K, cudaStream_t stream) {
     return run_gemm_ex(A, CUDA_R_16F, lda, B, CUDA_R_16F, ldb, Y, CUDA_R_16F, ldy, M, N, K,
-                       stream);
+                       0.0f, stream);
 }
 
 extern "C" int rad_cu_cublas_gemm_bf16_f32(const void* A, int lda, const void* B, int ldb, float* Y,
                                            int ldy, int M, int N, int K, cudaStream_t stream) {
     return run_gemm_ex(A, CUDA_R_16BF, lda, B, CUDA_R_16BF, ldb, Y, CUDA_R_32F, ldy, M, N, K,
-                       stream);
+                       0.0f, stream);
+}
+
+extern "C" int rad_cu_cublas_gemm_f32(const void* A, int lda, const void* B, int ldb, float* Y,
+                                      int ldy, int M, int N, int K, cudaStream_t stream) {
+    return run_gemm_ex(A, CUDA_R_32F, lda, B, CUDA_R_32F, ldb, Y, CUDA_R_32F, ldy, M, N, K,
+                       0.0f, stream);
 }

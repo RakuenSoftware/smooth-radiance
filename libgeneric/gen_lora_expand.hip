@@ -93,7 +93,7 @@ __device__ inline uint16_t f2h(float f)
 
 /* One thread an output element over a flat grid of M row strips of kLT columns. Nothing here
  * depends on the wave size or on M, so a row's bytes are the same alone or in a batch. */
-template <int YDT>
+template <int YDT, bool BF16_T = false>
 __global__ __launch_bounds__(kLT) void expand_kernel(ExpandArgs A)
 {
     const long long b = blockIdx.x;
@@ -105,8 +105,11 @@ __global__ __launch_bounds__(kLT) void expand_kernel(ExpandArgs A)
     const float* trow = A.t + m * A.t_rs;
     const uint16_t* brow = A.lb + (long long)s * A.lb_s0 + n * A.lb_s1;
     float acc = 0.0f;
-    for (int j = 0; j < A.R; ++j)
-        acc += trow[(long long)j * A.t_cs] * gen_bf2f(brow[(long long)j * A.lb_s2]);
+    for (int j = 0; j < A.R; ++j) {
+        float tv = trow[(long long)j * A.t_cs];
+        if constexpr (BF16_T) tv = gen_bf2f(gen_f2bf(tv));
+        acc += tv * gen_bf2f(brow[(long long)j * A.lb_s2]);
+    }
     const float d = A.sc[(long long)s * A.sc_rs + n * A.sc_cs] * acc;
     const long long o = m * A.y_rs + n * A.y_cs;
     if (YDT == kBF16) {
@@ -161,8 +164,7 @@ bool slot_stride(const RadTensor* t, long long* st)
 
 }  // namespace gen_lora
 
-/* operands: t, slot, lora_b, scale, y (inout). */
-extern "C" int gen_rad_lora_expand(const RadArgs* a, RadStream stream)
+static int gen_lora_expand_common(const RadArgs* a, RadStream stream, bool bf16_t)
 {
     using namespace gen_lora;
     if (!a || a->n_t < 5) return GEN_NO(RAD_E_INVAL);
@@ -211,10 +213,29 @@ extern "C" int gen_rad_lora_expand(const RadArgs* a, RadStream stream)
 
     const dim3 grid((unsigned)(M * P.ntiles));
     hipStream_t s = (hipStream_t)stream;
-    switch (ydt) {
-        case kBF16: GEN_KLAUNCH(GEN_KNAME(expand_kernel<kBF16>), grid, dim3(kLT), s, P); break;
-        case kF16:  GEN_KLAUNCH(GEN_KNAME(expand_kernel<kF16>),  grid, dim3(kLT), s, P); break;
-        default:    GEN_KLAUNCH(GEN_KNAME(expand_kernel<kF32>),  grid, dim3(kLT), s, P); break;
+    if (bf16_t) {
+        switch (ydt) {
+            case kBF16: GEN_KLAUNCH(GEN_KNAME(expand_kernel<kBF16, true>), grid, dim3(kLT), s, P); break;
+            case kF16:  GEN_KLAUNCH(GEN_KNAME(expand_kernel<kF16,  true>), grid, dim3(kLT), s, P); break;
+            default:    GEN_KLAUNCH(GEN_KNAME(expand_kernel<kF32,  true>), grid, dim3(kLT), s, P); break;
+        }
+    } else {
+        switch (ydt) {
+            case kBF16: GEN_KLAUNCH(GEN_KNAME(expand_kernel<kBF16, false>), grid, dim3(kLT), s, P); break;
+            case kF16:  GEN_KLAUNCH(GEN_KNAME(expand_kernel<kF16,  false>), grid, dim3(kLT), s, P); break;
+            default:    GEN_KLAUNCH(GEN_KNAME(expand_kernel<kF32,  false>), grid, dim3(kLT), s, P); break;
+        }
     }
     return hipGetLastError() == hipSuccess ? RAD_OK : GEN_NO(RAD_E_DEVICE);
+}
+
+/* operands: t, slot, lora_b, scale, y (inout). */
+extern "C" int gen_rad_lora_expand(const RadArgs* a, RadStream stream)
+{
+    return gen_lora_expand_common(a, stream, false);
+}
+
+extern "C" int gen_rad_lora_expand_mm(const RadArgs* a, RadStream stream)
+{
+    return gen_lora_expand_common(a, stream, true);
 }

@@ -1258,3 +1258,253 @@ extern "C" int cu_rad_router_gemm_topk_scatter(const RadArgs* a, RadStream strea
         (int)M, (int)NE, (int)NL, (int)tk, norm, base, pm);
     return cudaGetLastError() == cudaSuccess ? RAD_OK : RAD_E_DEVICE;
 }
+
+/* ================================================================== router_topk_scatter, moe_scatter, moe_gather (PDL2) */
+namespace {
+
+__global__ __launch_bounds__(256) void moe_scatter_small_kernel(
+    const int32_t* __restrict__ ids, int64_t ids_ld, int top_k,
+    int32_t* __restrict__ sorted_tok, int32_t* __restrict__ off, int32_t* __restrict__ cnt,
+    int M, int NL, int expert_base, ProtectMap pm) {
+    __shared__ int32_t sPlace[512];
+    __shared__ int32_t sCnt[512];
+    __shared__ int32_t sOff[513];
+    const int tid = (int)threadIdx.x;
+    pdl_wait();
+    for (int e = tid; e < NL; e += 256) {
+        int pl = e;
+        if (pm.n_prot > 0) {
+            int p_idx = -1, below = 0;
+            for (int j = 0; j < pm.n_prot; ++j) {
+                if (pm.prot[j] == e) p_idx = j;
+                else if (pm.prot[j] < e) ++below;
+            }
+            pl = (p_idx >= 0) ? (NL - pm.n_prot + p_idx) : (e - below);
+        }
+        sPlace[e] = pl;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        const int T = M * top_k;
+        for (int e = 0; e < NL; ++e) sCnt[e] = 0;
+        for (int i = 0; i < T; ++i) {
+            const int m = i / top_k, j = i - m * top_k;
+            const int le = ids[(int64_t)m * ids_ld + j] - expert_base;
+            if (le >= 0 && le < NL) sCnt[sPlace[le]]++;
+        }
+        int run = 0;
+        for (int e = 0; e < NL; ++e) {
+            sOff[e] = run;
+            off[e] = run;
+            cnt[e] = sCnt[e];
+            run += sCnt[e];
+        }
+        sOff[NL] = run;
+        off[NL] = run;
+        for (int i = run; i < T; ++i) sorted_tok[i] = -1;
+        for (int i = 0; i < T; ++i) {
+            const int m = i / top_k, j = i - m * top_k;
+            const int le = ids[(int64_t)m * ids_ld + j] - expert_base;
+            if (le >= 0 && le < NL) sorted_tok[sOff[sPlace[le]]++] = i;
+        }
+    }
+    pdl_launch_dependents();
+}
+
+template <bool SHARED, bool W32>
+__global__ __launch_bounds__(256) void cu_moe_gather_kernel(
+    const uint16_t* __restrict__ ye, const void* __restrict__ ew,
+    const int32_t* __restrict__ sorted, const uint16_t* __restrict__ sh,
+    const uint16_t* __restrict__ sg, uint16_t* __restrict__ y,
+    int M, int n, int top_k, int T, int tb, int64_t ye_ld, int64_t ew_ld, int64_t y_ld,
+    int64_t sh_ld, int64_t sg_ld, int sig) {
+    extern __shared__ __align__(16) uint32_t smem[];
+    int32_t* __restrict__ s_inv = (int32_t*)smem;
+    float* __restrict__ s_w = (float*)(s_inv + tb * top_k);
+    float* __restrict__ s_g = s_w + tb * top_k;
+
+    const int tid = (int)threadIdx.x;
+    const int t0  = (int)blockIdx.y * tb;
+    const int nt  = (M - t0 < tb) ? (M - t0) : tb;
+    const int lo  = t0 * top_k, hi = lo + nt * top_k;
+
+    pdl_wait();
+    for (int tt = 0; tt < nt; ++tt) {
+        const int64_t wrow = (int64_t)(t0 + tt) * ew_ld;
+        for (int j = tid; j < top_k; j += 256) {
+            s_inv[tt * top_k + j] = -1;
+            s_w[tt * top_k + j] = W32
+                ? reinterpret_cast<const float*>(ew)[wrow + j]
+                : bf16_to_f32(reinterpret_cast<const uint16_t*>(ew)[wrow + j]);
+        }
+    }
+    if constexpr (SHARED) {
+        if (tid < nt) {
+            const float v0 = bf16_to_f32(sg[(int64_t)(t0 + tid) * sg_ld]);
+            s_g[tid] = sig ? (1.0f / (1.0f + (float)exp(-(double)v0))) : v0;
+        }
+    }
+    __syncthreads();
+
+    for (int i = tid; i < T; i += 256) {
+        const int32_t f = sorted[i];
+        if (f >= lo && f < hi) s_inv[f - lo] = i;
+    }
+    __syncthreads();
+
+    const int c = (int)blockIdx.x * 256 + tid;
+    if (c < n) {
+        for (int tt = 0; tt < nt; ++tt) {
+            const int32_t* __restrict__ inv = s_inv + tt * top_k;
+            const float* __restrict__ w = s_w + tt * top_k;
+            float acc = 0.0f;
+            for (int j = 0; j < top_k; ++j) {
+                const int32_t i = inv[j];
+                if (i < 0) continue;
+                acc = acc + w[j] * bf16_to_f32(ye[(int64_t)i * ye_ld + c]);
+            }
+            const int t = t0 + tt;
+            uint16_t v = f32_to_bf16(acc);
+            if constexpr (SHARED) {
+                const float p = bf16_to_f32(sh[(int64_t)t * sh_ld + c]) * s_g[tt];
+                v = f32_to_bf16(bf16_to_f32(f32_to_bf16(p)) + bf16_to_f32(v));
+            }
+            y[(int64_t)t * y_ld + c] = v;
+        }
+    }
+    pdl_launch_dependents();
+}
+
+}  // namespace
+
+extern "C" int cu_rad_router_topk_scatter(const RadArgs* a, RadStream stream) {
+    if (!a || !a->t || a->n_t < 6) return RAD_E_INVAL;
+    const RadTensor* LG  = cu_opt(a, 0);
+    const RadTensor* IDS = cu_opt(a, 1);
+    const RadTensor* W   = cu_opt(a, 2);
+    const RadTensor* ST  = cu_opt(a, 3);
+    const RadTensor* OFF = cu_opt(a, 4);
+    const RadTensor* CNT = cu_opt(a, 5);
+    if (!LG || !IDS || !W || !ST || !OFF || !CNT) return RAD_E_INVAL;
+    if (LG->dtype != RAD_BF16 || W->dtype != RAD_BF16) return RAD_E_DTYPE;
+    if (IDS->dtype != RAD_I32 || ST->dtype != RAD_I32 || OFF->dtype != RAD_I32 || CNT->dtype != RAD_I32)
+        return RAD_E_DTYPE;
+
+    const int64_t NE = cu_geti_or(a, "n_expert", 0);
+    const int64_t NL = cu_geti_or(a, "n_local", NE);
+    const int64_t tk = cu_geti_or(a, "top_k", 1);
+    const int norm   = (int)cu_geti_or(a, "norm", 0);
+    const int base   = (int)cu_geti_or(a, "expert_base", 0);
+    if (NE <= 0 || NE > 512 || NL <= 0 || NL > NE || tk <= 0 || tk > 32 || base < 0)
+        return RAD_E_SHAPE;
+
+    const int64_t M = cu_numel(LG) / NE;
+    if (M <= 0 || M > 64 || M * tk > 2048) return RAD_E_UNSUPPORTED;
+
+    ProtectMap pm{};
+    if (!parse_protect(cu_gets(a, "protect"), NL, &pm)) return RAD_E_SHAPE;
+
+    int64_t lg_ld = 0, ids_ld = 0, w_ld = 0;
+    if (!cu_row_pitch(LG, NE, M, &lg_ld) || !cu_row_pitch(IDS, tk, M, &ids_ld) ||
+        !cu_row_pitch(W, tk, M, &w_ld))
+        return RAD_E_STRIDE;
+
+    cudaStream_t cs = (cudaStream_t)stream;
+    launch_pdl(router_topk_scatter_kernel, dim3(1), dim3(256), 0, cs,
+               (const uint16_t*)LG->data, lg_ld,
+               (int32_t*)IDS->data, ids_ld, (uint16_t*)W->data, w_ld,
+               (int32_t*)ST->data, (int32_t*)OFF->data, (int32_t*)CNT->data,
+               (int)M, (int)NE, (int)NL, (int)tk, norm, base, pm);
+    return cudaGetLastError() == cudaSuccess ? RAD_OK : RAD_E_DEVICE;
+}
+
+extern "C" int cu_rad_moe_scatter(const RadArgs* a, RadStream stream) {
+    if (!a || !a->t || a->n_t < 4) return RAD_E_INVAL;
+    const RadTensor* IDS = cu_opt(a, 0);
+    const RadTensor* ST  = cu_opt(a, 1);
+    const RadTensor* OFF = cu_opt(a, 2);
+    const RadTensor* CNT = cu_opt(a, 3);
+    if (!IDS || !ST || !OFF || !CNT) return RAD_E_INVAL;
+    if (IDS->dtype != RAD_I32 || ST->dtype != RAD_I32 || OFF->dtype != RAD_I32 || CNT->dtype != RAD_I32)
+        return RAD_E_DTYPE;
+
+    const int64_t NL   = cu_geti_or(a, "n_expert", 0);
+    const int64_t tk   = cu_geti_or(a, "top_k", 1);
+    const int base     = (int)cu_geti_or(a, "expert_base", 0);
+    if (NL <= 0 || NL > 512 || tk <= 0 || base < 0) return RAD_E_SHAPE;
+    const int64_t T = cu_numel(ST);
+    const int64_t M = T / tk;
+    if (M <= 0 || T != M * tk || T > 2048) return RAD_E_UNSUPPORTED;
+    if (cu_numel(OFF) < NL + 1 || cu_numel(CNT) < NL) return RAD_E_SHAPE;
+
+    ProtectMap pm{};
+    if (!parse_protect(cu_gets(a, "protect"), NL, &pm)) return RAD_E_SHAPE;
+
+    int64_t ids_ld = 0;
+    if (!cu_row_pitch(IDS, tk, M, &ids_ld)) return RAD_E_STRIDE;
+
+    cudaStream_t cs = (cudaStream_t)stream;
+    launch_pdl(moe_scatter_small_kernel, dim3(1), dim3(256), 0, cs,
+               (const int32_t*)IDS->data, ids_ld, (int)tk,
+               (int32_t*)ST->data, (int32_t*)OFF->data, (int32_t*)CNT->data,
+               (int)M, (int)NL, base, pm);
+    return cudaGetLastError() == cudaSuccess ? RAD_OK : RAD_E_DEVICE;
+}
+
+extern "C" int cu_rad_moe_gather(const RadArgs* a, RadStream stream) {
+    if (!a || !a->t || a->n_t < 6) return RAD_E_INVAL;
+    const RadTensor* YE  = cu_opt(a, 0);
+    const RadTensor* EW  = cu_opt(a, 1);
+    const RadTensor* ST  = cu_opt(a, 2);
+    const RadTensor* SH  = cu_opt(a, 3);
+    const RadTensor* SG  = cu_opt(a, 4);
+    const RadTensor* Y   = cu_opt(a, 5);
+    if (!YE || !EW || !ST || !Y) return RAD_E_INVAL;
+    if ((SH != nullptr) != (SG != nullptr)) return RAD_E_INVAL;
+    if (YE->dtype != RAD_BF16 || Y->dtype != RAD_BF16 || ST->dtype != RAD_I32) return RAD_E_DTYPE;
+    if (EW->dtype != RAD_BF16 && EW->dtype != RAD_F32) return RAD_E_DTYPE;
+    if (SH && (SH->dtype != RAD_BF16 || SG->dtype != RAD_BF16)) return RAD_E_DTYPE;
+
+    int sig = 0;
+    if (SH) {
+        const char* act = cu_gets(a, "act");
+        if (act && std::strcmp(act, "sigmoid") == 0) sig = 1;
+        else if (act && std::strcmp(act, "none") != 0) return RAD_E_UNSUPPORTED;
+    }
+
+    const int64_t n  = cu_geti_or(a, "n", Y->rank >= 2 ? Y->shape[Y->rank - 1] : 0);
+    const int64_t tk = cu_geti_or(a, "top_k", 1);
+    if (n <= 0 || tk <= 0 || tk > 64) return RAD_E_SHAPE;
+    const int64_t M = cu_numel(Y) / n;
+    const int64_t T = M * tk;
+    if (M <= 0 || T > 0x7fffffffLL || cu_numel(ST) < T || !cu_contig(ST)) return RAD_E_SHAPE;
+
+    int64_t ye_ld = 0, ew_ld = 0, y_ld = 0, sh_ld = 0, sg_ld = 0;
+    if (!cu_row_pitch(YE, n, T, &ye_ld) || !cu_row_pitch(EW, tk, M, &ew_ld) ||
+        !cu_row_pitch(Y, n, M, &y_ld))
+        return RAD_E_STRIDE;
+    if (SH && (!cu_row_pitch(SH, n, M, &sh_ld) || !cu_row_pitch(SG, 1, M, &sg_ld)))
+        return RAD_E_STRIDE;
+
+    int tb = (int)((M + 63) / 64);
+    if (tb < 1) tb = 1;
+    if (tb > 64) tb = 64;
+    if (tb * tk > 2048) tb = (int)(2048 / tk);
+    if (tb < 1) tb = 1;
+
+    const size_t smem = (size_t)tb * (size_t)tk * (sizeof(int32_t) + sizeof(float)) +
+                        (size_t)tb * sizeof(float);
+    const dim3 grid((unsigned)((n + 255) / 256), (unsigned)((M + tb - 1) / tb));
+    const cudaStream_t cs = (cudaStream_t)stream;
+    const bool w32 = EW->dtype == RAD_F32;
+#define CU_MG(SH_, W32_)                                                                            \
+    launch_pdl(cu_moe_gather_kernel<SH_, W32_>, grid, dim3(256), smem, cs,                          \
+               (const uint16_t*)YE->data, EW->data, (const int32_t*)ST->data,                       \
+               SH ? (const uint16_t*)SH->data : nullptr, SG ? (const uint16_t*)SG->data : nullptr,  \
+               (uint16_t*)Y->data, (int)M, (int)n, (int)tk, (int)T, tb,                             \
+               ye_ld, ew_ld, y_ld, sh_ld, sg_ld, sig)
+    if (SH) { if (w32) CU_MG(true, true);  else CU_MG(true, false); }
+    else    { if (w32) CU_MG(false, true); else CU_MG(false, false); }
+#undef CU_MG
+    return cudaGetLastError() == cudaSuccess ? RAD_OK : RAD_E_DEVICE;
+}

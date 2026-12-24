@@ -1205,9 +1205,16 @@ struct AdaMxfp8Smem {
     uint8_t sBS[4][64];         /*    256 B -> 49,920 B total (<= 50,176 B -> 2 CTAs/SM!) */
 };
 
-template <bool A_G32>
+template <bool AS_E8M0>
+__device__ __forceinline__ float ada_ld_as(const void* AS, size_t idx) {
+    if (!AS) return 1.0f;
+    if constexpr (AS_E8M0) return ue8m0_to_f32(reinterpret_cast<const uint8_t*>(AS)[idx]);
+    return reinterpret_cast<const float*>(AS)[idx];
+}
+
+template <bool A_G32, bool AS_E8M0>
 __global__ __launch_bounds__(256, 2) void ada_gemm_mxfp8a8_tc128_kernel(
-    const uint8_t* __restrict__ A, const float* __restrict__ AS, int a_grp,
+    const uint8_t* __restrict__ A, const void* __restrict__ AS, int a_grp,
     const uint8_t* __restrict__ B, const uint8_t* __restrict__ BS, uint16_t* __restrict__ Y,
     int M, int N, int K, int a_ld, int b_ld, int y_ld, int as_ld, int bs_ld) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
@@ -1282,7 +1289,7 @@ __global__ __launch_bounds__(256, 2) void ada_gemm_mxfp8a8_tc128_kernel(
         if constexpr (!A_G32) {
             if (tid < 128) {
                 const int gm = m0 + tid;
-                sm->sAS[tid] = (gm < M && AS) ? AS[(size_t)gm * as_ld + ((s * 128) / a_grp)] : 1.0f;
+                sm->sAS[tid] = (gm < M) ? ada_ld_as<AS_E8M0>(AS, (size_t)gm * as_ld + ((s * 128) / a_grp)) : 1.0f;
             }
         }
         __syncthreads();
@@ -1306,10 +1313,10 @@ __global__ __launch_bounds__(256, 2) void ada_gemm_mxfp8a8_tc128_kernel(
                 const int gm10 = m0 + wy * 32 + 8  + gid;
                 const int gm01 = m0 + wy * 32 + 16 + gid;
                 const int gm11 = m0 + wy * 32 + 24 + gid;
-                sa0_0 = (gm00 < M && AS) ? AS[(size_t)gm00 * as_ld + ag] : 1.0f;
-                sa1_0 = (gm10 < M && AS) ? AS[(size_t)gm10 * as_ld + ag] : 1.0f;
-                sa0_1 = (gm01 < M && AS) ? AS[(size_t)gm01 * as_ld + ag] : 1.0f;
-                sa1_1 = (gm11 < M && AS) ? AS[(size_t)gm11 * as_ld + ag] : 1.0f;
+                sa0_0 = (gm00 < M) ? ada_ld_as<AS_E8M0>(AS, (size_t)gm00 * as_ld + ag) : 1.0f;
+                sa1_0 = (gm10 < M) ? ada_ld_as<AS_E8M0>(AS, (size_t)gm10 * as_ld + ag) : 1.0f;
+                sa0_1 = (gm01 < M) ? ada_ld_as<AS_E8M0>(AS, (size_t)gm01 * as_ld + ag) : 1.0f;
+                sa1_1 = (gm11 < M) ? ada_ld_as<AS_E8M0>(AS, (size_t)gm11 * as_ld + ag) : 1.0f;
             } else {
                 sa0_0 = sm->sAS[wy * 32 + 0  + gid];
                 sa1_0 = sm->sAS[wy * 32 + 8  + gid];
@@ -1377,9 +1384,9 @@ __global__ __launch_bounds__(256, 2) void ada_gemm_mxfp8a8_tc128_kernel(
  * 4 warps = 128 threads -> 4 output rows/CTA.
  * 32 lanes x 16 bytes = 512 bytes = 16 MXFP8 groups of 32 per step (2 lanes per group).
  * Uses HW cvt.rn.f16x2.e4m3x2 + ld_cs_u4 + PDL2 prefetch. */
-template <int MT>
+template <int MT, bool AS_E8M0>
 __global__ __launch_bounds__(128) void ada_gemm_mxfp8_decode_wpr_kernel(
-    const uint8_t* __restrict__ A, const float* __restrict__ AS, int a_grp,
+    const uint8_t* __restrict__ A, const void* __restrict__ AS, int a_grp,
     const uint8_t* __restrict__ B, const uint8_t* __restrict__ BS, uint16_t* __restrict__ Y,
     int M, int N, int K, int a_ld, int b_ld, int y_ld, int as_ld, int bs_ld) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
@@ -1436,7 +1443,7 @@ __global__ __launch_bounds__(128) void ada_gemm_mxfp8_decode_wpr_kernel(
             sub += __shfl_xor_sync(0xFFFFFFFFu, sub, 1);
             if (g_ok && kl == 0) {
                 const float sb = BS ? ue8m0_to_f32(BS[(size_t)n * bs_ld + g]) : 1.0f;
-                const float sa = AS ? AS[(g * 32) / a_grp] : 1.0f;
+                const float sa = ada_ld_as<AS_E8M0>(AS, (size_t)((g * 32) / a_grp));
                 acc[0] = fmaf(sub * sa, sb, acc[0]);
             }
         } else {
@@ -1459,7 +1466,7 @@ __global__ __launch_bounds__(128) void ada_gemm_mxfp8_decode_wpr_kernel(
                 float sub = g_ok ? dot16(sA[m][lane], bv) : 0.0f;
                 sub += __shfl_xor_sync(0xFFFFFFFFu, sub, 1);
                 if (g_ok && kl == 0 && m < M) {
-                    const float sa = AS ? AS[(size_t)m * as_ld + ag] : 1.0f;
+                    const float sa = ada_ld_as<AS_E8M0>(AS, (size_t)m * as_ld + ag);
                     acc[m] = fmaf(sub * sa, sb, acc[m]);
                 }
             }
@@ -1682,34 +1689,45 @@ __global__ __launch_bounds__(256, 2) void ada_moe_mxfp8a8_tc_kernel(
 
 int cu_ada_launch_gemm_mxfp8a8(
     cudaStream_t cs,
-    const uint8_t* A, const float* AS, int a_grp,
+    const uint8_t* A, const void* AS, uint32_t as_dt, int a_grp,
     const uint8_t* B, const uint8_t* BS, uint16_t* Y,
     int M, int N, int K, int a_ld, int b_ld, int y_ld, int as_ld, int bs_ld) {
     if ((K & 31) != 0 || (AS && (a_grp < 32 || (a_grp & 31) != 0))) return 0;
+    const bool as_e8m0 = (AS != nullptr) && (as_dt == RAD_E8M0 || as_dt == RAD_U8);
+    if (AS && !as_e8m0 && as_dt != RAD_F32) return 0;
     const bool aln16 = ((((uintptr_t)A | (uintptr_t)B) & 15u) == 0u) && (((a_ld | b_ld) & 15) == 0);
     if (!aln16) return 0;
 
     const bool tc_ok = (K & 127) == 0 && (a_grp == 32 || (a_grp >= 128 && (a_grp & 127) == 0));
     if (M <= 8 || (!tc_ok && M <= 16)) {
         const dim3 grid((unsigned)((N + 3) / 4));
-#define ADA_MX8_DEC(MT)                                                                             \
-    launch_pdl(ada_gemm_mxfp8_decode_wpr_kernel<MT>, grid, dim3(128), 0, cs,                        \
+#define ADA_MX8_DEC(MT, E8)                                                                         \
+    launch_pdl(ada_gemm_mxfp8_decode_wpr_kernel<MT, E8>, grid, dim3(128), 0, cs,                    \
                A, AS, a_grp, B, BS, Y, M, N, K, a_ld, b_ld, y_ld, as_ld, bs_ld)
-        if (M == 1)      ADA_MX8_DEC(1);
-        else if (M <= 4) ADA_MX8_DEC(4);
-        else if (M <= 8) ADA_MX8_DEC(8);
-        else             ADA_MX8_DEC(16);
+        if (as_e8m0) {
+            if (M == 1)      ADA_MX8_DEC(1, true);
+            else if (M <= 4) ADA_MX8_DEC(4, true);
+            else if (M <= 8) ADA_MX8_DEC(8, true);
+            else             ADA_MX8_DEC(16, true);
+        } else {
+            if (M == 1)      ADA_MX8_DEC(1, false);
+            else if (M <= 4) ADA_MX8_DEC(4, false);
+            else if (M <= 8) ADA_MX8_DEC(8, false);
+            else             ADA_MX8_DEC(16, false);
+        }
 #undef ADA_MX8_DEC
         return 1;
     }
 
     if (tc_ok) {
         const bool g32 = (a_grp == 32);
-        auto* kern = g32 ? ada_gemm_mxfp8a8_tc128_kernel<true> : ada_gemm_mxfp8a8_tc128_kernel<false>;
+        auto* kern = g32
+            ? (as_e8m0 ? ada_gemm_mxfp8a8_tc128_kernel<true, true>  : ada_gemm_mxfp8a8_tc128_kernel<true, false>)
+            : (as_e8m0 ? ada_gemm_mxfp8a8_tc128_kernel<false, true> : ada_gemm_mxfp8a8_tc128_kernel<false, false>);
         const size_t smem_sz = sizeof(AdaMxfp8Smem);
-        static std::atomic<int> smem_ok[64][2]{};
+        static std::atomic<int> smem_ok[64][4]{};
         const int dev = device_index();
-        const int idx = g32 ? 1 : 0;
+        const int idx = (g32 ? 2 : 0) | (as_e8m0 ? 1 : 0);
         int ok = smem_ok[dev][idx].load(std::memory_order_relaxed);
         if (ok == 0) {
             cudaError_t e1 = cudaFuncSetAttribute(kern, cudaFuncAttributePreferredSharedMemoryCarveout,

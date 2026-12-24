@@ -1212,8 +1212,8 @@ extern "C" int cu_rad_gemm_fp8a8(const RadArgs* a, RadStream stream) {
     }
 #endif
 #ifdef CU_HAVE_SM89
-    if (is_mxfp8 && !as_e8m0 && cc >= 89 &&
-        cu_ada_launch_gemm_mxfp8a8(cs, (const uint8_t*)A->data, (const float*)AS->data, (int)a_grp,
+    if (is_mxfp8 && cc >= 89 &&
+        cu_ada_launch_gemm_mxfp8a8(cs, (const uint8_t*)A->data, AS->data, as_dt, (int)a_grp,
                                    (const uint8_t*)B->data, (const uint8_t*)BS->data,
                                    (uint16_t*)Y->data, (int)M, (int)N, (int)K,
                                    (int)a_ld, (int)b_ld, (int)y_ld, (int)as_ld, (int)bs_ld)) {
@@ -1228,8 +1228,8 @@ extern "C" int cu_rad_gemm_fp8a8(const RadArgs* a, RadStream stream) {
     }
 #endif
 #ifdef CU_HAVE_SM80
-    if (is_mxfp8 && !as_e8m0 && cc >= 80 &&
-        cu_amp_launch_gemm_mxfp8a8(cs, (const uint8_t*)A->data, (const float*)AS->data, (int)a_grp,
+    if (is_mxfp8 && cc >= 80 &&
+        cu_amp_launch_gemm_mxfp8a8(cs, (const uint8_t*)A->data, AS->data, as_dt, (int)a_grp,
                                    (const uint8_t*)B->data, (const uint8_t*)BS->data,
                                    (uint16_t*)Y->data, (int)M, (int)N, (int)K,
                                    (int)a_ld, (int)b_ld, (int)y_ld, (int)as_ld, (int)bs_ld)) {
@@ -1363,6 +1363,173 @@ extern "C" int cu_rad_gemm_mxfp4a8(const RadArgs* a, RadStream stream) {
     return cudaGetLastError() == cudaSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 
+/* Universal sm_80+ NVFP4 BF16 Tensor Core prefill kernel (64x64 tile, BK=64 = 4x group-16 blocks).
+ * Both E2M1 weights and E4M3 activations convert EXACTLY into BF16; mma.sync.m16n8k16.f32.bf16
+ * has K=16 matching NVFP4's exact block-16 scale granularity! Serves Ampere, Ada, Hopper,
+ * Datacenter Blackwell sm_100, and A=BF16 NVFP4 on sm_120/sm_121. */
+namespace {
+
+[[maybe_unused]] __device__ __forceinline__ void nvfp4_mma_bf16(
+    float& d0, float& d1, float& d2, float& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#else
+    (void)d0; (void)d1; (void)d2; (void)d3; (void)a0; (void)a1; (void)a2; (void)a3; (void)b0; (void)b1;
+#endif
+}
+
+template <bool A_FP8>
+__global__ __launch_bounds__(128, 4) void gemm_nvfp4_tc_m16n8k16_kernel(
+    const void* __restrict__ A, const float* __restrict__ AS, int a_grp,
+    const uint8_t* __restrict__ B, const float* __restrict__ BS, uint16_t* __restrict__ Y,
+    int M, int N, int K, int a_ld, int b_row_bytes, int y_ld, int as_ld, int bs_ld) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    __shared__ __align__(16) uint16_t sA[64][68];
+    __shared__ __align__(16) uint16_t sB[64][68];
+    __shared__ float sAS[4][64];
+    __shared__ float sBS[4][64];
+
+    const int tid   = (int)threadIdx.x;
+    const int warp  = tid >> 5;
+    const int lane  = tid & 31;
+    const int gid   = lane >> 2;
+    const int tid_g = lane & 3;
+    const int wy    = warp >> 1;  /* 0..1 -> 32 M-rows (2x m16) */
+    const int wx    = warp & 1;   /* 0..1 -> 32 N-cols (4x n8) */
+
+    const int m0    = (int)blockIdx.y * 64;
+    const int n0    = (int)blockIdx.x * 64;
+    const int m_lim = (M - m0 < 64) ? (M - m0) : 64;
+
+    float acc[2][4][4];
+#pragma unroll
+    for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt)
+#pragma unroll
+            for (int c = 0; c < 4; ++c) acc[mt][nt][c] = 0.0f;
+
+    /* 128 threads load 64x64 elems = 32 elems/thread -> 4 iterations of 8 elems. */
+    const int r_sub = tid >> 3;         /* 0..15 */
+    const int c_8   = (tid & 7) << 3;   /* 0,8,16,...,56 */
+
+    for (int k0 = 0; k0 < K; k0 += 64) {
+        const int g0 = k0 >> 4;
+#pragma unroll
+        for (int r0 = 0; r0 < 64; r0 += 16) {
+            const int r  = r0 + r_sub;
+            const int gm = m0 + r;
+            if constexpr (A_FP8) {
+                uint16_t tmp[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+                if (gm < M) {
+                    const uint8_t* ap = reinterpret_cast<const uint8_t*>(A) + (size_t)gm * a_ld + k0 + c_8;
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) tmp[i] = f32_to_bf16(e4m3_to_f32(ap[i]));
+                }
+#pragma unroll
+                for (int i = 0; i < 8; ++i) sA[r][c_8 + i] = tmp[i];
+            } else {
+                uint16_t tmp[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+                if (gm < M) {
+                    const uint16_t* ap = reinterpret_cast<const uint16_t*>(A) + (size_t)gm * a_ld + k0 + c_8;
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) tmp[i] = ap[i];
+                }
+#pragma unroll
+                for (int i = 0; i < 8; ++i) sA[r][c_8 + i] = tmp[i];
+            }
+        }
+#pragma unroll
+        for (int r0 = 0; r0 < 64; r0 += 16) {
+            const int r  = r0 + r_sub;
+            const int gn = n0 + r;
+            uint16_t tmp[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+            if (gn < N) {
+                const uint32_t pk = *reinterpret_cast<const uint32_t*>(
+                    B + (size_t)gn * b_row_bytes + (size_t)(k0 >> 1) + (c_8 >> 1));
+#pragma unroll
+                for (int i = 0; i < 8; ++i)
+                    tmp[i] = f32_to_bf16(e2m1_to_f32((pk >> (4 * i)) & 0xFu));
+            }
+#pragma unroll
+            for (int i = 0; i < 8; ++i) sB[r][c_8 + i] = tmp[i];
+        }
+        /* Load 4x64 = 256 scales across 128 threads (2 per thread). */
+        for (int idx = tid; idx < 256; idx += 128) {
+            const int sg = idx >> 6;
+            const int r  = idx & 63;
+            const int gm = m0 + r;
+            const int gn = n0 + r;
+            sAS[sg][r] = (gm < M && AS) ? AS[(size_t)gm * as_ld + (k0 + sg * 16) / a_grp] : 1.0f;
+            sBS[sg][r] = (gn < N) ? BS[(size_t)gn * bs_ld + g0 + sg] : 0.0f;
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int sg = 0; sg < 4; ++sg) {
+            const int kd = sg * 16;
+            uint32_t a0[2], a1[2], a2[2], a3[2];
+#pragma unroll
+            for (int mt = 0; mt < 2; ++mt) {
+                const int mr0 = wy * 32 + mt * 16 + gid;
+                const int mr1 = mr0 + 8;
+                a0[mt] = *reinterpret_cast<const uint32_t*>(&sA[mr0][kd + 2 * tid_g]);
+                a1[mt] = *reinterpret_cast<const uint32_t*>(&sA[mr1][kd + 2 * tid_g]);
+                a2[mt] = *reinterpret_cast<const uint32_t*>(&sA[mr0][kd + 8 + 2 * tid_g]);
+                a3[mt] = *reinterpret_cast<const uint32_t*>(&sA[mr1][kd + 8 + 2 * tid_g]);
+            }
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                const int nr = wx * 32 + nt * 8 + gid;
+                const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sB[nr][kd + 2 * tid_g]);
+                const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sB[nr][kd + 8 + 2 * tid_g]);
+                const int nc0 = wx * 32 + nt * 8 + 2 * tid_g;
+                const float sb0 = sBS[sg][nc0];
+                const float sb1 = sBS[sg][nc0 + 1];
+#pragma unroll
+                for (int mt = 0; mt < 2; ++mt) {
+                    const int mr0 = wy * 32 + mt * 16 + gid;
+                    const float sa0 = sAS[sg][mr0];
+                    const float sa1 = sAS[sg][mr0 + 8];
+                    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+                    nvfp4_mma_bf16(d0, d1, d2, d3, a0[mt], a1[mt], a2[mt], a3[mt], b0, b1);
+                    acc[mt][nt][0] = fmaf(d0 * sa0, sb0, acc[mt][nt][0]);
+                    acc[mt][nt][1] = fmaf(d1 * sa0, sb1, acc[mt][nt][1]);
+                    acc[mt][nt][2] = fmaf(d2 * sa1, sb0, acc[mt][nt][2]);
+                    acc[mt][nt][3] = fmaf(d3 * sa1, sb1, acc[mt][nt][3]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int mt = 0; mt < 2; ++mt) {
+        const int mr0 = wy * 32 + mt * 16 + gid;
+        const int mr1 = mr0 + 8;
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            const int nc0 = n0 + wx * 32 + nt * 8 + 2 * tid_g;
+            const int nc1 = nc0 + 1;
+            if (mr0 < m_lim) {
+                if (nc0 < N) Y[(size_t)(m0 + mr0) * y_ld + nc0] = f32_to_bf16(acc[mt][nt][0]);
+                if (nc1 < N) Y[(size_t)(m0 + mr0) * y_ld + nc1] = f32_to_bf16(acc[mt][nt][1]);
+            }
+            if (mr1 < m_lim) {
+                if (nc0 < N) Y[(size_t)(m0 + mr1) * y_ld + nc0] = f32_to_bf16(acc[mt][nt][2]);
+                if (nc1 < N) Y[(size_t)(m0 + mr1) * y_ld + nc1] = f32_to_bf16(acc[mt][nt][3]);
+            }
+        }
+    }
+#endif
+}
+
+}  // namespace
+
 extern "C" int cu_rad_gemm_nvfp4a8(const RadArgs* a, RadStream stream) {
     if (!a || !a->t || a->n_t < 5) return RAD_E_INVAL;
     const RadTensor *A = &a->t[0], *AS = &a->t[1], *B = &a->t[2], *BS = &a->t[3], *Y = &a->t[4];
@@ -1426,7 +1593,22 @@ extern "C" int cu_rad_gemm_nvfp4a8(const RadArgs* a, RadStream stream) {
             continue;
         }
 #endif
-        (void)cc;
+        if (M > 16 && cc >= 80 && (K & 63) == 0 && (b_row_bytes & 3) == 0 &&
+            (((uintptr_t)b_ptr & 3u) == 0u) && (!AS->data || (a_grp >= 16 && (a_grp & 15) == 0)) &&
+            kernel_ptx_ok((const void*)gemm_nvfp4_tc_m16n8k16_kernel<false>, 80)) {
+            const dim3 grid((unsigned)((pn + 63) / 64), (unsigned)((M + 63) / 64));
+            if (A->dtype == RAD_F8E4M3)
+                gemm_nvfp4_tc_m16n8k16_kernel<true><<<grid, 128, 0, cs>>>(
+                    a_ptr, as_ptr, a_grp, b_ptr, bs_ptr, y_ptr,
+                    (int)M, (int)pn, (int)K, (int)a_ld, (int)b_row_bytes,
+                    (int)y_ld, (int)as_ld, (int)bs_ld);
+            else
+                gemm_nvfp4_tc_m16n8k16_kernel<false><<<grid, 128, 0, cs>>>(
+                    a_ptr, as_ptr, a_grp, b_ptr, bs_ptr, y_ptr,
+                    (int)M, (int)pn, (int)K, (int)a_ld, (int)b_row_bytes,
+                    (int)y_ld, (int)as_ld, (int)bs_ld);
+            continue;
+        }
 
         const bool b_aln16 = (((uintptr_t)b_ptr & 15u) == 0u) && ((b_row_bytes & 15) == 0);
         const bool a_aln16 = (A->dtype == RAD_F8E4M3)

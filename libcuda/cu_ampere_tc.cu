@@ -1038,8 +1038,9 @@ __global__ __launch_bounds__(128, 4) void amp_moe_mxfp4a8_tc64_kernel(
 }
 
 /* ================================================================== 6. Ampere MXFP8A8 (64x64 FP16 TC) */
+template <bool AS_E8M0>
 __global__ __launch_bounds__(128, 4) void amp_gemm_mxfp8a8_tc64_kernel(
-    const uint8_t* __restrict__ A, const float* __restrict__ AS, int a_grp,
+    const uint8_t* __restrict__ A, const void* __restrict__ AS, int a_grp,
     const uint8_t* __restrict__ B, const uint8_t* __restrict__ BS, uint16_t* __restrict__ Y,
     int M, int N, int K, int a_ld, int b_ld, int y_ld, int as_ld, int bs_ld) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -1103,7 +1104,13 @@ __global__ __launch_bounds__(128, 4) void amp_gemm_mxfp8a8_tc64_kernel(
             const int g = g0 + sub_g;
             const int gm = m0 + idx64;
             const int gn = n0 + idx64;
-            sAS[sub_g][idx64] = (gm < M && g < ngrp && AS) ? AS[(size_t)gm * as_ld + (g * 32) / a_grp] : 1.0f;
+            float sa_val = 1.0f;
+            if (gm < M && g < ngrp && AS) {
+                const size_t aidx = (size_t)gm * as_ld + (g * 32) / a_grp;
+                sa_val = AS_E8M0 ? ue8m0_to_f32(reinterpret_cast<const uint8_t*>(AS)[aidx])
+                                 : reinterpret_cast<const float*>(AS)[aidx];
+            }
+            sAS[sub_g][idx64] = sa_val;
             sBS[sub_g][idx64] = (gn < N && g < ngrp && BS) ? ue8m0_to_f32(BS[(size_t)gn * bs_ld + g]) : 1.0f;
         }
         __syncthreads();
@@ -1425,15 +1432,21 @@ int cu_amp_launch_gemm_fp8a8(
 
 int cu_amp_launch_gemm_mxfp8a8(
     cudaStream_t cs,
-    const uint8_t* A, const float* AS, int a_grp,
+    const uint8_t* A, const void* AS, uint32_t as_dt, int a_grp,
     const uint8_t* B, const uint8_t* BS, uint16_t* Y,
     int M, int N, int K, int a_ld, int b_ld, int y_ld, int as_ld, int bs_ld) {
     if (M <= 16 || (K & 31) != 0 || (AS && (a_grp < 32 || (a_grp & 31) != 0))) return 0;
+    const bool as_e8m0 = (AS != nullptr) && (as_dt == RAD_E8M0 || as_dt == RAD_U8);
+    if (AS && !as_e8m0 && as_dt != RAD_F32) return 0;
     const bool align8 = ((((uintptr_t)A | (uintptr_t)B) & 7u) == 0u) && (((a_ld | b_ld) & 7) == 0);
     if (!align8) return 0;
     const dim3 grid((unsigned)((N + 63) / 64), (unsigned)((M + 63) / 64));
-    amp_gemm_mxfp8a8_tc64_kernel<<<grid, 128, 0, cs>>>(
-        A, AS, a_grp, B, BS, Y, M, N, K, a_ld, b_ld, y_ld, as_ld, bs_ld);
+    if (as_e8m0)
+        amp_gemm_mxfp8a8_tc64_kernel<true><<<grid, 128, 0, cs>>>(
+            A, AS, a_grp, B, BS, Y, M, N, K, a_ld, b_ld, y_ld, as_ld, bs_ld);
+    else
+        amp_gemm_mxfp8a8_tc64_kernel<false><<<grid, 128, 0, cs>>>(
+            A, AS, a_grp, B, BS, Y, M, N, K, a_ld, b_ld, y_ld, as_ld, bs_ld);
     return 1;
 }
 
