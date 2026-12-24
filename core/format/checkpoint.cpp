@@ -3674,7 +3674,7 @@ void Checkpoint::detect_import() {
         /* AutoRound exports: GPTQ (default/auto_gptq), AWQ (auto_awq), FP8, and MXFP4. */
         const std::string pf = qc("packing_format");
         const std::string dt = qc("data_type");
-        if (pf.empty() || pf == "auto_round" || pf == "auto_round:auto_gptq" ||
+        if (pf.empty() || pf == "auto_round:auto_gptq" ||
             pf == "auto_gptq" || pf == "auto_round:gptqmodel") {
             import_ = Import::Gptq;
             gptq_v2_ = false;
@@ -3690,7 +3690,9 @@ void Checkpoint::detect_import() {
         } else if (pf == "auto_round:mxfp4" || pf == "mxfp4" || dt == "mx_fp4") {
             import_ = Import::QuarkMx;
         } else {
-            import_why_ = "AutoRound's packing_format '" + pf + "' is not recognized";
+            import_why_ = "AutoRound's packing_format '" + pf + "' is not one this reads; "
+                          "'auto_round:auto_gptq', 'auto_round:auto_awq', 'auto_round:fp8' and "
+                          "'auto_round:mxfp4' are";
         }
     } else if (qm == "gptq") {
         /* v1 (auto_gptq's) stores the zero point less one; gptq_v2 stores it directly. */
