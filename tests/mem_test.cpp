@@ -8226,10 +8226,15 @@ TEST(vram_budget_kv_zero_dense_offload_gets_1mib_kv_pool) {
         CHECK_EQ(c.vram_weights_mib, (b.claimable + MiB - 1) / MiB);
         CHECK(has(err, "38.00 GiB"));
 
+        /* Cap the weight slab before backing Pools with host malloc so 16 GiB CI
+         * runners do not OOM allocating a synthetic 30.74 GiB weight buffer while
+         * testing the 1 MiB KV carve. */
+        Config pool_cfg = c;
+        pool_cfg.vram_weights_mib = 1;
         Pools p;
-        CHECK_OK(configure_pools(p, c, /*vram_capacity=*/0));
+        CHECK_OK(configure_pools(p, pool_cfg, /*vram_capacity=*/0));
         KVManager kv;
-        CHECK_OK(kv.plan_groups({ KVGroupInfo{} }, c));
+        CHECK_OK(kv.plan_groups({ KVGroupInfo{} }, pool_cfg));
         CHECK_OK(kv.carve(p.kv()));
     }
 }
