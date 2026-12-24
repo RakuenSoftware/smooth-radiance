@@ -1197,6 +1197,19 @@ int r4d_shape_qsa_norm_work_pool_tail_fp8(const RadParam*, int, int, RadOpdDesc*
 int r4d_shape_qsa_work_pool_tail(const RadParam*, int, int, RadOpdDesc*);
 int r4d_shape_rmsnorm_ihc_junction(const RadParam*, int, int, RadOpdDesc*);
 
+/* r4d_ggml_extra.hip (12 additional GGUF formats) */
+int r4d_rad_gemm_nt_ggml_extra     (const RadArgs*, RadStream);
+int r4d_rad_logits_gemm_ggml_extra (const RadArgs*, RadStream);
+int r4d_rad_moe_gemm_ggml_extra    (const RadArgs*, RadStream);
+int r4d_rad_embed_lookup_ggml_extra(const RadArgs*, RadStream);
+
+/* r4d_fp8_extra.hip (fp8a8f32 / mxfp8a8 / nvfp4a8 GEMM & fp8/mxfp8 MoE) */
+int r4d_rad_gemm_nt_q_fp8a8f32     (const RadArgs*, RadStream);
+int r4d_rad_gemm_nt_q_mxfp8a8      (const RadArgs*, RadStream);
+int r4d_rad_gemm_nt_q_nvfp4a8      (const RadArgs*, RadStream);
+int r4d_rad_moe_gemm_fp8a8_extra   (const RadArgs*, RadStream);
+int r4d_rad_moe_gemm_mxfp8a8_extra (const RadArgs*, RadStream);
+
 }  /* extern "C" */
 
 #endif /* RAD_R4D_PLUGIN_H */

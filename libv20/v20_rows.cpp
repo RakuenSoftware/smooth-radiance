@@ -22,7 +22,7 @@
 /* ================================================================== constraints */
 
 static const RadConstraint cAttnPaged[] = {
-    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16 i8"),
+    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16 i8 fp8_e4m3"),
     C_EQ("block_size", 16), C_GE("causal", 0),
     C_GE("q_len", 1), C_GE("head_dim", 64),
     C_LE("head_dim", 512), C_DIV("head_dim", 64),
@@ -33,21 +33,21 @@ static const RadConstraint cAttnPaged[] = {
  * constraint differs. Declared after the 16-token rows, which a query that leaves the block size
  * to the kernel still derives. */
 static const RadConstraint cAttnPagedBs4[] = {
-    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16 i8"),
+    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16 i8 fp8_e4m3"),
     C_EQ("block_size", 4), C_GE("causal", 0),
     C_GE("q_len", 1), C_GE("head_dim", 64),
     C_LE("head_dim", 512), C_DIV("head_dim", 64),
     C_GE("gqa", 1),
 };
 static const RadConstraint cAttnPagedTree[] = {
-    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16 i8"),
+    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16 i8 fp8_e4m3"),
     C_EQ("block_size", 16), C_EQ("causal", 1),
     C_GE("q_len", 1), C_LE("q_len", 64),
     C_GE("head_dim", 64), C_LE("head_dim", 512),
     C_DIV("head_dim", 64), C_GE("gqa", 1),
 };
 static const RadConstraint cAttnPagedGq[] = {
-    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16 i8"),
+    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16 i8 fp8_e4m3"),
     C_EQ("block_size", 16), C_GE("causal", 0), C_GE("q_len", 1),
     C_GE("head_dim", 128), C_LE("head_dim", 256), C_DIV("head_dim", 128),
     C_GE("gqa", 1), C_EQ("group", 128), C_IN("act", "sigmoid"),
@@ -56,7 +56,7 @@ static const RadConstraint cAttnDenseBf16[] = {
     C_IN("dtype", "bf16"), C_GE("head_dim", 2), C_LE("head_dim", 512), C_GE("gqa", 1),
 };
 static const RadConstraint cAttnPagedGqBs4[] = {
-    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16 i8"),
+    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16 i8 fp8_e4m3"),
     C_EQ("block_size", 4), C_GE("causal", 0), C_GE("q_len", 1),
     C_GE("head_dim", 128), C_LE("head_dim", 256), C_DIV("head_dim", 128),
     C_GE("gqa", 1), C_EQ("group", 128), C_IN("act", "sigmoid"),

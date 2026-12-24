@@ -103,34 +103,96 @@ static const RadConstraint cGateQuantFp8[] = {
 #define CDNA_GG_T256 "q2_K q3_K q4_K q5_K q6_K iq4_xs iq2_xxs iq2_xs iq2_s iq3_xxs iq3_s iq1_s iq1_m"
 #define CDNA_GG_T32  "q4_0 q4_1 q5_0 q5_1 q8_0 iq4_nl"
 static const RadConstraint cCdnaGgMfma256[] = {
-    C_GE("M", 17), C_GE("N", 1), C_GE("K", 256), C_DIV("K", 256),
+    C_GE("M", 1), C_GE("N", 1), C_GE("K", 256), C_DIV("K", 256),
     C_IN("type", CDNA_GG_T256), C_IN("dtype", "bf16"),
 };
 static const RadConstraint cCdnaGgMfma32[] = {
-    C_GE("M", 17), C_GE("N", 1), C_GE("K", 32), C_DIV("K", 32),
+    C_GE("M", 1), C_GE("N", 1), C_GE("K", 32), C_DIV("K", 32),
     C_IN("type", CDNA_GG_T32), C_IN("dtype", "bf16"),
 };
 static const RadConstraint cCdnaGgLogitsMfma256[] = {
-    C_GE("M", 17), C_GE("n_vocab", 1), C_GE("n_embd", 256), C_DIV("n_embd", 256),
+    C_GE("M", 1), C_GE("n_vocab", 1), C_GE("n_embd", 256), C_DIV("n_embd", 256),
     C_IN("type", CDNA_GG_T256), C_IN("dtype", "bf16"),
 };
 static const RadConstraint cCdnaGgLogitsMfma32[] = {
-    C_GE("M", 17), C_GE("n_vocab", 1), C_GE("n_embd", 32), C_DIV("n_embd", 32),
+    C_GE("M", 1), C_GE("n_vocab", 1), C_GE("n_embd", 32), C_DIV("n_embd", 32),
     C_IN("type", CDNA_GG_T32), C_IN("dtype", "bf16"),
 };
 static const RadConstraint cCdnaGgMoeMfma256[] = {
-    C_GE("M", 17), C_GE("N", 1), C_GE("K", 256), C_DIV("K", 256),
+    C_GE("M", 1), C_GE("N", 1), C_GE("K", 256), C_DIV("K", 256),
     C_GE("n_expert", 1), C_LE("n_expert", 4096), C_GE("top_k", 1), C_IN("a_order", "token sorted"),
     C_IN("type", CDNA_GG_T256), C_IN("dtype", "bf16"),
 };
 static const RadConstraint cCdnaGgMoeMfma32[] = {
-    C_GE("M", 17), C_GE("N", 1), C_GE("K", 32), C_DIV("K", 32),
+    C_GE("M", 1), C_GE("N", 1), C_GE("K", 32), C_DIV("K", 32),
     C_GE("n_expert", 1), C_LE("n_expert", 4096), C_GE("top_k", 1), C_IN("a_order", "token sorted"),
     C_IN("type", CDNA_GG_T32), C_IN("dtype", "bf16"),
 };
 #undef CDNA_GG_T256
 #undef CDNA_GG_T32
 #endif
+static const RadConstraint cCdnaMoeFp8[] = {
+    C_GE("M", 1), C_GE("N", 1), C_DIV("K", 128), C_EQ("group", 128),
+    C_GE("n_expert", 1), C_LE("n_expert", 65536), C_GE("top_k", 1),
+    C_IN("dtype", "fp8a8 fp8a8f32"),
+};
+static const RadConstraint cCdnaMoeMxfp8[] = {
+    C_GE("M", 1), C_GE("N", 1), C_DIV("K", 128),
+    C_GE("n_expert", 1), C_LE("n_expert", 65536), C_GE("top_k", 1),
+    C_IN("dtype", "mxfp8a8"),
+};
+static const RadConstraint cCdnaMoeMxfp4[] = {
+    C_GE("M", 1), C_GE("N", 1), C_DIV("K", 128),
+    C_GE("n_expert", 1), C_LE("n_expert", 65536), C_GE("top_k", 1),
+    C_IN("dtype", "mxfp4a8"),
+};
+static const RadConstraint cCdnaMoeI8[] = {
+    C_GE("M", 1), C_GE("N", 1), C_DIV("K", 128), C_EQ("group", 128),
+    C_GE("n_expert", 1), C_LE("n_expert", 65536), C_GE("top_k", 1),
+    C_IN("dtype", "i8a8 i8a8h"),
+};
+static const RadConstraint cCdnaArP2p[] = {
+    C_IN("dtype", "bf16"), C_GE("world_size", 2), C_LE("world_size", 8),
+    C_GE("exact", 0), C_P2P, C_GE("numel", 1),
+};
+static const RadConstraint cCdnaArHost[] = {
+    C_IN("dtype", "bf16"), C_GE("world_size", 2), C_LE("world_size", 8),
+    C_GE("exact", 0), C_GE("numel", 1),
+};
+static const RadConstraint cCdnaAgP2p[] = {
+    C_IN("dtype", "f32 u32 i32"), C_GE("world_size", 2), C_LE("world_size", 8),
+    C_P2P, C_GE("numel", 1),
+};
+static const RadConstraint cCdnaAgHost[] = {
+    C_IN("dtype", "f32 u32 i32"), C_GE("world_size", 2), C_LE("world_size", 8),
+    C_GE("numel", 1),
+};
+static const RadConstraint cCdnaArRmsP2p[] = {
+    C_IN("dtype", "bf16"), C_GE("world_size", 2), C_LE("world_size", 8),
+    C_P2P, C_GE("M", 1), C_GE("n", 1),
+};
+static const RadConstraint cCdnaArRmsHost[] = {
+    C_IN("dtype", "bf16"), C_GE("world_size", 2), C_LE("world_size", 8),
+    C_GE("M", 1), C_GE("n", 1),
+};
+static const RadConstraint cCdnaArRmsFp8P2p[] = {
+    C_IN("dtype", "bf16"), C_GE("world_size", 2), C_LE("world_size", 8),
+    C_EQ("group", 128), C_P2P, C_GE("M", 1), C_GE("n", 1),
+};
+static const RadConstraint cCdnaArRmsFp8Host[] = {
+    C_IN("dtype", "bf16"), C_GE("world_size", 2), C_LE("world_size", 8),
+    C_EQ("group", 128), C_GE("M", 1), C_GE("n", 1),
+};
+static const RadConstraint cCdnaArRmsHadP2p[] = {
+    C_IN("dtype", "bf16"), C_GE("world_size", 2), C_LE("world_size", 8),
+    C_GE("group", 128), C_LE("group", 256), C_DIV("group", 128), C_DIV("n", 128),
+    C_P2P, C_GE("M", 1),
+};
+static const RadConstraint cCdnaArRmsHadHost[] = {
+    C_IN("dtype", "bf16"), C_GE("world_size", 2), C_LE("world_size", 8),
+    C_GE("group", 128), C_LE("group", 256), C_DIV("group", 128), C_DIV("n", 128),
+    C_GE("M", 1),
+};
 static const RadConstraint cRmsQuantFp8[] = {
     C_IN("dtype", "bf16"), C_EQ("group", CDNA_FP8_BLOCK), C_DIV("n", 4)
 };
@@ -967,13 +1029,89 @@ static const RadKernelInfo kKernels[] = {
       cdna_rad_moe_gemm_ggml_mfma, nullptr,
       cdna_ggml_layout, cdna_ggml_relayout, cdna_shape_moe_gemm_ggml, cdna_ggml_unrelayout },
     { "cdna_moe_gemm_ggml_qk32_mfma", "moe_gemm_ggml", "moe",
-      "CDNA1 mfma_i8 64x64 prefill MoE GEMM over 32-value integer-code GGUF block formats",
-      "M >= 17, any N, K a multiple of 32, up to 4096 experts",
+      "CDNA mfma_i8/gemv MoE GEMM over 32-value integer-code GGUF block formats",
+      "M >= 1, any N, K a multiple of 32, up to 4096 experts",
       "bf16 a and y; q4_0, q4_1, q5_0, q5_1, q8_0, iq4_nl experts, i32 routing",
       RAD_DOMAIN_DEVICE, 60, ROW(cCdnaGgMoeMfma32), NOTUNE, nullptr, nullptr,
       cdna_rad_moe_gemm_ggml_mfma, nullptr,
       cdna_ggml_layout, cdna_ggml_relayout, cdna_shape_moe_gemm_ggml, cdna_ggml_unrelayout },
 #endif
+    /* --- Native Wave64 grouped MoE GEMMs (cdna_moe_q.hip) --- */
+    { "cdna_moe_gemm_fp8a8", "moe_gemm_q", "moe",
+      "CDNA Wave64 grouped FP8 E4M3 MoE GEMM (fp8a8 / fp8a8f32)",
+      "M >= 1, N >= 1, K % 128 == 0, group=128, dtype in {fp8a8, fp8a8f32}",
+      "fp8_e4m3 a + f32 scale, parity fp8_e4m3 expert tables + 128x128 scales -> bf16 y",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cCdnaMoeFp8), NOTUNE, nullptr, nullptr,
+      cdna_rad_moe_gemm_fp8a8, nullptr, nullptr, nullptr, nullptr, nullptr },
+    { "cdna_moe_gemm_mxfp8a8", "moe_gemm_q", "moe",
+      "CDNA Wave64 grouped OCP MXFP8 MoE GEMM",
+      "M >= 1, N >= 1, K % 128 == 0, dtype=mxfp8a8",
+      "fp8_e4m3 a + f32/e8m0 scale, parity fp8_e4m3 expert tables + e8m0 per-32 scales -> bf16 y",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cCdnaMoeMxfp8), NOTUNE, nullptr, nullptr,
+      cdna_rad_moe_gemm_mxfp8a8, nullptr, nullptr, nullptr, nullptr, nullptr },
+    { "cdna_moe_gemm_mxfp4a8", "moe_gemm_q", "moe",
+      "CDNA Wave64 grouped OCP MXFP4 MoE GEMM",
+      "M >= 1, N >= 1, K % 128 == 0, dtype=mxfp4a8",
+      "fp8_e4m3 a + f32/e8m0 scale, parity fp4_e2m1 expert tables + e8m0 per-32 scales -> bf16 y",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cCdnaMoeMxfp4), NOTUNE, nullptr, nullptr,
+      cdna_rad_moe_gemm_mxfp4a8, nullptr, nullptr, nullptr, nullptr, nullptr },
+    { "cdna_moe_gemm_i8a8", "moe_gemm_q", "moe",
+      "CDNA Wave64 grouped INT8 MoE GEMM (i8a8 / i8a8h)",
+      "M >= 1, N >= 1, K % 128 == 0, group=128, dtype in {i8a8, i8a8h}",
+      "i8 a + f32 scale, parity i8 expert tables + per-row/128 scales -> bf16 y",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cCdnaMoeI8), NOTUNE, nullptr, nullptr,
+      cdna_rad_moe_gemm_i8a8, nullptr, nullptr, nullptr, nullptr, nullptr },
+    /* --- Multi-GPU Wave64 Collectives (cdna_collectives.hip, world_size 2..8) --- */
+    { "cdna_all_reduce_bf16_p2p", "all_reduce", "comm",
+      "CDNA 2..8-rank exact bf16 all-reduce over P2P (f32 ascending rank order)",
+      "world_size 2..8, dtype=bf16, device.p2p=1", "bf16 x inout (opt y)",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cCdnaArP2p), NOTUNE,
+      cdna_ar_init, cdna_ar_fini, cdna_rad_all_reduce_bf16, nullptr, nullptr, nullptr, nullptr, nullptr },
+    { "cdna_all_reduce_bf16_host", "all_reduce", "comm",
+      "CDNA 2..8-rank exact bf16 all-reduce over pinned coherent host mailbox",
+      "world_size 2..8, dtype=bf16", "bf16 x inout (opt y)",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY - 1, ROW(cCdnaArHost), NOTUNE,
+      cdna_ar_host_init, cdna_ar_fini, cdna_rad_all_reduce_bf16, nullptr, nullptr, nullptr, nullptr, nullptr },
+    { "cdna_all_gather_f32_p2p", "all_gather", "comm",
+      "CDNA 2..8-rank 32-bit all-gather over P2P",
+      "world_size 2..8, dtype in f32/u32/i32, device.p2p=1", "32-bit x -> y",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cCdnaAgP2p), NOTUNE,
+      cdna_ar_init, cdna_ar_fini, cdna_rad_all_gather_f32, nullptr, nullptr, nullptr, nullptr, nullptr },
+    { "cdna_all_gather_f32_host", "all_gather", "comm",
+      "CDNA 2..8-rank 32-bit all-gather over pinned coherent host mailbox",
+      "world_size 2..8, dtype in f32/u32/i32", "32-bit x -> y",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY - 1, ROW(cCdnaAgHost), NOTUNE,
+      cdna_ar_host_init, cdna_ar_fini, cdna_rad_all_gather_f32, nullptr, nullptr, nullptr, nullptr, nullptr },
+    { "cdna_ar_rmsnorm_p2p", "ar_rmsnorm", "comm",
+      "CDNA 2..8-rank fused exact all-reduce + [residual add +] RMSNorm over P2P",
+      "world_size 2..8, dtype=bf16, device.p2p=1", "bf16 x inout -> bf16 y",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cCdnaArRmsP2p), NOTUNE,
+      cdna_ar_init, cdna_ar_fini, cdna_rad_ar_rmsnorm, nullptr, nullptr, nullptr, nullptr, nullptr },
+    { "cdna_ar_rmsnorm_host", "ar_rmsnorm", "comm",
+      "CDNA 2..8-rank fused exact all-reduce + [residual add +] RMSNorm over host mailbox",
+      "world_size 2..8, dtype=bf16", "bf16 x inout -> bf16 y",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY - 1, ROW(cCdnaArRmsHost), NOTUNE,
+      cdna_ar_host_init, cdna_ar_fini, cdna_rad_ar_rmsnorm, nullptr, nullptr, nullptr, nullptr, nullptr },
+    { "cdna_ar_rmsnorm_quant_fp8_p2p", "ar_rmsnorm_quant_fp8", "comm",
+      "CDNA 2..8-rank fused all-reduce + RMSNorm + per-128 E4M3 quant over P2P",
+      "world_size 2..8, group=128, dtype=bf16, device.p2p=1", "bf16 x inout -> fp8 q + f32 scale",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cCdnaArRmsFp8P2p), NOTUNE,
+      cdna_ar_init, cdna_ar_fini, cdna_rad_ar_rmsnorm_quant_fp8, nullptr, nullptr, nullptr, nullptr, nullptr },
+    { "cdna_ar_rmsnorm_quant_fp8_host", "ar_rmsnorm_quant_fp8", "comm",
+      "CDNA 2..8-rank fused all-reduce + RMSNorm + per-128 E4M3 quant over host mailbox",
+      "world_size 2..8, group=128, dtype=bf16", "bf16 x inout -> fp8 q + f32 scale",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY - 1, ROW(cCdnaArRmsFp8Host), NOTUNE,
+      cdna_ar_host_init, cdna_ar_fini, cdna_rad_ar_rmsnorm_quant_fp8, nullptr, nullptr, nullptr, nullptr, nullptr },
+    { "cdna_ar_rmsnorm_had_quant_i8g_p2p", "ar_rmsnorm_had_quant_i8g", "comm",
+      "CDNA 2..8-rank fused all-reduce + RMSNorm + FWHT-128 + i8g quant over P2P",
+      "world_size 2..8, group in {128,256}, n%128==0, dtype=bf16, device.p2p=1", "bf16 x inout -> i8 q + f32 scale",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cCdnaArRmsHadP2p), NOTUNE,
+      cdna_ar_init, cdna_ar_fini, cdna_rad_ar_rmsnorm_had_quant_i8g, nullptr, nullptr, nullptr, nullptr, nullptr },
+    { "cdna_ar_rmsnorm_had_quant_i8g_host", "ar_rmsnorm_had_quant_i8g", "comm",
+      "CDNA 2..8-rank fused all-reduce + RMSNorm + FWHT-128 + i8g quant over host mailbox",
+      "world_size 2..8, group in {128,256}, n%128==0, dtype=bf16", "bf16 x inout -> i8 q + f32 scale",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY - 1, ROW(cCdnaArRmsHadHost), NOTUNE,
+      cdna_ar_host_init, cdna_ar_fini, cdna_rad_ar_rmsnorm_had_quant_i8g, nullptr, nullptr, nullptr, nullptr, nullptr },
 };
 
 #undef CDNA_ATTN_ROWS
@@ -1019,13 +1157,21 @@ extern "C" int rad_kernel_concurrent(int i)
     return k->scratch == nullptr;
 }
 
+extern "C" int rad_kernel_collective(int i)
+{
+    const RadKernelInfo* k = rad_kernel_at(i);
+    if (!k || !k->family) return 0;
+    return std::strcmp(k->family, "comm") == 0 ? 1 : 0;
+}
+
 static const RadPluginInfo kInfo = {
     RAD_PLUGIN_KERNEL,
     "libcdna",
-    "0.1.0",
-    "the AMD CDNA (gfx908, Instinct MI100) Wave64 kernel library: paged/dense/cross attention, "
-    "gated delta net, fp8 and Wave64 Walsh-Hadamard int8 quantisers, MFMA conv2d, and CDNA1 "
-    "MFMA 16x16x16 / dot2 GEMMs across bf16, fp8, i8a8/i8a8h, w4a16/w4a8i8, w2a8, mxfp4 and IQR",
+    "0.2.0",
+    "the AMD CDNA (gfx908/gfx90a/gfx942, Instinct MI100/MI200/MI300) Wave64 kernel library: "
+    "paged/dense/cross attention, gated delta net, fp8 and Wave64 Walsh-Hadamard int8 quantisers, "
+    "MFMA conv2d, multi-GPU collectives, and MFMA / dot2 GEMMs & MoE across bf16, fp8, i8a8/i8a8h, "
+    "w4a16/w4a8i8, w2a8, mxfp4/mxfp8, IQR, and GGUF",
     CDNA_BUILD_TARGET,
 };
 
@@ -1039,9 +1185,8 @@ extern "C" int rad_plugin_open(void)
     const char* root = "/sys/class/kfd/kfd/topology/nodes";
     DIR* d = opendir(root);
     if (!d) return RAD_E_UNSUPPORTED;
-    /* Only a gfx908 card (gfx_target_version 90008): the code objects are built for it alone, and
-     * gfx906 (MI50/60) has no matrix cores, gfx90a (MI200) a different MFMA set. */
-    bool gfx908 = false;
+    /* CDNA1 (gfx908 = 90008), CDNA2 (gfx90a = 90010), CDNA3 (gfx942 = 90402). */
+    bool cdna = false;
     while (const dirent* e = readdir(d)) {
         if (e->d_name[0] == '.') continue;
         const std::string path = std::string(root) + "/" + e->d_name + "/properties";
@@ -1051,13 +1196,13 @@ extern "C" int rad_plugin_open(void)
         while (std::fgets(line, sizeof(line), f)) {
             unsigned long long v = 0;
             if (std::sscanf(line, "gfx_target_version %llu", &v) == 1) {
-                if (v == 90008ull) gfx908 = true;
+                if (v == 90008ull || v == 90010ull || v == 90402ull) cdna = true;
                 break;
             }
         }
         std::fclose(f);
-        if (gfx908) break;
+        if (cdna) break;
     }
     closedir(d);
-    return gfx908 ? RAD_OK : RAD_E_UNSUPPORTED;
+    return cdna ? RAD_OK : RAD_E_UNSUPPORTED;
 }

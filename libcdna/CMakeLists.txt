@@ -8,10 +8,10 @@ if(NOT COMMAND rad_add_plugin)
   rad_plugin_defaults()
 endif()
 
-rad_plugin_gpu_targets(CDNA_GPU_TARGETS "^gfx908")
+rad_plugin_gpu_targets(CDNA_GPU_TARGETS "^gfx908|^gfx90a|^gfx942")
 if(NOT CDNA_GPU_TARGETS)
   message(STATUS
-    "libcdna: AMD CDNA1 (gfx908) only, and this build targets ${RAD_GPU_TARGETS} -- not built")
+    "libcdna: AMD CDNA (gfx908/gfx90a/gfx942) only, and this build targets ${RAD_GPU_TARGETS} -- not built")
   return()
 endif()
 
@@ -35,6 +35,8 @@ set(CDNA_UNITS
   "cdna_hc_moe|"
   "cdna_hc_read|"
   "cdna_moe_w4nl|"
+  "cdna_moe_q|"
+  "cdna_collectives|"
 )
 
 set(CDNA_SRC "")

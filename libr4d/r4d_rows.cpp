@@ -2052,6 +2052,26 @@ static const RadConstraint cGemmNtFp8A8Tiled[] = {
     C_DIV("K", R4D_I8_GROUP), C_DIV("N", R4D_I8_GROUP), C_EQ("group", R4D_I8_GROUP),
     C_IN("dtype", "fp8a8"),
 };
+static const RadConstraint cGemmNtFp8A8F32[] = {
+    C_GE("M", 1), C_GE("N", 1), C_DIV("K", 128), C_EQ("group", 128),
+    C_IN("dtype", "fp8a8f32"),
+};
+static const RadConstraint cGemmNtMxfp8A8[] = {
+    C_GE("M", 1), C_GE("N", 1), C_DIV("K", 128), C_IN("dtype", "mxfp8a8"),
+};
+static const RadConstraint cGemmNtNvfp4A8[] = {
+    C_GE("M", 1), C_GE("N", 1), C_DIV("K", 128), C_IN("dtype", "nvfp4a8"),
+};
+static const RadConstraint cMoeGemmFp8Extra[] = {
+    C_GE("M", 1), C_GE("N", 1), C_DIV("K", 128), C_EQ("group", 128),
+    C_GE("n_expert", 1), C_LE("n_expert", 65536), C_GE("top_k", 1),
+    C_IN("dtype", "fp8a8 fp8a8f32"),
+};
+static const RadConstraint cMoeGemmMxfp8Extra[] = {
+    C_GE("M", 1), C_GE("N", 1), C_DIV("K", 128),
+    C_GE("n_expert", 1), C_LE("n_expert", 65536), C_GE("top_k", 1),
+    C_IN("dtype", "mxfp8a8"),
+};
 /* The int8 fragment-order GEMMs, dtype i8a8. `i8a8h` is the same launch over a weight rotated by a
  * 128-wide Hadamard, the 1/128 in its scale, as `w4a8h` is beside `w4a8`; only its layout tag and
  * its activation (had_quant_act_i8g) differ. */
@@ -5200,6 +5220,24 @@ ROW_DEV_NOTUNE("gemm_fp8a8_tiled", "gemm_nt_q", "gemm",
     "E4M3 A with an f32 scale per (row, 128 K), E4M3 W with a bf16 scale per 128x128 block, bf16 C",
     R4D_PRIO_GEMM_FP8_TILED, cGemmNtFp8A8Tiled, r4d_rad_gemm_fp8a8_tiled, nullptr, r4d_rad_layout_fp8_block, r4d_rad_relayout_fp8_block, nullptr, r4d_rad_unrelayout_fp8_block),
 
+ROW_DEV_NOTUNE("gemm_fp8a8f32_extra", "gemm_nt_q", "gemm",
+    "RDNA4 Wave32 block-scaled FP8 GEMM with f32 weight scales (decode GEMV + LDS-tiled prefill)",
+    "M >= 1, N >= 1, K a multiple of 128, group=128",
+    "E4M3 A with f32 scale per (row, 128 K), E4M3 W with f32 scale per 128x128 block, bf16 C",
+    R4D_PRIO_ONLY, cGemmNtFp8A8F32, r4d_rad_gemm_nt_q_fp8a8f32),
+
+ROW_DEV_NOTUNE("gemm_mxfp8a8_extra", "gemm_nt_q", "gemm",
+    "RDNA4 Wave32 OCP MXFP8 GEMM (decode GEMV + LDS-tiled prefill)",
+    "M >= 1, N >= 1, K a multiple of 128",
+    "E4M3 A with f32/e8m0 scale, E4M3 W with e8m0 per-32 scale, bf16 C",
+    R4D_PRIO_ONLY, cGemmNtMxfp8A8, r4d_rad_gemm_nt_q_mxfp8a8),
+
+ROW_DEV_NOTUNE("gemm_nvfp4a8_extra", "gemm_nt_q", "gemm",
+    "RDNA4 Wave32 NVFP4 GEMM (decode GEMV + LDS-tiled prefill)",
+    "M >= 1, N >= 1, K a multiple of 128",
+    "E4M3 A with f32 scale, FP4 E2M1 W with per-16 scale, bf16 C",
+    R4D_PRIO_ONLY, cGemmNtNvfp4A8, r4d_rad_gemm_nt_q_nvfp4a8),
+
 ROW_DEV_NOTUNE("gemm_i8a8_nt_m16", "gemm_nt_q", "gemm",
     "the narrow int8 GEMM: a wave's 16 weight rows against up to four 16-token tiles with the iu8 WMMA, split-K over the call's scratch, the weight's scale per row; an unchained launch instead takes the K-parallel tile (a block a 16-row weight tile, its waves across K, no split scratch), whose output is the product within f32 rounding",
     "M <= 64; K a multiple of 128; N a multiple of 16",
@@ -5450,6 +5488,18 @@ ROW_DEV_NOTUNE("moe_gemm_mxfp4a8", "moe_gemm_q", "moe",
     "K multiple 128, parity tables, token and sorted order, parts and narrower odd experts, a_group 128 or 32",
     "E2M1 and E8M0 weights, E4M3 activations and f32 scales, bf16 output",
     R4D_PRIO_ONLY, cMoeMx, r4d_rad_moe_mxfp4, nullptr, r4d_rad_layout_moe_mxfp4, nullptr, r4d_shape_moe_mxfp4),
+
+ROW_DEV_NOTUNE("moe_gemm_fp8a8_extra", "moe_gemm_q", "moe",
+    "RDNA4 Wave32 grouped block-scaled FP8 MoE GEMM (fp8a8 / fp8a8f32)",
+    "M >= 1, N >= 1, K a multiple of 128, group=128",
+    "E4M3 a + f32 scale, parity E4M3 expert tables + 128x128 scales, i32 routing, bf16 y",
+    R4D_PRIO_ONLY, cMoeGemmFp8Extra, r4d_rad_moe_gemm_fp8a8_extra),
+
+ROW_DEV_NOTUNE("moe_gemm_mxfp8a8_extra", "moe_gemm_q", "moe",
+    "RDNA4 Wave32 grouped OCP MXFP8 MoE GEMM",
+    "M >= 1, N >= 1, K a multiple of 128",
+    "E4M3 a + f32/e8m0 scale, parity E4M3 expert tables + e8m0 per-32 scales, i32 routing, bf16 y",
+    R4D_PRIO_ONLY, cMoeGemmMxfp8Extra, r4d_rad_moe_gemm_mxfp8a8_extra),
 
 ROW_DEV_NOTUNE("moe_mxfp4_relu2_fp8", "moe_gemm_q_relu2_fp8", "moe",
     "fused canonical MXFP4 grouped GEMM + clamped relu^2 + per-32 E4M3 activation quantisation across both decode (small/expert-major) and prefill (P64/pipelined), reusing K-loop LDS to avoid intermediate bf16 DRAM traffic and relu2_clamped_quant_fp8 launches",

@@ -80,6 +80,45 @@ static const RadConstraint cDs41GgEmbed32[] = {
 #undef R4D_DS41_GG_T256
 #undef R4D_DS41_GG_T32
 
+#define R4D_EX_GG_T256 "q2_K q3_K q4_K iq4_xs iq2_xs iq2_s iq3_s iq1_m"
+#define R4D_EX_GG_T32  "q4_0 q4_1 q5_0 q5_1"
+static const RadConstraint cExGgGemm256[] = {
+    C_GE("M", 1), C_GE("N", 1), C_GE("K", 256), C_DIV("K", 256),
+    C_IN("type", R4D_EX_GG_T256), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cExGgGemm32[] = {
+    C_GE("M", 1), C_GE("N", 1), C_GE("K", 32), C_DIV("K", 32),
+    C_IN("type", R4D_EX_GG_T32), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cExGgMoe256[] = {
+    C_GE("M", 1), C_GE("N", 1), C_GE("K", 256), C_DIV("K", 256),
+    C_GE("n_expert", 1), C_LE("n_expert", 4096), C_GE("top_k", 1), C_IN("a_order", "token sorted"),
+    C_IN("type", R4D_EX_GG_T256), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cExGgMoe32[] = {
+    C_GE("M", 1), C_GE("N", 1), C_GE("K", 32), C_DIV("K", 32),
+    C_GE("n_expert", 1), C_LE("n_expert", 4096), C_GE("top_k", 1), C_IN("a_order", "token sorted"),
+    C_IN("type", R4D_EX_GG_T32), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cExGgLogits256[] = {
+    C_GE("M", 1), C_GE("n_vocab", 1), C_GE("n_embd", 256), C_DIV("n_embd", 256),
+    C_IN("type", R4D_EX_GG_T256), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cExGgLogits32[] = {
+    C_GE("M", 1), C_GE("n_vocab", 1), C_GE("n_embd", 32), C_DIV("n_embd", 32),
+    C_IN("type", R4D_EX_GG_T32), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cExGgEmbed256[] = {
+    C_GE("M", 1), C_GE("n_vocab", 1), C_GE("n_embd", 256), C_DIV("n_embd", 256),
+    C_IN("type", R4D_EX_GG_T256), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cExGgEmbed32[] = {
+    C_GE("M", 1), C_GE("n_vocab", 1), C_GE("n_embd", 32), C_DIV("n_embd", 32),
+    C_IN("type", R4D_EX_GG_T32), C_IN("dtype", "bf16"),
+};
+#undef R4D_EX_GG_T256
+#undef R4D_EX_GG_T32
+
 #elif defined(R4D_DS41_ROWS)
 #if defined(R4D_HAVE_GGML)
 
@@ -177,6 +216,55 @@ static const RadConstraint cDs41GgEmbed32[] = {
   "i32 tokens, bf16 x; q8_0 or iq4_nl table (or the f32 logical form)",
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cDs41GgEmbed32), NOTUNE,
   nullptr, nullptr, r4d_rad_embed_lookup_ggml, nullptr, R4D_DS41_GG_HOOKS(r4d_shape_embed_lookup_ggml) },
+
+{ "gemm_nt_ggml_extra_qk256", "gemm_nt_ggml", "gemm",
+  "RDNA4 Wave32 decode GEMV + LDS-tiled prefill GEMM over additional 256-value GGUF block types",
+  "any M, any N, K a multiple of 256",
+  "bf16 a and y; q2_K, q3_K, q4_K, iq4_xs, iq2_xs, iq2_s, iq3_s, iq1_m blocks",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cExGgGemm256), NOTUNE,
+  nullptr, nullptr, r4d_rad_gemm_nt_ggml_extra, nullptr, R4D_DS41_GG_HOOKS(r4d_shape_gemm_nt_ggml) },
+{ "gemm_nt_ggml_extra_qk32", "gemm_nt_ggml", "gemm",
+  "RDNA4 Wave32 decode GEMV + LDS-tiled prefill GEMM over additional 32-value GGUF block types",
+  "any M, any N, K a multiple of 32",
+  "bf16 a and y; q4_0, q4_1, q5_0, q5_1 blocks",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cExGgGemm32), NOTUNE,
+  nullptr, nullptr, r4d_rad_gemm_nt_ggml_extra, nullptr, R4D_DS41_GG_HOOKS(r4d_shape_gemm_nt_ggml) },
+{ "moe_gemm_ggml_extra_qk256", "moe_gemm_ggml", "moe",
+  "RDNA4 Wave32 grouped MoE GEMM over additional 256-value GGUF block types",
+  "any M, any N, K a multiple of 256, up to 4096 experts",
+  "bf16 a and y; q2_K, q3_K, q4_K, iq4_xs, iq2_xs, iq2_s, iq3_s, iq1_m experts, i32 routing",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cExGgMoe256), NOTUNE,
+  nullptr, nullptr, r4d_rad_moe_gemm_ggml_extra, nullptr, R4D_DS41_GG_HOOKS(r4d_shape_moe_gemm_ggml) },
+{ "moe_gemm_ggml_extra_qk32", "moe_gemm_ggml", "moe",
+  "RDNA4 Wave32 grouped MoE GEMM over additional 32-value GGUF block types",
+  "any M, any N, K a multiple of 32, up to 4096 experts",
+  "bf16 a and y; q4_0, q4_1, q5_0, q5_1 experts, i32 routing",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cExGgMoe32), NOTUNE,
+  nullptr, nullptr, r4d_rad_moe_gemm_ggml_extra, nullptr, R4D_DS41_GG_HOOKS(r4d_shape_moe_gemm_ggml) },
+{ "logits_gemm_ggml_extra_qk256", "logits_gemm_ggml", "vocab",
+  "RDNA4 Wave32 logits GEMM over additional 256-value GGUF block types",
+  "any M, any n_vocab, n_embd a multiple of 256",
+  "bf16 x, f32 logits; q2_K, q3_K, q4_K, iq4_xs, iq2_xs, iq2_s, iq3_s, iq1_m head",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cExGgLogits256), NOTUNE,
+  nullptr, nullptr, r4d_rad_logits_gemm_ggml_extra, nullptr, R4D_DS41_GG_HOOKS(r4d_shape_logits_gemm_ggml) },
+{ "logits_gemm_ggml_extra_qk32", "logits_gemm_ggml", "vocab",
+  "RDNA4 Wave32 logits GEMM over additional 32-value GGUF block types",
+  "any M, any n_vocab, n_embd a multiple of 32",
+  "bf16 x, f32 logits; q4_0, q4_1, q5_0, q5_1 head",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cExGgLogits32), NOTUNE,
+  nullptr, nullptr, r4d_rad_logits_gemm_ggml_extra, nullptr, R4D_DS41_GG_HOOKS(r4d_shape_logits_gemm_ggml) },
+{ "embed_lookup_ggml_extra_qk256", "embed_lookup_ggml", "vocab",
+  "RDNA4 Wave32 embedding gather over additional 256-value GGUF block types",
+  "any M and n_vocab, n_embd a multiple of 256",
+  "i32 tokens, bf16 x; q2_K, q3_K, q4_K, iq4_xs, iq2_xs, iq2_s, iq3_s, iq1_m table",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cExGgEmbed256), NOTUNE,
+  nullptr, nullptr, r4d_rad_embed_lookup_ggml_extra, nullptr, R4D_DS41_GG_HOOKS(r4d_shape_embed_lookup_ggml) },
+{ "embed_lookup_ggml_extra_qk32", "embed_lookup_ggml", "vocab",
+  "RDNA4 Wave32 embedding gather over additional 32-value GGUF block types",
+  "any M and n_vocab, n_embd a multiple of 32",
+  "i32 tokens, bf16 x; q4_0, q4_1, q5_0, q5_1 table",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cExGgEmbed32), NOTUNE,
+  nullptr, nullptr, r4d_rad_embed_lookup_ggml_extra, nullptr, R4D_DS41_GG_HOOKS(r4d_shape_embed_lookup_ggml) },
 
 #undef R4D_DS41_GG_HOOKS
 #endif  /* R4D_HAVE_GGML */

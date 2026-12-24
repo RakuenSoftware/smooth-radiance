@@ -32,6 +32,7 @@ enum : int { kWave = 64 };
 using v2half  = _Float16 [[clang::ext_vector_type(2)]];
 using v4half  = _Float16 [[clang::ext_vector_type(4)]];
 using v2short = short    [[clang::ext_vector_type(2)]];
+using v4short = short    [[clang::ext_vector_type(4)]];
 using v4float = float    [[clang::ext_vector_type(4)]];
 using v4int   = int      [[clang::ext_vector_type(4)]];
 
@@ -54,7 +55,14 @@ __device__ __forceinline__ v4float mfma_f16(v4half a, v4half b, v4float c)
 __device__ __forceinline__ v4float mfma_bf16(v2short a, v2short b, v4float c)
 {
 #if defined(__HIP_DEVICE_COMPILE__)
+#  if defined(__gfx942__)
+    /* CDNA3 (gfx942) replaces 16x16x8bf16 with 16x16x16bf16_1k; zeroing lanes 2..3 is exact. */
+    const v4short a4 = { a[0], a[1], (short)0, (short)0 };
+    const v4short b4 = { b[0], b[1], (short)0, (short)0 };
+    return __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(a4, b4, c, 0, 0, 0);
+#  else
     return __builtin_amdgcn_mfma_f32_16x16x8bf16(a, b, c, 0, 0, 0);
+#  endif
 #else
     (void)a; (void)b; return c;
 #endif
@@ -63,7 +71,12 @@ __device__ __forceinline__ v4float mfma_bf16(v2short a, v2short b, v4float c)
 __device__ __forceinline__ v4int mfma_i8(int a, int b, v4int c)
 {
 #if defined(__HIP_DEVICE_COMPILE__)
+#  if defined(__gfx942__)
+    /* CDNA3 (gfx942) replaces 16x16x16i8 with 16x16x32_i8; zeroing high 4 bytes is exact. */
+    return __builtin_amdgcn_mfma_i32_16x16x32_i8((long)(uint32_t)a, (long)(uint32_t)b, c, 0, 0, 0);
+#  else
     return __builtin_amdgcn_mfma_i32_16x16x16i8(a, b, c, 0, 0, 0);
+#  endif
 #else
     (void)a; (void)b; return c;
 #endif

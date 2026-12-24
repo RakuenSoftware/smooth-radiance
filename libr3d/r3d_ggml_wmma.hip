@@ -427,6 +427,47 @@ int64_t r3d_gg_q8_scratch_bytes(int64_t a_rows, int64_t K) {
     return (raw + 255) & ~255ll;
 }
 
+/* Wave32 decode GEMV for all 19 other GGUF block formats at 1 <= M <= 3 (8 output rows/block,
+ * 1 Wave32 per output row; decodes each 32-value weight slab once and reuses across M rows). */
+template <int T, bool OUT_F32>
+__global__ void __launch_bounds__(256)
+r3d_gg_gemv_all_kernel(const uint16_t* __restrict__ a, int64_t a_ld,
+                       const uint8_t* __restrict__ w_base, size_t rb,
+                       void* __restrict__ y, int64_t y_ld,
+                       int M, int N, int K) {
+    const int warp = (int)threadIdx.x >> 5;
+    const int lane = (int)threadIdx.x & 31;
+    const int n = (int)blockIdx.x * 8 + warp;
+    if (n >= N) return;
+
+    const uint8_t* wrow = w_base + (size_t)n * rb;
+    const int n_units = K >> 5;
+    float acc[3] = { 0.0f, 0.0f, 0.0f };
+
+    for (int u = lane; u < n_units; u += 32) {
+        float w[32];
+        rad_ggml_decode32<T>(wrow, u, w);
+        const int k0 = u << 5;
+        for (int m = 0; m < M; ++m) {
+            const uint16_t* ap = a + (int64_t)m * a_ld + k0;
+            float s = 0.0f;
+            #pragma unroll
+            for (int j = 0; j < 32; ++j) s += w[j] * r3d_gg_bf2f(ap[j]);
+            acc[m] += s;
+        }
+    }
+
+    for (int m = 0; m < M; ++m) {
+        float v = acc[m];
+        v += __shfl_xor(v, 16, 32);
+        v += __shfl_xor(v, 8, 32);
+        v += __shfl_xor(v, 4, 32);
+        v += __shfl_xor(v, 2, 32);
+        v += __shfl_xor(v, 1, 32);
+        if (lane == 0) r3d_gg_store<OUT_F32>(y, (int64_t)m * y_ld + n, v);
+    }
+}
+
 template <bool OUT_F32, bool MOE>
 int r3d_gg_dispatch(int ty, hipStream_t stream,
                     const uint16_t* a, void* scratch, int64_t scratch_bytes,
@@ -443,6 +484,37 @@ int r3d_gg_dispatch(int ty, hipStream_t stream,
             r3d_gg_q80_dpp_kernel<OUT_F32><<<grid, 256, 0, stream>>>(
                 a, a_ld, w_base, rb, y, y_ld, M, N, K);
             return RAD_OK;
+        }
+        if (M >= 1 && M <= 3) {
+            const dim3 grid((unsigned)((N + 7) / 8), 1u, 1u);
+#define R3D_GG_GEMV_CASE(ENUM) \
+    case ENUM: \
+        r3d_gg_gemv_all_kernel<ENUM, OUT_F32><<<grid, 256, 0, stream>>>( \
+            a, a_ld, w_base, rb, y, y_ld, M, N, K); \
+        return RAD_OK;
+            switch (ty) {
+                R3D_GG_GEMV_CASE(RAD_GG_Q4_0)
+                R3D_GG_GEMV_CASE(RAD_GG_Q4_1)
+                R3D_GG_GEMV_CASE(RAD_GG_Q5_0)
+                R3D_GG_GEMV_CASE(RAD_GG_Q5_1)
+                R3D_GG_GEMV_CASE(RAD_GG_IQ4_NL)
+                R3D_GG_GEMV_CASE(RAD_GG_Q2_K)
+                R3D_GG_GEMV_CASE(RAD_GG_Q3_K)
+                R3D_GG_GEMV_CASE(RAD_GG_Q4_K)
+                R3D_GG_GEMV_CASE(RAD_GG_Q5_K)
+                R3D_GG_GEMV_CASE(RAD_GG_Q6_K)
+                R3D_GG_GEMV_CASE(RAD_GG_IQ4_XS)
+                R3D_GG_GEMV_CASE(RAD_GG_IQ2_XXS)
+                R3D_GG_GEMV_CASE(RAD_GG_IQ2_XS)
+                R3D_GG_GEMV_CASE(RAD_GG_IQ2_S)
+                R3D_GG_GEMV_CASE(RAD_GG_IQ3_XXS)
+                R3D_GG_GEMV_CASE(RAD_GG_IQ3_S)
+                R3D_GG_GEMV_CASE(RAD_GG_IQ1_S)
+                R3D_GG_GEMV_CASE(RAD_GG_IQ1_M)
+                R3D_GG_GEMV_CASE(RAD_GG_F32)
+                default: return RAD_E_UNSUPPORTED;
+            }
+#undef R3D_GG_GEMV_CASE
         }
         if (M >= 4 && M <= 16) {
             const dim3 grid((unsigned)((N + 63) / 64), 1u, 1u);

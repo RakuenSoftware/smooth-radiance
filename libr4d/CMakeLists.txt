@@ -217,6 +217,8 @@ set(R4D_UNITS
   # The GEMMs over llama.cpp's native blocks (GGUF imports): gemm_nt_ggml, moe_gemm_ggml,
   # logits_gemm_ggml and embed_lookup_ggml.
   "r4d_ds41_ggml|"
+  "r4d_ggml_extra|"
+  "r4d_fp8_extra|"
   # gemm_nt_ggml / logits_gemm_ggml at decode heights over IQ2_XXS and Q8_0 blocks: the bf16 WMMA
   # with the weight as the B operand (called from r4d_ds41_ggml's gg_gemm).
   "r4d_ggml_wmma|"

@@ -282,6 +282,22 @@ int cdna_shape_gemm_nt_ggml         (const RadParam*, int, int, RadOpdDesc*);
 int cdna_shape_logits_gemm_ggml     (const RadParam*, int, int, RadOpdDesc*);
 int cdna_shape_moe_gemm_ggml        (const RadParam*, int, int, RadOpdDesc*);
 
+/* cdna_moe_q.hip */
+int cdna_rad_moe_gemm_fp8a8         (const RadArgs*, RadStream);
+int cdna_rad_moe_gemm_mxfp8a8       (const RadArgs*, RadStream);
+int cdna_rad_moe_gemm_mxfp4a8       (const RadArgs*, RadStream);
+int cdna_rad_moe_gemm_i8a8          (const RadArgs*, RadStream);
+
+/* cdna_collectives.hip */
+int  cdna_ar_init                   (const RadParam*, int, int, int, void**);
+int  cdna_ar_host_init              (const RadParam*, int, int, int, void**);
+void cdna_ar_fini                   (void*);
+int  cdna_rad_all_reduce_bf16       (const RadArgs*, RadStream);
+int  cdna_rad_all_gather_f32        (const RadArgs*, RadStream);
+int  cdna_rad_ar_rmsnorm            (const RadArgs*, RadStream);
+int  cdna_rad_ar_rmsnorm_quant_fp8  (const RadArgs*, RadStream);
+int  cdna_rad_ar_rmsnorm_had_quant_i8g(const RadArgs*, RadStream);
+
 #ifdef __cplusplus
 }
 #endif

@@ -703,6 +703,8 @@ int     r3dh_rad_dsa_token_select_nemo     (const RadArgs* a, RadStream s);
 int64_t r3dh_rad_dsa_token_select_nemo_scratch(const RadArgs* a);
 int     r3dh_rad_mqa_attn_sparse_h256      (const RadArgs* a, RadStream s);
 int64_t r3dh_rad_mqa_attn_sparse_h256_scratch(const RadArgs* a);
+int     r3dh_rad_mla_attn_sparse           (const RadArgs* a, RadStream s);
+int64_t r3dh_rad_mla_attn_sparse_scratch   (const RadArgs* a);
 int     r3dh_rad_router_sigmoid_gemm_topk_scatter_init(const RadParam*, int, int, int, void**);
 void    r3dh_rad_router_sigmoid_gemm_topk_scatter_fini(void* inst);
 int     r3dh_rad_router_sigmoid_gemm_topk_scatter(const RadArgs* a, RadStream s);

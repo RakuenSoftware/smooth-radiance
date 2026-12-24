@@ -342,7 +342,9 @@ __device__ __forceinline__ int find_seq(const int32_t* __restrict__ cu, int num_
 }
 
 /* ================================================================== main paged attention kernel */
-template <int HD, bool KV_I8, bool SPLIT, bool TREE, bool GHQ = false>
+enum KvFmt : int { KV_BF16 = 0, KV_I8 = 1, KV_FP8 = 2 };
+
+template <int HD, int KV_FMT, bool SPLIT, bool TREE, bool GHQ = false>
 __global__ __launch_bounds__(256) void attn_paged_kernel(const AttnArgs A) {
     constexpr int E = HD / kWave;
 
@@ -472,8 +474,8 @@ __global__ __launch_bounds__(256) void attn_paged_kernel(const AttnArgs A) {
     float qf[E];
     load_q_lane<HD>(A.q + (size_t)tok * (size_t)A.q_rs + (size_t)h * (size_t)A.q_hs, lane, qf);
 
-    const float kds = (!KV_I8 && A.kds) ? ldg_f32(A.kds + (size_t)seq * (size_t)A.kv_heads + (size_t)kh) : 1.0f;
-    const float vds = (!KV_I8 && A.vds) ? ldg_f32(A.vds + (size_t)seq * (size_t)A.kv_heads + (size_t)kh) : 1.0f;
+    const float kds = (KV_FMT != KV_I8 && A.kds) ? ldg_f32(A.kds + (size_t)seq * (size_t)A.kv_heads + (size_t)kh) : 1.0f;
+    const float vds = (KV_FMT != KV_I8 && A.vds) ? ldg_f32(A.vds + (size_t)seq * (size_t)A.kv_heads + (size_t)kh) : 1.0f;
     const int32_t* __restrict__ bt_row = A.bt + (size_t)seq * (size_t)A.bt_rs;
 
     float acc[E];
@@ -507,7 +509,7 @@ __global__ __launch_bounds__(256) void attn_paged_kernel(const AttnArgs A) {
                 float km, vm;
                 float vf[E];
 
-                if constexpr (KV_I8) {
+                if constexpr (KV_FMT == KV_I8) {
                     const int8_t* __restrict__ row = (const int8_t*)A.kv + slot_off;
                     /* Uniform 4-byte scale load: f16 K scale (lo16), f16 V scale (hi16). */
                     const uint32_t sc_pk = ldg_u32((const uint32_t*)(row + 2 * HD));
@@ -568,6 +570,58 @@ __global__ __launch_bounds__(256) void attn_paged_kernel(const AttnArgs A) {
                         vf[5] = (float)(int8_t)((v4b >> 8) & 0xffu);
                         vf[6] = (float)(int8_t)((v4b >> 16) & 0xffu);
                         vf[7] = (float)(int8_t)(v4b >> 24);
+                    }
+                } else if constexpr (KV_FMT == KV_FP8) {
+                    const uint8_t* __restrict__ row = (const uint8_t*)A.kv + slot_off;
+                    km = kds;
+                    vm = vds;
+
+                    if constexpr (HD == 64) {
+                        local_dot = qf[0] * e4m3_to_f32(row[lane]);
+                        vf[0] = e4m3_to_f32(row[64u + lane]);
+                    } else if constexpr (HD == 128) {
+                        const uint32_t d0 = lane * 2u;
+                        const uint16_t k2 = ldg_u16_at((const uint16_t*)(row + d0), 0);
+                        const uint16_t v2 = ldg_u16_at((const uint16_t*)(row + 128u + d0), 0);
+                        local_dot = qf[0] * e4m3_to_f32((uint8_t)(k2 & 0xffu)) +
+                                    qf[1] * e4m3_to_f32((uint8_t)(k2 >> 8));
+                        vf[0] = e4m3_to_f32((uint8_t)(v2 & 0xffu));
+                        vf[1] = e4m3_to_f32((uint8_t)(v2 >> 8));
+                    } else if constexpr (HD == 256) {
+                        const uint32_t d0 = lane * 4u;
+                        const uint32_t k4 = ldg_u32((const uint32_t*)(row + d0));
+                        const uint32_t v4 = ldg_u32((const uint32_t*)(row + 256u + d0));
+                        local_dot = (qf[0] * e4m3_to_f32((uint8_t)(k4 & 0xffu)) +
+                                     qf[1] * e4m3_to_f32((uint8_t)((k4 >> 8) & 0xffu))) +
+                                    (qf[2] * e4m3_to_f32((uint8_t)((k4 >> 16) & 0xffu)) +
+                                     qf[3] * e4m3_to_f32((uint8_t)(k4 >> 24)));
+                        vf[0] = e4m3_to_f32((uint8_t)(v4 & 0xffu));
+                        vf[1] = e4m3_to_f32((uint8_t)((v4 >> 8) & 0xffu));
+                        vf[2] = e4m3_to_f32((uint8_t)((v4 >> 16) & 0xffu));
+                        vf[3] = e4m3_to_f32((uint8_t)(v4 >> 24));
+                    } else {
+                        const uint32_t d0 = lane * 4u;
+                        const uint32_t k4a = ldg_u32((const uint32_t*)(row + d0));
+                        const uint32_t k4b = ldg_u32((const uint32_t*)(row + 256u + d0));
+                        const uint32_t v4a = ldg_u32((const uint32_t*)(row + 512u + d0));
+                        const uint32_t v4b = ldg_u32((const uint32_t*)(row + 768u + d0));
+                        const float s0 = (qf[0] * e4m3_to_f32((uint8_t)(k4a & 0xffu)) +
+                                          qf[1] * e4m3_to_f32((uint8_t)((k4a >> 8) & 0xffu))) +
+                                         (qf[2] * e4m3_to_f32((uint8_t)((k4a >> 16) & 0xffu)) +
+                                          qf[3] * e4m3_to_f32((uint8_t)(k4a >> 24)));
+                        const float s1 = (qf[4] * e4m3_to_f32((uint8_t)(k4b & 0xffu)) +
+                                          qf[5] * e4m3_to_f32((uint8_t)((k4b >> 8) & 0xffu))) +
+                                         (qf[6] * e4m3_to_f32((uint8_t)((k4b >> 16) & 0xffu)) +
+                                          qf[7] * e4m3_to_f32((uint8_t)(k4b >> 24)));
+                        local_dot = s0 + s1;
+                        vf[0] = e4m3_to_f32((uint8_t)(v4a & 0xffu));
+                        vf[1] = e4m3_to_f32((uint8_t)((v4a >> 8) & 0xffu));
+                        vf[2] = e4m3_to_f32((uint8_t)((v4a >> 16) & 0xffu));
+                        vf[3] = e4m3_to_f32((uint8_t)(v4a >> 24));
+                        vf[4] = e4m3_to_f32((uint8_t)(v4b & 0xffu));
+                        vf[5] = e4m3_to_f32((uint8_t)((v4b >> 8) & 0xffu));
+                        vf[6] = e4m3_to_f32((uint8_t)((v4b >> 16) & 0xffu));
+                        vf[7] = e4m3_to_f32((uint8_t)(v4b >> 24));
                     }
                 } else {
                     const uint16_t* __restrict__ row = (const uint16_t*)A.kv + slot_off;
@@ -932,7 +986,7 @@ static long long gq_row_pitch(const RadTensor* t, long long width) {
 
 enum AttnMode : int { ATTN_PLAIN = 0, ATTN_TREE = 1, ATTN_GHQ = 2, ATTN_Q8 = 3 };
 
-template <int HD, bool KV_I8, int MODE>
+template <int HD, int KV_FMT, int MODE>
 static int launch_attn_hd(const AttnArgs& A, hipStream_t stream) {
     constexpr bool TREE = (MODE == ATTN_TREE);
     constexpr bool GHQ  = (MODE == ATTN_GHQ);
@@ -940,7 +994,7 @@ static int launch_attn_hd(const AttnArgs& A, hipStream_t stream) {
     const dim3 grid((uint32_t)A.total_q, (uint32_t)(A.kv_heads * A.g_groups), (uint32_t)A.splits);
     const dim3 block((uint32_t)(A.waves_per_blk * kWave));
     if (A.splits > 1) {
-        hipLaunchKernelGGL((attn_paged_kernel<HD, KV_I8, true, TREE, false>), grid, block, 0, stream, A);
+        hipLaunchKernelGGL((attn_paged_kernel<HD, KV_FMT, true, TREE, false>), grid, block, 0, stream, A);
         if (hipGetLastError() != hipSuccess) return V20_NO(RAD_E_DEVICE);
         if constexpr (Q8) {
             const uint32_t q_dim = (uint32_t)A.q_heads * (uint32_t)HD;
@@ -968,7 +1022,7 @@ static int launch_attn_hd(const AttnArgs& A, hipStream_t stream) {
                                A.q8_align4, A.q8_align2);
         }
     } else {
-        hipLaunchKernelGGL((attn_paged_kernel<HD, KV_I8, false, TREE, GHQ>), grid, block, 0, stream, A);
+        hipLaunchKernelGGL((attn_paged_kernel<HD, KV_FMT, false, TREE, GHQ>), grid, block, 0, stream, A);
         if constexpr (Q8) {
             if (hipGetLastError() != hipSuccess) return V20_NO(RAD_E_DEVICE);
             const uint32_t q_dim = (uint32_t)A.q_heads * (uint32_t)HD;
@@ -1028,8 +1082,9 @@ static int attn_paged_dispatch(const RadArgs* a, RadStream stream) {
 
     if (!v20_is_bf16(q) || !v20_is_bf16(o)) return V20_NO(RAD_E_DTYPE);
     const bool is_i8   = v20_is_i8(kv);
+    const bool is_fp8  = (kv->dtype == RAD_F8E4M3);
     const bool is_bf16 = v20_is_bf16(kv);
-    if (!is_i8 && !is_bf16) return V20_NO(RAD_E_DTYPE);
+    if (!is_i8 && !is_fp8 && !is_bf16) return V20_NO(RAD_E_DTYPE);
     if (bt->dtype != RAD_I32 && bt->dtype != RAD_U32) return V20_NO(RAD_E_DTYPE);
     if (su->dtype != RAD_I32 && su->dtype != RAD_U32) return V20_NO(RAD_E_DTYPE);
     if (cu && cu->dtype != RAD_I32 && cu->dtype != RAD_U32) return V20_NO(RAD_E_DTYPE);
@@ -1060,6 +1115,16 @@ static int attn_paged_dispatch(const RadArgs* a, RadStream stream) {
         /* Every i8 row has 2*HD+4 bytes (multiple of 4); scales at +2*HD are read as one u32. */
         if (!v20_aligned(kv->data, 4) || (kv->stride[0] & 3) || (kv->stride[1] & 3) ||
             (kv->stride[2] & 3))
+            return V20_NO(RAD_E_ALIGN);
+    } else if (is_fp8) {
+        if (kv->shape[3] < 2 * head_dim) return V20_NO(RAD_E_SHAPE);
+        if (head_dim >= 256 &&
+            (!v20_aligned(kv->data, 4) || (kv->stride[0] & 3) || (kv->stride[1] & 3) ||
+             (kv->stride[2] & 3)))
+            return V20_NO(RAD_E_ALIGN);
+        if (head_dim == 128 &&
+            (!v20_aligned(kv->data, 2) || (kv->stride[0] & 1) || (kv->stride[1] & 1) ||
+             (kv->stride[2] & 1)))
             return V20_NO(RAD_E_ALIGN);
     } else {
         if (kv->shape[3] < 2 * head_dim) return V20_NO(RAD_E_SHAPE);
@@ -1201,23 +1266,31 @@ static int attn_paged_dispatch(const RadArgs* a, RadStream stream) {
     const hipStream_t hs = (hipStream_t)stream;
     if constexpr (GHQ) {
         if (is_i8) {
-            if (head_dim == 128) return launch_attn_hd<128, true,  ATTN_GHQ>(A, hs);
-            return launch_attn_hd<256, true,  ATTN_GHQ>(A, hs);
+            if (head_dim == 128) return launch_attn_hd<128, KV_I8,   ATTN_GHQ>(A, hs);
+            return launch_attn_hd<256, KV_I8,   ATTN_GHQ>(A, hs);
+        } else if (is_fp8) {
+            if (head_dim == 128) return launch_attn_hd<128, KV_FP8,  ATTN_GHQ>(A, hs);
+            return launch_attn_hd<256, KV_FP8,  ATTN_GHQ>(A, hs);
         } else {
-            if (head_dim == 128) return launch_attn_hd<128, false, ATTN_GHQ>(A, hs);
-            return launch_attn_hd<256, false, ATTN_GHQ>(A, hs);
+            if (head_dim == 128) return launch_attn_hd<128, KV_BF16, ATTN_GHQ>(A, hs);
+            return launch_attn_hd<256, KV_BF16, ATTN_GHQ>(A, hs);
         }
     } else {
         if (is_i8) {
-            if (head_dim == 64)  return launch_attn_hd<64,  true, MODE>(A, hs);
-            if (head_dim == 128) return launch_attn_hd<128, true, MODE>(A, hs);
-            if (head_dim == 256) return launch_attn_hd<256, true, MODE>(A, hs);
-            return launch_attn_hd<512, true, MODE>(A, hs);
+            if (head_dim == 64)  return launch_attn_hd<64,  KV_I8,   MODE>(A, hs);
+            if (head_dim == 128) return launch_attn_hd<128, KV_I8,   MODE>(A, hs);
+            if (head_dim == 256) return launch_attn_hd<256, KV_I8,   MODE>(A, hs);
+            return launch_attn_hd<512, KV_I8, MODE>(A, hs);
+        } else if (is_fp8) {
+            if (head_dim == 64)  return launch_attn_hd<64,  KV_FP8,  MODE>(A, hs);
+            if (head_dim == 128) return launch_attn_hd<128, KV_FP8,  MODE>(A, hs);
+            if (head_dim == 256) return launch_attn_hd<256, KV_FP8,  MODE>(A, hs);
+            return launch_attn_hd<512, KV_FP8, MODE>(A, hs);
         } else {
-            if (head_dim == 64)  return launch_attn_hd<64,  false, MODE>(A, hs);
-            if (head_dim == 128) return launch_attn_hd<128, false, MODE>(A, hs);
-            if (head_dim == 256) return launch_attn_hd<256, false, MODE>(A, hs);
-            return launch_attn_hd<512, false, MODE>(A, hs);
+            if (head_dim == 64)  return launch_attn_hd<64,  KV_BF16, MODE>(A, hs);
+            if (head_dim == 128) return launch_attn_hd<128, KV_BF16, MODE>(A, hs);
+            if (head_dim == 256) return launch_attn_hd<256, KV_BF16, MODE>(A, hs);
+            return launch_attn_hd<512, KV_BF16, MODE>(A, hs);
         }
     }
 }
