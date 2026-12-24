@@ -91,7 +91,8 @@ template <int FORM>
 int launch_attn_paged_splitkv(sycl::queue& q, const uint16_t* Q, const void* KV,
                               const int32_t* block_table, const int32_t* seq_used,
                               const float* k_descale, const float* v_descale,
-                              const int32_t* cu_seqlens, uint16_t* O,
+                              const int32_t* cu_seqlens, const void* sinks, uint32_t sink_dt,
+                              uint16_t* O,
                               int qrows, int qh, int kvh, int gqa, int hd, int bs,
                               int causal, int window, float scale, int n_seq, int q_len,
                               int64_t jcap, int64_t q_rs, int64_t q_hs, int64_t o_rs, int64_t o_hs,
@@ -278,11 +279,11 @@ int launch_attn_paged_splitkv(sycl::queue& q, const uint16_t* Q, const void* KV,
                 const int head = rh - r * qh;
                 const float* lses = part_lse + (int64_t)rh * num_splits;
 
-                float max_lse = -1e38f;
+                float max_lse = sinks ? ld_any(sinks, head, sink_dt) : -1e38f;
                 for (int s = 0; s < num_splits; ++s) {
                     if (lses[s] > max_lse) max_lse = lses[s];
                 }
-                float sum_e = 0.0f;
+                float sum_e = sinks ? sycl::exp(ld_any(sinks, head, sink_dt) - max_lse) : 0.0f;
                 float acc4[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
                 if (max_lse > -1e37f) {
                     for (int s = 0; s < num_splits; ++s) {
@@ -316,11 +317,12 @@ int launch_attn_paged_splitkv(sycl::queue& q, const uint16_t* Q, const void* KV,
                 const int r = rh / qh;
                 const int head = rh - r * qh;
                 const float* lses = part_lse + (int64_t)rh * num_splits;
-                float max_lse = -1e38f;
+                float max_lse = sinks ? ld_any(sinks, head, sink_dt) : -1e38f;
                 for (int s = 0; s < num_splits; ++s) {
                     if (lses[s] > max_lse) max_lse = lses[s];
                 }
-                float sum_e = 0.0f, acc = 0.0f;
+                float sum_e = sinks ? sycl::exp(ld_any(sinks, head, sink_dt) - max_lse) : 0.0f;
+                float acc = 0.0f;
                 if (max_lse > -1e37f) {
                     for (int s = 0; s < num_splits; ++s) {
                         const float lse = lses[s];
@@ -344,14 +346,15 @@ template <int FORM>
 int launch_attn_paged(sycl::queue& q, const uint16_t* Q, const void* KV,
                       const int32_t* block_table, const int32_t* seq_used,
                       const float* k_descale, const float* v_descale,
-                      const int32_t* cu_seqlens, uint16_t* O,
+                      const int32_t* cu_seqlens, const void* sinks, uint32_t sink_dt,
+                      uint16_t* O,
                       int qrows, int qh, int kvh, int gqa, int hd, int bs,
                       int causal, int window, float scale, int n_seq, int q_len, int64_t jcap,
                       int64_t q_rs, int64_t q_hs, int64_t o_rs, int64_t o_hs,
                       int64_t bt_rs, int64_t bt_cs, int64_t kv_bs, int64_t kv_hs, int64_t kv_ts) {
     /* Engage XMX FlashAttention-2 prefill on Arc / PVC / Xe2 / Xe3 hardware (BF16/I8/FP8, hd <= 512). */
     const auto& caps = dev_caps(q);
-    if (caps.has_xmx && !cu_seqlens && q_len >= 16 && (hd % 16 == 0) && hd <= 512) {
+    if (!sinks && caps.has_xmx && !cu_seqlens && q_len >= 16 && (hd % 16 == 0) && hd <= 512) {
         const int rc = xpu_launch_attn_paged_xmx(
             q, FORM, Q, KV, block_table, seq_used, k_descale, v_descale, O,
             qrows, qh, kvh, gqa, hd, bs, causal, window, scale, n_seq, q_len, jcap,
@@ -367,7 +370,7 @@ int launch_attn_paged(sycl::queue& q, const uint16_t* Q, const void* KV,
         if (splits > max_by_ctx) splits = max_by_ctx;
         if (splits >= 2) {
             const int rc = launch_attn_paged_splitkv<FORM>(
-                q, Q, KV, block_table, seq_used, k_descale, v_descale, cu_seqlens, O,
+                q, Q, KV, block_table, seq_used, k_descale, v_descale, cu_seqlens, sinks, sink_dt, O,
                 qrows, qh, kvh, gqa, hd, bs, causal, window, scale, n_seq, q_len, jcap,
                 q_rs, q_hs, o_rs, o_hs, bt_rs, bt_cs, kv_bs, kv_hs, kv_ts, splits);
             if (rc == RAD_OK) return RAD_OK;
@@ -427,8 +430,8 @@ int launch_attn_paged(sycl::queue& q, const uint16_t* Q, const void* KV,
             }
             const auto grp = it.get_group();
 
-            float m_val = -1e30f;
-            float l_val = 0.0f;
+            float m_val = sinks ? ld_any(sinks, head, sink_dt) : -1e30f;
+            float l_val = sinks ? 1.0f : 0.0f;
             const float kd = (FORM == XKV_FP8 && k_descale) ? k_descale[(int64_t)seq * kvh + kvh_i] : 1.0f;
             const float vd = (FORM == XKV_FP8 && v_descale) ? v_descale[(int64_t)seq * kvh + kvh_i] : 1.0f;
 
@@ -516,14 +519,18 @@ int launch_attn_paged(sycl::queue& q, const uint16_t* Q, const void* KV,
     }
 }
 
-int launch_attn_paged_common(const RadArgs* a, RadStream stream, int form) {
+int launch_attn_paged_common(const RadArgs* a, RadStream stream, int form, bool has_sinks) {
     auto* q = stream_queue(stream);
-    if (!q || !a || !a->t || a->n_t < 8) return RAD_E_INVAL;
+    if (!q || !a || !a->t || a->n_t < (has_sinks ? 9 : 8)) return RAD_E_INVAL;
     const RadTensor *Q = opt(a, 0), *KV = opt(a, 1), *BT = opt(a, 2),
                     *SU = opt(a, 3), *KDES = opt(a, 4), *VDES = opt(a, 5),
-                    *CUS = opt(a, 6), *O = opt(a, 7);
-    if (!Q || !KV || !BT || !SU || !O) return RAD_E_INVAL;
+                    *CUS = opt(a, 6);
+    const RadTensor *SINKS = has_sinks ? opt(a, 7) : nullptr;
+    const RadTensor *O     = has_sinks ? opt(a, 8) : opt(a, 7);
+    if (!Q || !KV || !BT || !SU || !O || (has_sinks && !SINKS)) return RAD_E_INVAL;
     if (Q->dtype != RAD_BF16 || O->dtype != RAD_BF16 || BT->dtype != RAD_I32 || SU->dtype != RAD_I32)
+        return RAD_E_DTYPE;
+    if (SINKS && SINKS->dtype != RAD_F32 && SINKS->dtype != RAD_BF16 && SINKS->dtype != RAD_F16)
         return RAD_E_DTYPE;
 
     const int64_t hd = geti_or(a, "head_dim", Q->rank >= 3 ? Q->shape[Q->rank - 1] : 0);
@@ -537,6 +544,7 @@ int launch_attn_paged_common(const RadArgs* a, RadStream stream, int form) {
     const int64_t kvh = KV->shape[1];
     const int64_t qh = gqa * kvh;
     if (kvh <= 0) return RAD_E_SHAPE;
+    if (SINKS && numel(SINKS) < qh) return RAD_E_SHAPE;
     if (form == XKV_I8 && KV->shape[3] != 2 * hd + 4) return RAD_E_SHAPE;
     if (form != XKV_I8 && KV->shape[3] < 2 * hd) return RAD_E_SHAPE;
 
@@ -555,11 +563,14 @@ int launch_attn_paged_common(const RadArgs* a, RadStream stream, int form) {
     const int64_t bt_cs = BT->rank >= 2 ? BT->stride[BT->rank - 1] : 1;
     const int64_t jcap = max_blocks * bs;
     const float scale = (float)getf_or(a, "scale", 1.0 / std::sqrt((double)hd));
+    const void* sp = SINKS ? SINKS->data : nullptr;
+    const uint32_t sdt = SINKS ? SINKS->dtype : RAD_F32;
 
     if (form == XKV_BF16)
         return launch_attn_paged<XKV_BF16>(*q, (const uint16_t*)Q->data, KV->data,
                                            (const int32_t*)BT->data, (const int32_t*)SU->data,
                                            nullptr, nullptr, CUS ? (const int32_t*)CUS->data : nullptr,
+                                           sp, sdt,
                                            (uint16_t*)O->data, (int)qrows, (int)qh, (int)kvh, (int)gqa,
                                            (int)hd, (int)bs, causal, window, scale, (int)n_seq,
                                            (int)q_len, jcap, q_rs, q_hs, o_rs, o_hs, bt_rs, bt_cs,
@@ -568,6 +579,7 @@ int launch_attn_paged_common(const RadArgs* a, RadStream stream, int form) {
         return launch_attn_paged<XKV_I8>(*q, (const uint16_t*)Q->data, KV->data,
                                          (const int32_t*)BT->data, (const int32_t*)SU->data,
                                          nullptr, nullptr, CUS ? (const int32_t*)CUS->data : nullptr,
+                                         sp, sdt,
                                          (uint16_t*)O->data, (int)qrows, (int)qh, (int)kvh, (int)gqa,
                                          (int)hd, (int)bs, causal, window, scale, (int)n_seq,
                                          (int)q_len, jcap, q_rs, q_hs, o_rs, o_hs, bt_rs, bt_cs,
@@ -577,6 +589,7 @@ int launch_attn_paged_common(const RadArgs* a, RadStream stream, int form) {
                                       KDES ? (const float*)KDES->data : nullptr,
                                       VDES ? (const float*)VDES->data : nullptr,
                                       CUS ? (const int32_t*)CUS->data : nullptr,
+                                      sp, sdt,
                                       (uint16_t*)O->data, (int)qrows, (int)qh, (int)kvh, (int)gqa,
                                       (int)hd, (int)bs, causal, window, scale, (int)n_seq,
                                       (int)q_len, jcap, q_rs, q_hs, o_rs, o_hs, bt_rs, bt_cs,
@@ -586,13 +599,22 @@ int launch_attn_paged_common(const RadArgs* a, RadStream stream, int form) {
 }  // namespace
 
 extern "C" int xpu_rad_attn_paged_bf16(const RadArgs* a, RadStream s) {
-    return launch_attn_paged_common(a, s, XKV_BF16);
+    return launch_attn_paged_common(a, s, XKV_BF16, false);
 }
 extern "C" int xpu_rad_attn_paged_i8(const RadArgs* a, RadStream s) {
-    return launch_attn_paged_common(a, s, XKV_I8);
+    return launch_attn_paged_common(a, s, XKV_I8, false);
 }
 extern "C" int xpu_rad_attn_paged_fp8(const RadArgs* a, RadStream s) {
-    return launch_attn_paged_common(a, s, XKV_FP8);
+    return launch_attn_paged_common(a, s, XKV_FP8, false);
+}
+extern "C" int xpu_rad_attn_paged_sink_bf16(const RadArgs* a, RadStream s) {
+    return launch_attn_paged_common(a, s, XKV_BF16, true);
+}
+extern "C" int xpu_rad_attn_paged_sink_i8(const RadArgs* a, RadStream s) {
+    return launch_attn_paged_common(a, s, XKV_I8, true);
+}
+extern "C" int xpu_rad_attn_paged_sink_fp8(const RadArgs* a, RadStream s) {
+    return launch_attn_paged_common(a, s, XKV_FP8, true);
 }
 
 extern "C" int xpu_rad_attn_dense_bf16(const RadArgs* a, RadStream stream) {

@@ -347,6 +347,62 @@ static const RadConstraint cXpuSampleVoc[]      = { C_GE("n_vocab", 1) };
 static const RadConstraint cXpuSampleCand[]     = { C_GE("n_cand", 1), C_LE("n_cand", 4096) };
 static const RadConstraint cXpuSampleLogprobs[] = { C_GE("n_vocab", 1), C_GE("k", 1), C_LE("k", 64) };
 
+static const RadConstraint cXpuGemmF32[] = {
+    C_IN("dtype", "bf16"), C_GE("M", 1), C_GE("N", 1), C_GE("K", 1),
+};
+static const RadConstraint cXpuLoraShrink[] = {
+    C_IN("dtype", "bf16 f16 f32 i8 fp8_e4m3"), C_GE("M", 1), C_GE("K", 1), C_GE("R", 1), C_GE("S", 1),
+};
+static const RadConstraint cXpuLoraExpand[] = {
+    C_IN("dtype", "bf16 f16 f32"), C_GE("M", 1), C_GE("N", 1), C_GE("R", 1), C_GE("S", 1),
+};
+static const RadConstraint cXpuPleGate[] = {
+    C_IN("dtype", "bf16 f16 f32"), C_GE("n", 1), C_GE("hc", 1),
+};
+static const RadConstraint cXpuKvLenTrim[] = {
+    C_GE("trim", 0), C_GE("max_seqs", 1),
+};
+static const RadConstraint cXpuExpertScale[] = {
+    C_IN("dtype", "bf16"), C_GE("n_expert", 1), C_GE("top_k", 1),
+};
+static const RadConstraint cXpuJoinAddScale[] = {
+    C_IN("dtype", "bf16"), C_GE("n", 1),
+};
+static const RadConstraint cXpuRouterSigmoid[] = {
+    C_IN("dtype", "bf16 f16 f32"), C_GE("M", 1), C_GE("n_expert", 1), C_LE("n_expert", 512),
+    C_GE("top_k", 1), C_LE("top_k", 32),
+};
+static const RadConstraint cXpuRouterSigmoidGrp[] = {
+    C_IN("dtype", "bf16 f16 f32"), C_GE("M", 1), C_GE("n_expert", 1), C_LE("n_expert", 512),
+    C_GE("top_k", 1), C_LE("top_k", 32), C_GE("n_group", 1), C_GE("topk_group", 1),
+};
+static const RadConstraint cXpuMoeBiasAdd[] = {
+    C_IN("dtype", "bf16 f16 f32"), C_GE("N", 1), C_GE("n_expert", 1),
+};
+static const RadConstraint cXpuGdnConvPrep[] = {
+    C_GE("head_k", 1), C_GE("head_v", 1), C_GE("chunk", 1), C_GE("conv_width", 1), C_LE("conv_width", 17),
+};
+static const RadConstraint cXpuGdnConvRec[] = {
+    C_EQ("head_k", 128), C_EQ("head_v", 128), C_GE("conv_width", 1), C_LE("conv_width", 17),
+    C_IN("state_form", "per_candidate anchor"),
+};
+static const RadConstraint cXpuAllReduce[] = {
+    C_GE("world_size", 2), C_LE("world_size", 8), C_IN("dtype", "bf16 f16 f32"), C_GE("numel", 1),
+};
+static const RadConstraint cXpuAllGather[] = {
+    C_GE("world_size", 2), C_LE("world_size", 8), C_IN("dtype", "bf16 f16 f32 i32 u32"), C_GE("numel", 1),
+};
+static const RadConstraint cXpuArNorm[] = {
+    C_GE("world_size", 2), C_LE("world_size", 8), C_IN("dtype", "bf16"), C_GE("n", 1),
+};
+static const RadConstraint cXpuArNormFp8[] = {
+    C_GE("world_size", 2), C_LE("world_size", 8), C_IN("dtype", "bf16"), C_GE("n", 1), C_GE("group", 1),
+};
+static const RadConstraint cXpuArNormHadI8[] = {
+    C_GE("world_size", 2), C_LE("world_size", 8), C_IN("dtype", "bf16"),
+    C_DIV("n", 128), C_GE("n", 128), C_DIV("group", 128), C_GE("group", 128), C_LE("group", 256),
+};
+
 /* ================================================================== kernel table */
 
 static const RadKernelInfo kKernels[] = {
@@ -367,6 +423,22 @@ static const RadKernelInfo kKernels[] = {
                    "Intel XPU LM-head BF16->FP32 logits GEMM",
                    "any n_embd, n_vocab >= 1", "bf16 a, w -> f32 logits",
                    XPU_PRIO, cXpuLogitsBf16, xpu_rad_logits_gemm),
+    ROW_DEV_NOTUNE("xpu_gemm_nt_f32", "gemm_nt_f32", "gemm",
+                   "Intel XPU BF16 x F32/BF16 -> F32 GEMM",
+                   "any M, N, K >= 1", "bf16 a, f32/bf16 b -> f32 y",
+                   XPU_PRIO, cXpuGemmF32, xpu_rad_gemm_nt_f32),
+    ROW_DEV_NOTUNE("xpu_lora_shrink", "lora_shrink", "lora",
+                   "Intel XPU SYCL LoRA shrink projection",
+                   "any M, K, R, S >= 1", "a, slot, lora_a -> f32 t",
+                   XPU_PRIO, cXpuLoraShrink, xpu_rad_lora_shrink),
+    ROW_DEV_NOTUNE("xpu_lora_expand", "lora_expand", "lora",
+                   "Intel XPU SYCL LoRA expand residual add",
+                   "any M, N, R, S >= 1; preserves base rows", "f32 t, slot, lora_b, scale -> y",
+                   XPU_PRIO, cXpuLoraExpand, xpu_rad_lora_expand),
+    ROW_DEV_NOTUNE("xpu_lora_expand_mm", "lora_expand_mm", "lora",
+                   "Intel XPU SYCL LoRA expand multi-matrix residual add",
+                   "any M, N, R, S >= 1; preserves base rows", "f32 t, slot, lora_b, scale -> y",
+                   XPU_PRIO, cXpuLoraExpand, xpu_rad_lora_expand_mm),
 
     /* --- Quantized GEMM --- */
     ROW_DEV_NOTUNE("xpu_gemm_nt_q_i8", "gemm_nt_q", "gemm_q",
@@ -417,6 +489,18 @@ static const RadKernelInfo kKernels[] = {
                    "Intel XPU SYCL paged attention with pitched Q (FP8 E4M3 KV)",
                    "head_dim <= 512, any GQA/window/block_size", "bf16 pitched Q, fp8_e4m3 KV -> bf16 O",
                    XPU_PRIO, cXpuAttnPagedFp8, xpu_rad_attn_paged_fp8),
+    ROW_DEV_NOTUNE("xpu_attn_paged_sink_bf16", "attn_paged_sink", "attn",
+                   "Intel XPU SYCL paged attention with learned sinks (BF16 KV)",
+                   "head_dim <= 512, any GQA/window/block_size", "bf16 Q/KV, sinks -> bf16 O",
+                   XPU_PRIO, cXpuAttnPagedBf16, xpu_rad_attn_paged_sink_bf16),
+    ROW_DEV_NOTUNE("xpu_attn_paged_sink_i8", "attn_paged_sink", "attn",
+                   "Intel XPU SYCL paged attention with learned sinks (INT8 KV)",
+                   "head_dim <= 512, any GQA/window/block_size", "bf16 Q, i8 KV, sinks -> bf16 O",
+                   XPU_PRIO, cXpuAttnPagedI8, xpu_rad_attn_paged_sink_i8),
+    ROW_DEV_NOTUNE("xpu_attn_paged_sink_fp8", "attn_paged_sink", "attn",
+                   "Intel XPU SYCL paged attention with learned sinks (FP8 E4M3 KV)",
+                   "head_dim <= 512, any GQA/window/block_size", "bf16 Q, fp8_e4m3 KV, sinks -> bf16 O",
+                   XPU_PRIO, cXpuAttnPagedFp8, xpu_rad_attn_paged_sink_fp8),
     ROW_DEV_NOTUNE("xpu_attn_dense_bf16", "attn_dense", "attn",
                    "Intel XPU SYCL dense attention (BF16)",
                    "head_dim <= 512, causal/non-causal", "bf16 Q/K/V -> bf16 O",
@@ -517,6 +601,45 @@ static const RadKernelInfo kKernels[] = {
                    "Intel XPU SYCL fused Q/K/V RMSNorm + RoPE + FP8 E4M3 paged KV scatter",
                    "head_dim <= 512, block_size >= 1", "bf16 q/k/v -> fp8_e4m3 paged KV",
                    XPU_PRIO, cXpuQkvNormRopeKvFp8, xpu_rad_qkv_norm_rope_kv_store),
+    ROW_DEV_NOTUNE("xpu_logit_softcap", "logit_softcap", "elem",
+                   "Intel XPU SYCL final-logit softcap", "cap > 0", "bf16/f16/f32",
+                   XPU_PRIO, cXpuElemAny, xpu_rad_logit_softcap),
+    ROW_DEV_NOTUNE("xpu_rmsnorm_p", "rmsnorm_p", "norm",
+                   "Intel XPU SYCL weightless RMSNorm", "any n >= 1", "bf16/f16/f32",
+                   XPU_PRIO, cXpuElemAny, xpu_rad_rmsnorm_p),
+    ROW_DEV_NOTUNE("xpu_fill", "fill", "elem",
+                   "Intel XPU SYCL constant fill", "any n >= 1", "bf16/f16/f32",
+                   XPU_PRIO, cXpuElemAny, xpu_rad_fill),
+    ROW_DEV_NOTUNE("xpu_clamp", "clamp", "elem",
+                   "Intel XPU SYCL scalar-bound clamp", "any n >= 1", "bf16/f16/f32",
+                   XPU_PRIO, cXpuElemAny, xpu_rad_clamp),
+    ROW_DEV_NOTUNE("xpu_pool_rows", "pool_rows", "elem",
+                   "Intel XPU SYCL k-row mean pooler + multiplier", "any n, k >= 1", "bf16/f16/f32",
+                   XPU_PRIO, cXpuElemAny, xpu_rad_pool_rows),
+    ROW_DEV_NOTUNE("xpu_table_add", "table_add", "elem",
+                   "Intel XPU SYCL broadcast table add", "any n, L >= 1", "bf16/f16/f32",
+                   XPU_PRIO, cXpuElemAny, xpu_rad_table_add),
+    ROW_DEV_NOTUNE("xpu_kv_len_trim", "kv_len_trim", "misc",
+                   "Intel XPU SYCL per-sequence KV length trim", "trim >= 0", "i32 -> i32",
+                   XPU_PRIO, cXpuKvLenTrim, xpu_rad_kv_len_trim),
+    ROW_DEV_NOTUNE("xpu_expert_scale", "expert_scale", "moe",
+                   "Intel XPU SYCL per-expert routing weight scale", "any n_expert, top_k", "i32, bf16 -> bf16",
+                   XPU_PRIO, cXpuExpertScale, xpu_rad_expert_scale),
+    ROW_DEV_NOTUNE("xpu_ple_gate", "ple_gate", "norm",
+                   "Intel XPU SYCL PLE grouped-norm gate", "any n, hc >= 1", "bf16/f16/f32",
+                   XPU_PRIO, cXpuPleGate, xpu_rad_ple_gate),
+    ROW_DEV_NOTUNE("xpu_join_add_scale", "join_add_scale", "norm",
+                   "Intel XPU SYCL Gemma 4 feed-forward join + scale", "any n >= 1", "bf16",
+                   XPU_PRIO, cXpuJoinAddScale, xpu_rad_join_add_scale),
+    ROW_DEV_NOTUNE("xpu_swiglu_oss", "swiglu_oss", "elem",
+                   "Intel XPU SYCL GPT-OSS clamped SwiGLU", "limit > 0, alpha > 0", "bf16/f16/f32",
+                   XPU_PRIO, cXpuElemAny, xpu_rad_swiglu_oss),
+    ROW_DEV_NOTUNE("xpu_swiglu_clamped", "swiglu_clamped", "elem",
+                   "Intel XPU SYCL clamped SwiGLU", "limit > 0", "bf16/f16/f32",
+                   XPU_PRIO, cXpuElemAny, xpu_rad_swiglu_clamped),
+    ROW_DEV_NOTUNE("xpu_relu2_clamped", "relu2_clamped", "elem",
+                   "Intel XPU SYCL clamped ReLU^2", "limit > 0", "bf16/f16/f32",
+                   XPU_PRIO, cXpuElemAny, xpu_rad_relu2_clamped),
 
     /* --- Quantizers --- */
     ROW_DEV_NOTUNE("xpu_quant_act_fp8", "quant_act_fp8", "quant",
@@ -572,11 +695,23 @@ static const RadKernelInfo kKernels[] = {
     ROW_DEV_NOTUNE("xpu_router_gemm_topk_scatter", "router_gemm_topk_scatter", "moe",
                    "Intel XPU SYCL router GEMM + top-k + parallel expert scatter", "n_expert <= 512, top_k <= 32", "a, w -> logits, ids, w, sorted, off, cnt",
                    XPU_PRIO, cXpuRouterGemmTopkScatter, xpu_rad_router_gemm_topk_scatter),
+    ROW_DEV_NOTUNE("xpu_router_sigmoid_topk", "router_sigmoid_topk", "moe",
+                   "Intel XPU SYCL sigmoid correction-bias top-k router", "n_expert <= 512, top_k <= 32", "logits, bias -> ids, w",
+                   XPU_PRIO, cXpuRouterSigmoid, xpu_rad_router_sigmoid_topk),
+    ROW_DEV_NOTUNE("xpu_router_sigmoid_group_topk", "router_sigmoid_group_topk", "moe",
+                   "Intel XPU SYCL group-limited sigmoid top-k router", "n_expert <= 512, top_k <= 32", "logits, bias -> ids, w",
+                   XPU_PRIO, cXpuRouterSigmoidGrp, xpu_rad_router_sigmoid_group_topk),
+    ROW_DEV_NOTUNE("xpu_moe_bias_add", "moe_bias_add", "moe",
+                   "Intel XPU SYCL per-expert bias add on sorted MoE rows", "any N, n_expert >= 1", "bf16/f16/f32",
+                   XPU_PRIO, cXpuMoeBiasAdd, xpu_rad_moe_bias_add),
     ROW_DEV_NOTUNE("xpu_row_topk", "row_topk", "select",
                    "Intel XPU SYCL exact per-row descending top-R (2x32-bit)", "R <= 64", "bf16/f16/f32 -> i32, f32/bf16",
                    XPU_PRIO, cXpuRowTopk, xpu_rad_row_topk),
 
     /* --- GDN --- */
+    ROW_DEV_NOTUNE("xpu_gdn_conv_prep", "gdn_conv_prep", "gdn",
+                   "Intel XPU SYCL GDN prefill conv1d + L2 norm + chunk gate cumsum", "conv_width <= 17", "bf16/f32",
+                   XPU_PRIO, cXpuGdnConvPrep, xpu_rad_gdn_conv_prep),
     ROW_DEV_NOTUNE("xpu_gdn_conv_update", "gdn_conv_update", "gdn",
                    "Intel XPU SYCL GDN rolling-window causal depthwise conv1d + SiLU", "conv_width <= 17", "bf16/f32",
                    XPU_PRIO, cXpuGdnConvUpdate, xpu_rad_gdn_conv_update),
@@ -595,6 +730,9 @@ static const RadKernelInfo kKernels[] = {
     ROW_DEV_NOTUNE("xpu_gdn_recurrent_update_anchor", "gdn_recurrent_update", "gdn",
                    "Intel XPU SYCL GDN recurrent update (anchor replay)", "head_k=128, head_v=128", "bf16/f32/f16",
                    XPU_PRIO, cXpuGdnRecAnchor, xpu_rad_gdn_recurrent_update),
+    ROW_DEV_NOTUNE("xpu_gdn_conv_recurrent_update", "gdn_conv_recurrent_update", "gdn",
+                   "Intel XPU SYCL fused GDN conv1d + recurrent update", "head_k=128, head_v=128, conv_width <= 17", "bf16/f32/f16",
+                   XPU_PRIO, cXpuGdnConvRec, xpu_rad_gdn_conv_recurrent_update),
 
     /* --- GGML Native-Block GGUF Kernels (all 19 formats) --- */
     ROW_DEV_NOTUNE("xpu_gemm_nt_ggml_qk256", "gemm_nt_ggml", "gemm",
@@ -644,6 +782,9 @@ static const RadKernelInfo kKernels[] = {
     ROW_DEV_NOTUNE("xpu_sample_logprobs", "sample_logprobs", "sample",
                    "Intel XPU SYCL row max, exp-sum, and top-k logprobs", "k in [1, 64]", "f32 -> f32 [M, 2+2k]",
                    XPU_PRIO, cXpuSampleLogprobs, xpu_rad_sample_logprobs),
+    ROW_DEV_NOTUNE("xpu_sample_logit_bias", "sample_logit_bias", "sample",
+                   "Intel XPU SYCL per-row single-token additive logit bias", "n_vocab >= 1", "f32/bf16/f16, i32, f32",
+                   XPU_PRIO, cXpuSampleVoc, xpu_rad_sample_logit_bias),
     ROW_DEV_NOTUNE("xpu_sample_topk", "sample_topk", "sample",
                    "Intel XPU SYCL descending tie-broken top-k", "n_vocab >= 1", "f32 -> i32, f32",
                    XPU_PRIO, cXpuSampleVoc, xpu_rad_sample_topk),
@@ -662,6 +803,23 @@ static const RadKernelInfo kKernels[] = {
     ROW_DEV_NOTUNE("xpu_sample_pick", "sample_pick", "sample",
                    "Intel XPU SYCL splitmix64 inverse-CDF draw", "n_cand <= 4096", "i32, f32 -> i32",
                    XPU_PRIO, cXpuSampleCand, xpu_rad_sample_pick),
+
+    /* --- Multi-GPU Collectives --- */
+    ROW_DEV_NOTUNE("xpu_all_reduce", "all_reduce", "comm",
+                   "Intel XPU SYCL multi-GPU exact all-reduce (USM P2P / coherent host)", "world_size 2..8", "bf16/f16/f32",
+                   XPU_PRIO, cXpuAllReduce, xpu_rad_all_reduce),
+    ROW_DEV_NOTUNE("xpu_all_gather", "all_gather", "comm",
+                   "Intel XPU SYCL multi-GPU all-gather (flat & row-interleaved)", "world_size 2..8", "bf16/f16/f32/i32/u32",
+                   XPU_PRIO, cXpuAllGather, xpu_rad_all_gather),
+    ROW_DEV_NOTUNE("xpu_ar_rmsnorm", "ar_rmsnorm", "comm",
+                   "Intel XPU SYCL fused all-reduce + optional residual + RMSNorm", "world_size 2..8", "bf16",
+                   XPU_PRIO, cXpuArNorm, xpu_rad_ar_rmsnorm),
+    ROW_DEV_NOTUNE("xpu_ar_rmsnorm_quant_fp8", "ar_rmsnorm_quant_fp8", "comm",
+                   "Intel XPU SYCL fused all-reduce + RMSNorm + FP8 E4M3 quantizer", "world_size 2..8", "bf16 -> fp8, f32",
+                   XPU_PRIO, cXpuArNormFp8, xpu_rad_ar_rmsnorm_quant_fp8),
+    ROW_DEV_NOTUNE("xpu_ar_rmsnorm_had_quant_i8g", "ar_rmsnorm_had_quant_i8g", "comm",
+                   "Intel XPU SYCL fused all-reduce + RMSNorm + FWHT-128 + INT8 quantizer", "world_size 2..8, n%128==0", "bf16 -> i8, f32",
+                   XPU_PRIO, cXpuArNormHadI8, xpu_rad_ar_rmsnorm_had_quant_i8g),
 };
 
 /* ================================================================== ABI-52 exports */
@@ -701,5 +859,10 @@ extern "C" int rad_plugin_open(void) {
 }
 
 extern "C" void rad_plugin_close(void) {}
-extern "C" int rad_kernel_collective(int) { return 0; }
+extern "C" int rad_kernel_collective(int i) {
+    return (i >= 0 && i < (int)NELEM(kKernels) && kKernels[i].family &&
+            std::strcmp(kKernels[i].family, "comm") == 0)
+               ? 1
+               : 0;
+}
 extern "C" int rad_kernel_concurrent(int) { return 1; }

@@ -33,7 +33,8 @@ set(_xpu_sycl_srcs
   xpu_quant_moe_gdn.cpp
   xpu_ggml.cpp
   xpu_sample.cpp
-  xpu_xmx.cpp)
+  xpu_xmx.cpp
+  xpu_collectives.cpp)
 
 set(_xpu_libs "")
 if(RAD_XPU_MKL_FOUND)

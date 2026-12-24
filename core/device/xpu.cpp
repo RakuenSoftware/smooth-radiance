@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -54,7 +55,9 @@ struct XpuEvent {
     std::mutex  mu;
     sycl::event ev;
     bool        recorded = false;
+    bool        profiled = false;
     unsigned    flags = 0;
+    std::chrono::steady_clock::time_point host_ts{};
 };
 
 struct XpuAllocRec {
@@ -515,16 +518,39 @@ void* x_host_ptr(void* p) {
 
 void* x_device_ptr(void* p) { return p; }
 
+bool xpu_profiling_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("RADIANCE_XPU_PROFILE");
+        return (e && e[0] == '1' && e[1] == '\0');
+    }();
+    return on;
+}
+
+std::mutex                              g_xpu_stream_mu;
+std::unordered_map<int, sycl::queue*>   g_xpu_primary_q;
+
+sycl::queue* xpu_primary_queue(int dev) {
+    std::lock_guard<std::mutex> lk(g_xpu_stream_mu);
+    auto it = g_xpu_primary_q.find(dev);
+    return it != g_xpu_primary_q.end() ? it->second : nullptr;
+}
+
 int x_stream_create(RadStream* out, int high_priority) {
     if (!out) return RAD_E_INVAL;
     XpuState& st = xpu_state();
     const int dev = cur_dev();
     sycl::queue* q = nullptr;
     (void)high_priority;
+    const bool prof = xpu_profiling_enabled();
     try {
-        q = new sycl::queue(*st.ctx, st.devs[(size_t)dev],
-                            sycl::property_list{ sycl::property::queue::in_order{},
-                                                 sycl::property::queue::enable_profiling{} });
+        if (prof) {
+            q = new sycl::queue(*st.ctx, st.devs[(size_t)dev],
+                                sycl::property_list{ sycl::property::queue::in_order{},
+                                                     sycl::property::queue::enable_profiling{} });
+        } else {
+            q = new sycl::queue(*st.ctx, st.devs[(size_t)dev],
+                                sycl::property_list{ sycl::property::queue::in_order{} });
+        }
     } catch (...) {
         try {
             q = new sycl::queue(*st.ctx, st.devs[(size_t)dev],
@@ -534,6 +560,10 @@ int x_stream_create(RadStream* out, int high_priority) {
             return RAD_E_DEVICE;
         }
     }
+    if (!high_priority) {
+        std::lock_guard<std::mutex> lk(g_xpu_stream_mu);
+        if (!g_xpu_primary_q[dev]) g_xpu_primary_q[dev] = q;
+    }
     *out = reinterpret_cast<RadStream>(q);
     return RAD_OK;
 }
@@ -541,6 +571,13 @@ int x_stream_create(RadStream* out, int high_priority) {
 void x_stream_destroy(RadStream s) {
     if (!s) return;
     auto* q = reinterpret_cast<sycl::queue*>(s);
+    {
+        std::lock_guard<std::mutex> lk(g_xpu_stream_mu);
+        for (auto it = g_xpu_primary_q.begin(); it != g_xpu_primary_q.end(); ) {
+            if (it->second == q) it = g_xpu_primary_q.erase(it);
+            else ++it;
+        }
+    }
     try { q->wait(); } catch (...) {}
     delete q;
 }
@@ -648,9 +685,12 @@ int x_event_record(RadEvent e, RadStream s) {
          * ext_oneapi_submit_barrier(), which can yield a UR internal event on an empty queue
          * that aborts urEventWait and lacks profiling timestamps. */
         sycl::event ne = q->single_task([]() {});
+        const bool has_prof = q->has_property<sycl::property::queue::enable_profiling>();
         std::lock_guard<std::mutex> lk(ev->mu);
         ev->ev = std::move(ne);
         ev->recorded = true;
+        ev->profiled = has_prof;
+        ev->host_ts = std::chrono::steady_clock::now();
         return RAD_OK;
     } catch (const std::exception& ex) {
         device_set_error("xpu_event_record: %s", ex.what());
@@ -724,13 +764,15 @@ int x_event_elapsed_ms(RadEvent a, RadEvent b, float* out) {
     auto* ea = reinterpret_cast<XpuEvent*>(a);
     auto* eb = reinterpret_cast<XpuEvent*>(b);
     sycl::event sa, sb;
+    bool pa = false, pb = false;
+    std::chrono::steady_clock::time_point hta{}, htb{};
     {
         std::lock_guard<std::mutex> lk(ea->mu);
         if (!ea->recorded) {
             device_set_error("xpu_event_elapsed_ms: start event has not been recorded");
             return RAD_E_STATE;
         }
-        sa = ea->ev;
+        sa = ea->ev; pa = ea->profiled; hta = ea->host_ts;
     }
     {
         std::lock_guard<std::mutex> lk(eb->mu);
@@ -738,17 +780,19 @@ int x_event_elapsed_ms(RadEvent a, RadEvent b, float* out) {
             device_set_error("xpu_event_elapsed_ms: end event has not been recorded");
             return RAD_E_STATE;
         }
-        sb = eb->ev;
+        sb = eb->ev; pb = eb->profiled; htb = eb->host_ts;
     }
-    try {
-        const uint64_t ta = sa.get_profiling_info<sycl::info::event_profiling::command_end>();
-        const uint64_t tb = sb.get_profiling_info<sycl::info::event_profiling::command_end>();
-        *out = tb >= ta ? (float)((double)(tb - ta) * 1e-6) : 0.0f;
-        return RAD_OK;
-    } catch (...) {
-        *out = 0.0f;
-        return RAD_OK;
+    if (pa && pb) {
+        try {
+            const uint64_t ta = sa.get_profiling_info<sycl::info::event_profiling::command_end>();
+            const uint64_t tb = sb.get_profiling_info<sycl::info::event_profiling::command_end>();
+            *out = tb >= ta ? (float)((double)(tb - ta) * 1e-6) : 0.0f;
+            return RAD_OK;
+        } catch (...) {}
     }
+    const double ms = std::chrono::duration<double, std::milli>(htb - hta).count();
+    *out = ms > 0.0 ? (float)ms : 0.0f;
+    return RAD_OK;
 }
 
 void x_host_wrote(void) {
@@ -1206,6 +1250,208 @@ int x_vmem_commit_units(void* addr, int64_t bytes, int64_t unit) {
 }
 #endif
 
+/* ------------------------------------------------------------------ recorded passes (SYCL command_graph) */
+#if defined(SYCL_EXT_ONEAPI_GRAPH)
+namespace sycl_exp = sycl::ext::oneapi::experimental;
+
+struct XpuTapeSeg {
+    std::unique_ptr<sycl_exp::command_graph<sycl_exp::graph_state::executable>> exec;
+    sycl::queue* stream  = nullptr;
+    int          n_nodes = 0;
+};
+
+struct XpuTape {
+    std::vector<XpuTapeSeg> segs;
+};
+
+struct XpuTapeRec {
+    sycl::queue*                                                                stream = nullptr;
+    std::unique_ptr<sycl_exp::command_graph<sycl_exp::graph_state::modifiable>> cur;
+    bool                                                                        capturing = false;
+    bool                                                                        failed = false;
+    int                                                                         pause_depth = 0;
+    std::vector<XpuTapeSeg>                                                     segs;
+};
+
+thread_local XpuTapeRec*  t_xpu_rec = nullptr;
+thread_local sycl::queue* t_xpu_tape_stream = nullptr;
+
+bool xpu_graphs_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("RADIANCE_XPU_GRAPH");
+        return !(e && e[0] == '0' && e[1] == '\0');
+    }();
+    return on;
+}
+
+void x_tape_set_stream(RadStream s) {
+    t_xpu_tape_stream = reinterpret_cast<sycl::queue*>(s);
+}
+
+bool xpu_tape_close_seg(XpuTapeRec* rec, bool launch_live) {
+    if (!rec || !rec->capturing || !rec->cur) return true;
+    rec->capturing = false;
+    try {
+        rec->cur->end_recording(*rec->stream);
+        auto exec = std::make_unique<sycl_exp::command_graph<sycl_exp::graph_state::executable>>(
+            rec->cur->finalize());
+        rec->cur.reset();
+        if (launch_live) {
+            rec->stream->ext_oneapi_graph(*exec);
+        }
+        rec->segs.push_back(XpuTapeSeg{ std::move(exec), rec->stream, 1 });
+        return true;
+    } catch (const std::exception& e) {
+        rec->cur.reset();
+        rec->failed = true;
+        device_set_error("xpu_tape_close_seg: %s", e.what());
+        return false;
+    } catch (...) {
+        rec->cur.reset();
+        rec->failed = true;
+        return false;
+    }
+}
+
+int x_tape_begin(void) {
+    if (!xpu_graphs_enabled()) return RAD_E_UNSUPPORTED;
+    if (t_xpu_rec) return RAD_E_STATE;
+    const int dev = cur_dev();
+    sycl::queue* q = t_xpu_tape_stream ? t_xpu_tape_stream : xpu_primary_queue(dev);
+    if (!q) return RAD_E_UNSUPPORTED;
+    try {
+        if (!q->get_device().has(sycl::aspect::ext_oneapi_graph)) return RAD_E_UNSUPPORTED;
+        auto* rec = new (std::nothrow) XpuTapeRec{};
+        if (!rec) return RAD_E_NOMEM;
+        rec->stream = q;
+        rec->cur = std::make_unique<sycl_exp::command_graph<sycl_exp::graph_state::modifiable>>(
+            q->get_context(), q->get_device());
+        rec->cur->begin_recording(*q);
+        rec->capturing = true;
+        t_xpu_rec = rec;
+        return RAD_OK;
+    } catch (const std::exception& e) {
+        device_set_error("xpu_tape_begin: %s", e.what());
+        return RAD_E_UNSUPPORTED;
+    } catch (...) {
+        return RAD_E_UNSUPPORTED;
+    }
+}
+
+int x_tape_mark(void) {
+    if (!t_xpu_rec) return 0;
+    return (int)t_xpu_rec->segs.size() + (t_xpu_rec->capturing ? 1 : 0);
+}
+
+void x_tape_pause(int on) {
+    XpuTapeRec* rec = t_xpu_rec;
+    if (!rec) return;
+    if (on) {
+        if (++rec->pause_depth == 1 && rec->capturing) {
+            (void)xpu_tape_close_seg(rec, /*launch_live=*/true);
+        }
+    } else if (rec->pause_depth > 0) {
+        if (--rec->pause_depth == 0 && !rec->failed && !rec->capturing) {
+            try {
+                rec->cur = std::make_unique<sycl_exp::command_graph<sycl_exp::graph_state::modifiable>>(
+                    rec->stream->get_context(), rec->stream->get_device());
+                rec->cur->begin_recording(*rec->stream);
+                rec->capturing = true;
+            } catch (...) {
+                rec->cur.reset();
+                rec->failed = true;
+            }
+        }
+    }
+}
+
+RadTape x_tape_end(int keep) {
+    XpuTapeRec* rec = t_xpu_rec;
+    t_xpu_rec = nullptr;
+    if (!rec) return nullptr;
+    if (rec->capturing) {
+        (void)xpu_tape_close_seg(rec, /*launch_live=*/keep != 0 && !rec->failed);
+    }
+    bool has_real = false;
+    for (const auto& s : rec->segs) {
+        if (s.exec) { has_real = true; break; }
+    }
+    if (!keep || rec->failed || !has_real) {
+        delete rec;
+        return nullptr;
+    }
+    auto* tape = new (std::nothrow) XpuTape{};
+    if (!tape) {
+        delete rec;
+        return nullptr;
+    }
+    tape->segs = std::move(rec->segs);
+    delete rec;
+    return reinterpret_cast<RadTape>(tape);
+}
+
+int x_tape_len(RadTape t) {
+    return t ? (int)reinterpret_cast<XpuTape*>(t)->segs.size() : 0;
+}
+
+int x_tape_play(RadTape t, int from, int to) {
+    if (!t) return RAD_E_INVAL;
+    auto* tape = reinterpret_cast<XpuTape*>(t);
+    if (from < 0 || to < from || to > (int)tape->segs.size()) return RAD_E_INVAL;
+    try {
+        for (int i = from; i < to; ++i) {
+            const XpuTapeSeg& seg = tape->segs[(size_t)i];
+            if (!seg.exec) continue;
+            seg.stream->ext_oneapi_graph(*seg.exec);
+        }
+        return RAD_OK;
+    } catch (const std::exception& e) {
+        device_set_error("xpu_tape_play: %s", e.what());
+        return RAD_E_DEVICE;
+    } catch (...) {
+        return RAD_E_DEVICE;
+    }
+}
+
+int x_tape_diff(RadTape a, RadTape b, char* why, int cap) {
+    auto* ta = reinterpret_cast<XpuTape*>(a);
+    auto* tb = reinterpret_cast<XpuTape*>(b);
+    if (!ta || !tb) {
+        if (why && cap > 0) std::snprintf(why, (size_t)cap, "null tape");
+        return 0;
+    }
+    if (ta->segs.size() != tb->segs.size()) {
+        if (why && cap > 0)
+            std::snprintf(why, (size_t)cap, "%zu SYCL graph segment(s) vs %zu",
+                          ta->segs.size(), tb->segs.size());
+        return (int)std::min(ta->segs.size(), tb->segs.size());
+    }
+    for (size_t i = 0; i < ta->segs.size(); ++i) {
+        if (ta->segs[i].stream != tb->segs[i].stream ||
+            ta->segs[i].n_nodes != tb->segs[i].n_nodes) {
+            if (why && cap > 0)
+                std::snprintf(why, (size_t)cap, "segment %zu: %d nodes vs %d",
+                              i, ta->segs[i].n_nodes, tb->segs[i].n_nodes);
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+void x_tape_destroy(RadTape t) {
+    delete reinterpret_cast<XpuTape*>(t);
+}
+
+int x_tape_record(RadTape t, int i, int* kind, uint32_t* queue) {
+    if (!t || !kind || !queue) return RAD_E_INVAL;
+    auto* tape = reinterpret_cast<XpuTape*>(t);
+    if (i < 0 || i >= (int)tape->segs.size()) return RAD_E_INVAL;
+    *kind = 0;
+    *queue = (uint32_t)(uintptr_t)tape->segs[(size_t)i].stream;
+    return RAD_OK;
+}
+#endif /* SYCL_EXT_ONEAPI_GRAPH */
+
 const DeviceBackend g_xpu = {
     "xpu",
     x_count, x_set, x_props, x_enable_peer,
@@ -1217,8 +1463,13 @@ const DeviceBackend g_xpu = {
     x_memcpy_async, x_memcpy_2d_async, x_memset_async, x_memcpy_ranges_async,
     x_memcpy_list_async,
     x_link_hold, x_link_gate,
-    /* Recorded passes (tapes): null. */
+#if defined(SYCL_EXT_ONEAPI_GRAPH)
+    /* Recorded passes (tapes) via sycl_ext_oneapi_graph. */
+    x_tape_begin, x_tape_mark, x_tape_pause, x_tape_end, x_tape_len,
+    x_tape_play, x_tape_diff, x_tape_destroy, x_tape_record, nullptr,
+#else
     nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+#endif
 #if RAD_XPU_HAVE_L0_HEADERS
     /* Elastic VMem (Level Zero VMM, adapted from vllm-xpu-kernels). */
     x_vmem_granularity, x_vmem_reserve, x_vmem_release, x_vmem_commit, x_vmem_decommit,
@@ -1254,7 +1505,11 @@ const DeviceBackend g_xpu = {
     x_memcpy_list_event,
     nullptr,
     nullptr,
+#if defined(SYCL_EXT_ONEAPI_GRAPH)
+    x_tape_set_stream,
+#else
     nullptr,
+#endif
 };
 
 }  // namespace

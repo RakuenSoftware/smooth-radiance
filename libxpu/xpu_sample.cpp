@@ -806,3 +806,40 @@ extern "C" int xpu_rad_sample_logprobs(const RadArgs* a, RadStream stream) {
         return RAD_E_DEVICE;
     }
 }
+
+/* ================================================================== sample_logit_bias */
+extern "C" int xpu_rad_sample_logit_bias(const RadArgs* a, RadStream stream) {
+    auto* q = stream_queue(stream);
+    const RadTensor *L = opt(a, 0), *COLS = opt(a, 1), *BOOSTS = opt(a, 2);
+    if (!q || !L || !COLS || !BOOSTS) return RAD_E_INVAL;
+    if ((L->dtype != RAD_F32 && L->dtype != RAD_BF16 && L->dtype != RAD_F16) ||
+        COLS->dtype != RAD_I32 || BOOSTS->dtype != RAD_F32)
+        return RAD_E_DTYPE;
+    const int64_t V = geti_or(a, "n_vocab", L->shape[L->rank - 1]);
+    if (V <= 0) return RAD_E_SHAPE;
+    int64_t M = 0;
+    const int64_t l_ld = rows_pitch(L, V, &M);
+    if (l_ld < 0 || M <= 0 || numel(COLS) < M || numel(BOOSTS) < M) return RAD_E_STRIDE;
+
+    void* lp = L->data;
+    const uint32_t ldt = L->dtype;
+    const auto* cp = reinterpret_cast<const int32_t*>(COLS->data);
+    const auto* bp = reinterpret_cast<const float*>(BOOSTS->data);
+    constexpr size_t kWg = 64;
+    const size_t global = (size_t)((M + (int64_t)kWg - 1) / (int64_t)kWg) * kWg;
+    try {
+        sycl_submit_1d(*q, global, kWg, [=](sycl::nd_item<1> it) {
+            const int64_t m = (int64_t)it.get_global_linear_id();
+            if (m >= M) return;
+            const int32_t c = cp[m];
+            const float b = bp[m];
+            if (c < 0 || (int64_t)c >= V || !sycl::isfinite(b) || !(b > 0.0f)) return;
+            const int64_t idx = m * l_ld + (int64_t)c;
+            const float v = ld_any(lp, idx, ldt);
+            if (sycl::isfinite(v)) st_any(lp, idx, v + b, ldt);
+        });
+        return RAD_OK;
+    } catch (...) {
+        return RAD_E_DEVICE;
+    }
+}
