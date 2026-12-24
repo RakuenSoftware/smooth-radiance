@@ -16,15 +16,15 @@ constexpr int kMergeThreads = 256;
 constexpr int kMergeBlocks  = 16;
 
 inline uint32_t xpu_sys_load_u32(const uint32_t* p) {
-    return sycl::atomic_ref<uint32_t, sycl::memory_order::acquire, sycl::memory_scope::system,
+    return sycl::atomic_ref<uint32_t, sycl::memory_order::acq_rel, sycl::memory_scope::system,
                             sycl::access::address_space::global_space>(*const_cast<uint32_t*>(p))
-        .load();
+        .load(sycl::memory_order::acquire);
 }
 
 inline void xpu_sys_store_u32(uint32_t* p, uint32_t v) {
-    sycl::atomic_ref<uint32_t, sycl::memory_order::release, sycl::memory_scope::system,
+    sycl::atomic_ref<uint32_t, sycl::memory_order::acq_rel, sycl::memory_scope::system,
                      sycl::access::address_space::global_space>(*p)
-        .store(v);
+        .store(v, sycl::memory_order::release);
 }
 
 inline uint64_t xpu_sys_load_u64(const uint64_t* p) {
@@ -34,21 +34,21 @@ inline uint64_t xpu_sys_load_u64(const uint64_t* p) {
 }
 
 inline void xpu_sys_store_u64(uint64_t* p, uint64_t v) {
-    sycl::atomic_ref<uint64_t, sycl::memory_order::release, sycl::memory_scope::system,
+    sycl::atomic_ref<uint64_t, sycl::memory_order::acq_rel, sycl::memory_scope::system,
                      sycl::access::address_space::global_space>(*p)
-        .store(v);
+        .store(v, sycl::memory_order::release);
 }
 
 inline uint32_t xpu_dev_load_u32(const uint32_t* p) {
-    return sycl::atomic_ref<uint32_t, sycl::memory_order::acquire, sycl::memory_scope::device,
+    return sycl::atomic_ref<uint32_t, sycl::memory_order::acq_rel, sycl::memory_scope::device,
                             sycl::access::address_space::global_space>(*const_cast<uint32_t*>(p))
-        .load();
+        .load(sycl::memory_order::acquire);
 }
 
 inline void xpu_dev_store_u32(uint32_t* p, uint32_t v) {
-    sycl::atomic_ref<uint32_t, sycl::memory_order::release, sycl::memory_scope::device,
+    sycl::atomic_ref<uint32_t, sycl::memory_order::acq_rel, sycl::memory_scope::device,
                      sycl::access::address_space::global_space>(*p)
-        .store(v);
+        .store(v, sycl::memory_order::release);
 }
 
 inline bool ct_in_pool(uint64_t p, const rad::CtPools& pl) {

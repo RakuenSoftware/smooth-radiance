@@ -210,10 +210,10 @@ RAD_CT_HD inline bool ct_ctl_try_claim_box(CtCtl* ctl, const uint32_t* done) {
     if (sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::device,
                          sycl::access::address_space::global_space>(ctl->in_flight).load() != 0u) {
         const uint32_t cur = ctl->ctr;
-        const uint32_t d = sycl::atomic_ref<uint32_t, sycl::memory_order::acquire,
+        const uint32_t d = sycl::atomic_ref<uint32_t, sycl::memory_order::acq_rel,
                                             sycl::memory_scope::system,
                                             sycl::access::address_space::global_space>(
-                               *const_cast<uint32_t*>(done)).load();
+                               *const_cast<uint32_t*>(done)).load(sycl::memory_order::acquire);
         if (d != cur) return false;
         sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::device,
                          sycl::access::address_space::global_space>(ctl->in_flight).store(0u);
