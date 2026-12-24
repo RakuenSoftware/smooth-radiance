@@ -200,6 +200,84 @@ int cdna_gg_resolve(const RadArgs* a, const RadTensor& w, int64_t K, int* ty_out
     return RAD_OK;
 }
 
+/* Wave64 decode / small-batch GEMV for M <= 16 (4 output rows/block, 1 Wave64 per output row;
+ * decodes each 32-value weight slab once and reuses across up to 8 activation rows per pass). */
+template <int T, bool OUT_F32, bool MOE>
+__global__ void __launch_bounds__(256)
+cdna_gg_gemv_kernel(const uint16_t* __restrict__ a, int64_t a_ld, int64_t a_rows,
+                    const uint8_t* __restrict__ w_base, const uint8_t* const* __restrict__ wtab,
+                    size_t rb, size_t w_es,
+                    const int32_t* __restrict__ sorted_tok,
+                    const int32_t* __restrict__ expert_off,
+                    int top_k, int sorted_a,
+                    void* __restrict__ y, int64_t y_ld,
+                    int M, int N, int K) {
+    const int warp = (int)threadIdx.x >> 6;  /* 0..3 */
+    const int lane = (int)threadIdx.x & 63;
+    const int n = (int)blockIdx.x * 4 + warp;
+    if (n >= N) return;
+
+    int row_start = 0, row_end = M;
+    const uint8_t* cur_w = w_base;
+    if constexpr (MOE) {
+        const int e = (int)blockIdx.y;
+        row_start = expert_off[e];
+        row_end   = expert_off[e + 1];
+        if (row_start >= row_end) return;
+        cur_w = cdna_gg_expert_ptr(w_base, wtab, e, w_es);
+    }
+
+    const uint8_t* wrow = cur_w + (size_t)n * rb;
+    const int n_units = K >> 5;
+
+    for (int m0 = row_start; m0 < row_end; m0 += 8) {
+        const int cnt = (row_end - m0 < 8) ? (row_end - m0) : 8;
+        int64_t arow[8];
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            if (r < cnt) {
+                if constexpr (MOE) {
+                    const int s = m0 + r;
+                    const int32_t flat = sorted_tok[s];
+                    int64_t ar = -1;
+                    if (flat >= 0) {
+                        ar = sorted_a ? (int64_t)s : (int64_t)(flat / top_k);
+                        if (ar < 0 || ar >= a_rows) ar = -1;
+                    }
+                    arow[r] = ar;
+                } else {
+                    arow[r] = (int64_t)(m0 + r);
+                }
+            } else {
+                arow[r] = -1;
+            }
+        }
+
+        float acc[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+        for (int u = lane; u < n_units; u += 64) {
+            float w[32];
+            rad_ggml_decode32<T>(wrow, u, w);
+            const int k0 = u << 5;
+            for (int r = 0; r < cnt; ++r) {
+                if (arow[r] < 0) continue;
+                const uint16_t* ap = a + arow[r] * a_ld + k0;
+                float s = 0.0f;
+                #pragma unroll
+                for (int j = 0; j < 32; ++j) s += w[j] * cdna_gg_bf2f(ap[j]);
+                acc[r] += s;
+            }
+        }
+
+        for (int r = 0; r < cnt; ++r) {
+            const float sum = wave_sum(acc[r]);
+            if (lane == 0) {
+                cdna_gg_store<OUT_F32>(y, (int64_t)(m0 + r) * y_ld + n,
+                                       arow[r] >= 0 ? sum : 0.0f);
+            }
+        }
+    }
+}
+
 template <bool OUT_F32, bool MOE>
 int cdna_gg_dispatch(int ty, hipStream_t stream,
                      const uint16_t* a, int64_t a_ld, int64_t a_rows,
@@ -209,6 +287,39 @@ int cdna_gg_dispatch(int ty, hipStream_t stream,
                      int top_k, int sorted_a,
                      void* y, int64_t y_ld,
                      int M, int N, int K, int n_expert) {
+    if (M <= 16) {
+        const dim3 grid((unsigned)((N + 3) / 4), MOE ? (unsigned)n_expert : 1u, 1u);
+#define CDNA_GG_GEMV_CASE(ENUM) \
+    case ENUM: \
+        cdna_gg_gemv_kernel<ENUM, OUT_F32, MOE><<<grid, 256, 0, stream>>>( \
+            a, a_ld, a_rows, w_base, wtab, rb, w_es, sorted_tok, expert_off, top_k, sorted_a, \
+            y, y_ld, M, N, K); \
+        return RAD_OK;
+        switch (ty) {
+            CDNA_GG_GEMV_CASE(RAD_GG_Q4_0)
+            CDNA_GG_GEMV_CASE(RAD_GG_Q4_1)
+            CDNA_GG_GEMV_CASE(RAD_GG_Q5_0)
+            CDNA_GG_GEMV_CASE(RAD_GG_Q5_1)
+            CDNA_GG_GEMV_CASE(RAD_GG_Q8_0)
+            CDNA_GG_GEMV_CASE(RAD_GG_IQ4_NL)
+            CDNA_GG_GEMV_CASE(RAD_GG_Q2_K)
+            CDNA_GG_GEMV_CASE(RAD_GG_Q3_K)
+            CDNA_GG_GEMV_CASE(RAD_GG_Q4_K)
+            CDNA_GG_GEMV_CASE(RAD_GG_Q5_K)
+            CDNA_GG_GEMV_CASE(RAD_GG_Q6_K)
+            CDNA_GG_GEMV_CASE(RAD_GG_IQ4_XS)
+            CDNA_GG_GEMV_CASE(RAD_GG_IQ2_XXS)
+            CDNA_GG_GEMV_CASE(RAD_GG_IQ2_XS)
+            CDNA_GG_GEMV_CASE(RAD_GG_IQ2_S)
+            CDNA_GG_GEMV_CASE(RAD_GG_IQ3_XXS)
+            CDNA_GG_GEMV_CASE(RAD_GG_IQ3_S)
+            CDNA_GG_GEMV_CASE(RAD_GG_IQ1_S)
+            CDNA_GG_GEMV_CASE(RAD_GG_IQ1_M)
+            CDNA_GG_GEMV_CASE(RAD_GG_F32)
+            default: return RAD_E_UNSUPPORTED;
+        }
+#undef CDNA_GG_GEMV_CASE
+    }
     const dim3 grid((unsigned)((N + 63) / 64),
                     MOE ? (unsigned)n_expert : (unsigned)((M + 63) / 64), 1u);
 #define CDNA_GG_CASE(ENUM) \

@@ -26,9 +26,6 @@ endif()
 # listing both a chip and the family gets both, and the engine prefers the chip's object
 # (docs/PLUGIN.md §10).
 rad_plugin_gpu_targets(R3D_GPU_TARGETS "^gfx11")
-if("gfx11-generic" IN_LIST R3D_GPU_TARGETS)
-  list(FILTER R3D_GPU_TARGETS EXCLUDE REGEX "^gfx115[0-9]$")
-endif()
 if(NOT R3D_GPU_TARGETS)
   message(STATUS
     "libr3d: RDNA3 (gfx11xx) only, and this build targets ${RAD_GPU_TARGETS} -- not built")

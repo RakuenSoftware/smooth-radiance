@@ -5198,4 +5198,121 @@ extern "C" int64_t r3dh_rad_mla_attn_sparse_scratch(const RadArgs* a) {
     return (int64_t)cap * heads * mla_sparse_splits(heads) * kMlaPart * 4;
 }
 
-extern "C" int r3dh_rad_mla_attn_sparse(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
+extern "C" int r3dh_rad_mla_attn_sparse(const RadArgs* a, RadStream s) {
+    const RadTensor* q     = r3dh_opt(a, 0);
+    const RadTensor* qr    = r3dh_opt(a, 1);
+    const RadTensor* kv    = r3dh_opt(a, 2);
+    const RadTensor* slots = r3dh_opt(a, 3);
+    const RadTensor* len   = r3dh_opt(a, 4);
+    const RadTensor* sinks = r3dh_opt(a, 5);
+    const RadTensor* out   = r3dh_opt(a, 6);
+    if (!q || !kv || !slots || !len || !out) return R3DH_NO(RAD_E_INVAL);
+
+    const long M_t   = q->rank >= 2 ? (long)q->shape[0] : 0;
+    const long M_p   = (long)r3dh_geti_or(a, "M", M_t);
+    const long M     = std::min(M_t, M_p);
+    const long heads = (long)r3dh_geti_or(a, "heads", 0);
+    const long L     = (long)r3dh_geti_or(a, "latent_dim", 0);
+    const long R     = (long)r3dh_geti_or(a, "rope_dim", 0);
+    const long bs    = (long)r3dh_geti_or(a, "block_size", 0);
+    const float scale = (float)r3dh_getf(a, "scale", 0.0);
+    const char* kvd   = r3dh_gets(a, "kv_dtype");
+
+    const bool i8_kv = kvd && !std::strcmp(kvd, "i8");
+    if (kvd && *kvd && !i8_kv && std::strcmp(kvd, "bf16"))
+        return R3DH_NO(RAD_E_UNSUPPORTED);
+    if (R > 0 && !qr) return R3DH_NO(RAD_E_INVAL);
+    if (!is_bf16(q) || !(i8_kv ? is_i8(kv) : is_bf16(kv)) ||
+        !is_bf16(out) || (R > 0 && !is_bf16(qr)) || !is_i32(slots) || !is_i32(len) ||
+        (sinks && !is_f32(sinks) && !is_bf16(sinks)))
+        return R3DH_NO(RAD_E_DTYPE);
+
+    if (M_t < 1 || M_p < 1 || M < 1 || M > 65535 || heads < 1 || heads > 64 || L != kMlaD ||
+        (R != 0 && R != kMlaRD) || bs < 1 || bs > 256)
+        return R3DH_NO(RAD_E_SHAPE);
+    if (!std::isfinite(scale) || scale <= 0.0f) return R3DH_NO(RAD_E_INVAL);
+
+    long q_r = 0, q_h = 0, qr_r = 0, qr_h = 0, o_r = 0, o_h = 0;
+    if (!parse_head_mat_bf16(q, M, heads, L, &q_r, &q_h)) return R3DH_NO(RAD_E_SHAPE);
+    if (R > 0 && !parse_head_mat_bf16(qr, M, heads, R, &qr_r, &qr_h)) return R3DH_NO(RAD_E_SHAPE);
+    if (!parse_head_mat_bf16(out, M, heads, L, &o_r, &o_h)) return R3DH_NO(RAD_E_SHAPE);
+
+    const long row_elems = L + R + (i8_kv ? 4 : 0);
+    if (kv->rank != 4 || kv->shape[0] < 1 || kv->shape[1] != 1 || kv->shape[2] != bs ||
+        kv->shape[3] < row_elems || kv->stride[3] != 1 || kv->stride[2] < row_elems ||
+        kv->stride[0] < bs * kv->stride[2])
+        return R3DH_NO(RAD_E_SHAPE);
+    if (slots->rank != 2 || slots->shape[0] < M || slots->shape[1] < 1 ||
+        slots->stride[1] < 1 || slots->stride[0] < slots->shape[1] * slots->stride[1])
+        return R3DH_NO(RAD_E_SHAPE);
+    if (len->rank != 1 || len->shape[0] < M || len->stride[0] < 1) return R3DH_NO(RAD_E_SHAPE);
+    if (sinks && (sinks->rank != 1 || sinks->shape[0] < heads || sinks->stride[0] < 1))
+        return R3DH_NO(RAD_E_SHAPE);
+
+    const long sc_slots = (a && a->scratch) ? (long)(a->scratch_bytes / (kMlaPart * 4)) : 0;
+    int splits = mla_sparse_splits(heads);
+    if (M * heads * splits > sc_slots) splits = (int)std::max(1l, sc_slots / (M * heads));
+
+    MlaSparseMeta m{};
+    m.q         = (const uint16_t*)q->data;
+    m.q_rope    = (R > 0) ? (const uint16_t*)qr->data : nullptr;
+    m.kv        = kv->data;
+    m.slots     = (const int32_t*)slots->data;
+    m.len       = (const int32_t*)len->data;
+    m.sinks     = sinks ? sinks->data : nullptr;
+    m.scratch   = splits > 1 ? a->scratch : nullptr;
+    m.out       = (uint16_t*)out->data;
+    m.rows      = (int)M;
+    m.heads     = (int)heads;
+    m.bs        = (int)bs;
+    m.max_sel   = (int)slots->shape[1];
+    m.splits    = splits;
+    m.max_slots = (long)kv->shape[0] * bs;
+    m.q_r       = q_r;
+    m.q_h       = q_h;
+    m.qr_r      = qr_r;
+    m.qr_h      = qr_h;
+    m.o_r       = o_r;
+    m.o_h       = o_h;
+    m.kv_p      = (long)kv->stride[0];
+    m.kv_t      = (long)kv->stride[2];
+    m.sl_r      = (long)slots->stride[0];
+    m.sl_c      = (long)slots->stride[1];
+    m.ln_s      = (long)len->stride[0];
+    m.sk_s      = sinks ? (long)sinks->stride[0] : 0l;
+    m.scale     = scale;
+
+    const bool has_rope  = R > 0;
+    const bool has_sink  = sinks != nullptr;
+    const bool sink_bf16 = sinks && is_bf16(sinks);
+
+    const unsigned hg  = (unsigned)((heads + 3) / 4);
+    const unsigned agx = r3dh_cliff_rows((uint32_t)M, hg * (unsigned)splits, 4u);
+    const unsigned mgx = r3dh_cliff_rows((uint32_t)M, hg, 4u);
+    const dim3 agrid(agx, hg, (unsigned)splits);
+    const dim3 mgrid(mgx, hg);
+
+    auto launch = [&](auto kv_t, auto rp, auto hs, auto sb) -> int {
+        using K = decltype(kv_t);
+        constexpr bool HR = decltype(rp)::value;
+        constexpr bool HS = decltype(hs)::value;
+        constexpr bool SB = decltype(sb)::value;
+        const int rc = R3DH_EMIT(s, (attend_mla_sparse<K, HR, HS, SB>), agrid, dim3(128), 0, m);
+        if (rc != RAD_OK || splits <= 1) return rc;
+        return R3DH_EMIT(s, (merge_mla_sparse<HS, SB>), mgrid, dim3(128), 0, m);
+    };
+
+    auto dispatch = [&](auto kv_t) -> int {
+        if (has_rope) {
+            if (!has_sink) return launch(kv_t, std::true_type{}, std::false_type{}, std::false_type{});
+            if (sink_bf16) return launch(kv_t, std::true_type{}, std::true_type{}, std::true_type{});
+            return launch(kv_t, std::true_type{}, std::true_type{}, std::false_type{});
+        } else {
+            if (!has_sink) return launch(kv_t, std::false_type{}, std::false_type{}, std::false_type{});
+            if (sink_bf16) return launch(kv_t, std::false_type{}, std::true_type{}, std::true_type{});
+            return launch(kv_t, std::false_type{}, std::true_type{}, std::false_type{});
+        }
+    };
+    if (i8_kv) return dispatch(int8_t{});
+    return dispatch(uint16_t{});
+}

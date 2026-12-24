@@ -1704,15 +1704,27 @@ static const RadConstraint cHaloGemmNt[] = {
 static const RadConstraint cHaloGemmNt64[] = {
     C_LE("M", 65536), C_DIV("K", 16), C_IN("dtype", "bf16"),
 };
+static const RadConstraint cMlaAttnSparseI8[] = {
+    C_GE("M", 1), C_LE("M", 65535), C_EQ("latent_dim", 512),
+    C_GE("heads", 1), C_LE("heads", 64), C_IN("rope_dim", "0 64"),
+    C_GE("block_size", 1), C_LE("block_size", 256),
+    C_IN("dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
+static const RadConstraint cMlaAttnSparse[] = {
+    C_GE("M", 1), C_LE("M", 65535), C_EQ("latent_dim", 512),
+    C_GE("heads", 1), C_LE("heads", 64), C_IN("rope_dim", "0 64"),
+    C_GE("block_size", 1), C_LE("block_size", 256),
+    C_IN("dtype", "bf16"),
+};
 #ifdef R3D_HAVE_GGML
 #define R3D_GG_T256 "q2_K q3_K q4_K q5_K q6_K iq4_xs iq2_xxs iq2_xs iq2_s iq3_xxs iq3_s iq1_s iq1_m"
 #define R3D_GG_T32  "q4_0 q4_1 q5_0 q5_1 q8_0 iq4_nl"
 static const RadConstraint cR3dGgWmma256[] = {
-    C_GE("M", 4), C_GE("N", 1), C_GE("K", 256), C_DIV("K", 256),
+    C_GE("M", 1), C_GE("N", 1), C_GE("K", 256), C_DIV("K", 256),
     C_IN("type", R3D_GG_T256), C_IN("dtype", "bf16"),
 };
 static const RadConstraint cR3dGgWmma32[] = {
-    C_GE("M", 4), C_GE("N", 1), C_GE("K", 32), C_DIV("K", 32),
+    C_GE("M", 1), C_GE("N", 1), C_GE("K", 32), C_DIV("K", 32),
     C_IN("type", R3D_GG_T32), C_IN("dtype", "bf16"),
 };
 static const RadConstraint cR3dGgQ80Dpp[] = {
@@ -1720,11 +1732,11 @@ static const RadConstraint cR3dGgQ80Dpp[] = {
     C_IN("type", "q8_0"), C_IN("dtype", "bf16"),
 };
 static const RadConstraint cR3dGgLogitsWmma256[] = {
-    C_GE("M", 4), C_GE("n_vocab", 1), C_GE("n_embd", 256), C_DIV("n_embd", 256),
+    C_GE("M", 1), C_GE("n_vocab", 1), C_GE("n_embd", 256), C_DIV("n_embd", 256),
     C_IN("type", R3D_GG_T256), C_IN("dtype", "bf16"),
 };
 static const RadConstraint cR3dGgLogitsWmma32[] = {
-    C_GE("M", 4), C_GE("n_vocab", 1), C_GE("n_embd", 32), C_DIV("n_embd", 32),
+    C_GE("M", 1), C_GE("n_vocab", 1), C_GE("n_embd", 32), C_DIV("n_embd", 32),
     C_IN("type", R3D_GG_T32), C_IN("dtype", "bf16"),
 };
 static const RadConstraint cR3dGgLogitsQ80Dpp[] = {
@@ -1732,12 +1744,12 @@ static const RadConstraint cR3dGgLogitsQ80Dpp[] = {
     C_IN("type", "q8_0"), C_IN("dtype", "bf16"),
 };
 static const RadConstraint cR3dGgMoeWmma256[] = {
-    C_GE("M", 17), C_GE("N", 1), C_GE("K", 256), C_DIV("K", 256),
+    C_GE("M", 1), C_GE("N", 1), C_GE("K", 256), C_DIV("K", 256),
     C_GE("n_expert", 1), C_LE("n_expert", 4096), C_GE("top_k", 1), C_IN("a_order", "token sorted"),
     C_IN("type", R3D_GG_T256), C_IN("dtype", "bf16"),
 };
 static const RadConstraint cR3dGgMoeWmma32[] = {
-    C_GE("M", 17), C_GE("N", 1), C_GE("K", 32), C_DIV("K", 32),
+    C_GE("M", 1), C_GE("N", 1), C_GE("K", 32), C_DIV("K", 32),
     C_GE("n_expert", 1), C_LE("n_expert", 4096), C_GE("top_k", 1), C_IN("a_order", "token sorted"),
     C_IN("type", R3D_GG_T32), C_IN("dtype", "bf16"),
 };
@@ -4032,6 +4044,16 @@ ROW_DEV_NOTUNE("mqa_attn_sparse_h256_fp8ds", "mqa_attn_sparse", "attn",
     "head_dim=256, kv_dtype=fp8_ds, heads 1..64, block_size>=1",
     "bf16 q & out, u8 cache, i32 slots & length; f32 online softmax",
     R3D_PRIO_ONLY, cMqaSparseFp8ds, r3dh_rad_mqa_attn_sparse_h256, r3dh_rad_mqa_attn_sparse_h256_scratch),
+ROW_DEV_NOTUNE("mla_attn_sparse_i8", "mla_attn_sparse", "attn",
+    "sparse causal absorbed MLA attention over int8 KV",
+    "heads 1..64, latent_dim=512, rope_dim in {0,64}, block_size 1..256, kv_dtype=i8",
+    "bf16 q & out, i8 kv + 2xf16 half scales, optional f32/bf16 sinks, fp32 online softmax",
+    R3D_PRIO_ONLY + 1, cMlaAttnSparseI8, r3dh_rad_mla_attn_sparse, r3dh_rad_mla_attn_sparse_scratch),
+ROW_DEV_NOTUNE("mla_attn_sparse_bf16", "mla_attn_sparse", "attn",
+    "sparse causal absorbed MLA attention",
+    "heads 1..64, latent_dim=512, rope_dim in {0,64}, block_size 1..256",
+    "bf16 q, kv & out, optional f32/bf16 sinks, fp32 online softmax",
+    R3D_PRIO_ONLY, cMlaAttnSparse, r3dh_rad_mla_attn_sparse, r3dh_rad_mla_attn_sparse_scratch),
 
 ROW_DEV("router_sigmoid_gemm_topk_scatter_bf16", "router_sigmoid_gemm_topk_scatter", "moe",
     "bf16 router GEMM (f32 logits), DPP sigmoid correction-bias routing and stable counting sort in one launch",
@@ -4068,7 +4090,7 @@ ROW_DEV_NOTUNE("r3d_gemm_nt_ggml_q80_dpp", "gemm_nt_ggml", "gemm",
     "RDNA3 0-LDS Wave32 DPP decode GEMV over Q8_0 GGUF blocks",
     "1 <= M <= 3, any N, K a multiple of 32",
     "bf16 a and y; q8_0 blocks (0-LDS Wave32 DPP sdot4)",
-    60, cR3dGgQ80Dpp, r3d_rad_gemm_nt_ggml_wmma, nullptr,
+    61, cR3dGgQ80Dpp, r3d_rad_gemm_nt_ggml_wmma, nullptr,
     r3d_ggml_layout, r3d_ggml_relayout, r3d_shape_gemm_nt_ggml, r3d_ggml_unrelayout),
 ROW_DEV_NOTUNE("r3d_logits_gemm_ggml_qk256_wmma", "logits_gemm_ggml", "vocab",
     "RDNA3 wmma_i8 verify/prefill logits GEMM over 256-value integer & I-quant GGUF blocks",
@@ -4086,7 +4108,7 @@ ROW_DEV_NOTUNE("r3d_logits_gemm_ggml_q80_dpp", "logits_gemm_ggml", "vocab",
     "RDNA3 0-LDS Wave32 DPP decode logits GEMV over Q8_0 GGUF blocks",
     "1 <= M <= 3, any n_vocab, n_embd a multiple of 32",
     "bf16 x, f32 logits; q8_0 blocks (0-LDS Wave32 DPP sdot4)",
-    60, cR3dGgLogitsQ80Dpp, r3d_rad_logits_gemm_ggml_wmma, nullptr,
+    61, cR3dGgLogitsQ80Dpp, r3d_rad_logits_gemm_ggml_wmma, nullptr,
     r3d_ggml_layout, r3d_ggml_relayout, r3d_shape_logits_gemm_ggml, r3d_ggml_unrelayout),
 ROW_DEV_NOTUNE("r3d_moe_gemm_ggml_qk256_wmma", "moe_gemm_ggml", "moe",
     "RDNA3 wmma_i8 64x64 prefill MoE GEMM over 256-value integer & I-quant GGUF blocks",
