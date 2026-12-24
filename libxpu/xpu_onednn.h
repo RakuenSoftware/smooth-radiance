@@ -50,7 +50,7 @@ struct OneDnnKey {
     int64_t lda = 0, ldb = 0, ldc = 0;
     int64_t a_grp = 0, b_grp = 0, b_rblk = 1;
     int64_t as_ld = 0, bs_ld = 0;
-    uint32_t a_dt = 0, bs_dt = 0;
+    uint32_t a_dt = 0, as_dt = 0, bs_dt = 0;
     int kind = 0;
     int has_bias = 0;
     int act_mode = 0;
@@ -60,7 +60,7 @@ struct OneDnnKey {
                lda == o.lda && ldb == o.ldb && ldc == o.ldc &&
                a_grp == o.a_grp && b_grp == o.b_grp && b_rblk == o.b_rblk &&
                as_ld == o.as_ld && bs_ld == o.bs_ld &&
-               a_dt == o.a_dt && bs_dt == o.bs_dt &&
+               a_dt == o.a_dt && as_dt == o.as_dt && bs_dt == o.bs_dt &&
                kind == o.kind && has_bias == o.has_bias && act_mode == o.act_mode;
     }
 };
@@ -75,7 +75,7 @@ struct OneDnnKeyHash {
         mix(k.lda); mix(k.ldb); mix(k.ldc);
         mix(k.a_grp); mix(k.b_grp); mix(k.b_rblk);
         mix(k.as_ld); mix(k.bs_ld);
-        mix((int64_t)k.a_dt); mix((int64_t)k.bs_dt);
+        mix((int64_t)k.a_dt); mix((int64_t)k.as_dt); mix((int64_t)k.bs_dt);
         mix(k.kind); mix(k.has_bias); mix(k.act_mode);
         return h;
     }
@@ -132,32 +132,34 @@ public:
         return run_cached(q, key, A, nullptr, W, nullptr, bias, Y);
     }
 
-    bool try_i8a8(sycl::queue& q, const void* A, int64_t lda, const float* AS, int64_t as_ld,
-                  int a_grp, const void* B, int64_t ldb, const void* BS, int64_t bs_ld,
+    bool try_i8a8(sycl::queue& q, const void* A, int64_t lda, const void* AS, uint32_t as_dt,
+                  int64_t as_ld, int a_grp, const void* B, int64_t ldb, const void* BS, int64_t bs_ld,
                   uint32_t bs_dt, int bs_rblk, void* Y, int64_t ldc,
                   int64_t M, int64_t N, int64_t K, int G) {
         if (!dev_caps(q).has_xmx) return false;
         if (!AS || !BS) return false;
         if (bs_rblk <= 0 || (N % bs_rblk) != 0) return false;
+        if (rad_scale_to_dnnl_dt(as_dt) == dnnl::memory::data_type::undef) return false;
         if (rad_scale_to_dnnl_dt(bs_dt) == dnnl::memory::data_type::undef) return false;
         OneDnnKey key{};
         key.M = M; key.N = N; key.K = K;
         key.lda = lda; key.ldb = ldb; key.ldc = ldc;
         key.a_grp = a_grp; key.b_grp = G; key.b_rblk = bs_rblk;
         key.as_ld = as_ld; key.bs_ld = bs_ld;
-        key.a_dt = RAD_I8; key.bs_dt = bs_dt;
+        key.a_dt = RAD_I8; key.as_dt = as_dt; key.bs_dt = bs_dt;
         key.kind = OD_I8_A8;
         return run_cached(q, key, A, AS, B, BS, nullptr, Y);
     }
 
     bool try_fp8(sycl::queue& q, const void* A, uint32_t a_dt, int64_t lda,
-                 const float* AS, int64_t as_ld, int a_grp,
+                 const void* AS, uint32_t as_dt, int64_t as_ld, int a_grp,
                  const void* B, int64_t ldb, const void* BS, int64_t bs_ld,
                  uint32_t bs_dt, int bs_rblk, void* Y, int64_t ldc,
                  int64_t M, int64_t N, int64_t K, int G) {
         if (!dev_caps(q).has_xmx) return false;
         if (a_dt != RAD_F8E4M3 && a_dt != RAD_BF16 && a_dt != RAD_F16) return false;
         if (bs_rblk <= 0 || (N % bs_rblk) != 0) return false;
+        if (AS && rad_scale_to_dnnl_dt(as_dt) == dnnl::memory::data_type::undef) return false;
         if (BS && rad_scale_to_dnnl_dt(bs_dt) == dnnl::memory::data_type::undef) return false;
         OneDnnKey key{};
         key.M = M; key.N = N; key.K = K;
@@ -167,19 +169,20 @@ public:
         key.b_rblk = bs_rblk;
         key.as_ld = AS ? as_ld : 0;
         key.bs_ld = BS ? bs_ld : 0;
-        key.a_dt = a_dt; key.bs_dt = BS ? bs_dt : 0;
+        key.a_dt = a_dt; key.as_dt = AS ? as_dt : 0; key.bs_dt = BS ? bs_dt : 0;
         key.kind = (a_dt == RAD_F8E4M3) ? OD_FP8_A8 : OD_FP8_A16;
         return run_cached(q, key, A, AS, B, BS, nullptr, Y);
     }
 
     bool try_mxfp4(sycl::queue& q, const void* A, uint32_t a_dt, int64_t lda,
-                   const float* AS, int64_t as_ld, int a_grp,
+                   const void* AS, uint32_t as_dt, int64_t as_ld, int a_grp,
                    const void* B, int64_t ldb, const void* BS, int64_t bs_ld,
                    uint32_t bs_dt, int bs_rblk, void* Y, int64_t ldc,
                    int64_t M, int64_t N, int64_t K, int G) {
         if (!dev_caps(q).has_xmx) return false;
         if (G != 32 || bs_rblk != 1 || (bs_dt != RAD_U8 && bs_dt != RAD_E8M0) || !BS) return false;
         if (a_dt != RAD_F8E4M3 && a_dt != RAD_BF16) return false;
+        if (AS && rad_scale_to_dnnl_dt(as_dt) == dnnl::memory::data_type::undef) return false;
         OneDnnKey key{};
         key.M = M; key.N = N; key.K = K;
         key.lda = lda; key.ldb = ldb; key.ldc = ldc;
@@ -187,7 +190,7 @@ public:
         key.b_grp = G; key.b_rblk = 1;
         key.as_ld = AS ? as_ld : 0;
         key.bs_ld = bs_ld;
-        key.a_dt = a_dt; key.bs_dt = bs_dt;
+        key.a_dt = a_dt; key.as_dt = AS ? as_dt : 0; key.bs_dt = bs_dt;
         key.kind = OD_MXFP4_A8;
         return run_cached(q, key, A, AS, B, BS, nullptr, Y);
     }
@@ -376,13 +379,15 @@ private:
          *     strides {1, bs_ld}, WEI mask (1<<0)|(1<<1), groups {b_grp, b_rblk}. */
         dnnl::memory::desc src_sc_md, wei_sc_md;
         if (k.a_grp > 0 && AS) {
+            const dt asc_dt = rad_scale_to_dnnl_dt(k.as_dt ? k.as_dt : RAD_F32);
+            if (asc_dt == dt::undef) return false;
             const int64_t a_ng = k.K / k.a_grp;
             if (a_ng == 1) {
-                attr.set_scales(DNNL_ARG_SRC, (1 << 0), {}, dt::f32);
-                src_sc_md = dnnl::memory::desc({k.M, 1}, dt::f32, {k.as_ld, 1});
+                attr.set_scales(DNNL_ARG_SRC, (1 << 0), {}, asc_dt);
+                src_sc_md = dnnl::memory::desc({k.M, 1}, asc_dt, {k.as_ld, 1});
             } else {
-                attr.set_scales(DNNL_ARG_SRC, (1 << 0) + (1 << 1), {1, k.a_grp}, dt::f32);
-                src_sc_md = dnnl::memory::desc({k.M, a_ng}, dt::f32, {k.as_ld, 1});
+                attr.set_scales(DNNL_ARG_SRC, (1 << 0) + (1 << 1), {1, k.a_grp}, asc_dt);
+                src_sc_md = dnnl::memory::desc({k.M, a_ng}, asc_dt, {k.as_ld, 1});
             }
             e.has_src_sc = true;
         }

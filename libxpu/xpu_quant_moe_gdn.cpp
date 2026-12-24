@@ -27,6 +27,15 @@ extern "C" int xpu_launch_moe_gemm_xmx_bf16(
     const int32_t* stp, const int32_t* offp, uint16_t* Y,
     int T, int N, int K, int n_expert, int top_k, int sorted_a,
     int64_t a_ld, int64_t w_es, int64_t w_rs, int64_t y_ld);
+extern "C" int xpu_launch_moe_gemm_q_xmx(
+    sycl::queue& q, int mode, const void* A, uint32_t a_dt,
+    const void* AS, uint32_t as_dt, int a_grp,
+    const void* W0, const void* WS0, const void* W1, const void* WS1, uint32_t ws_dt,
+    const int32_t* stp, const int32_t* offp, uint16_t* Y,
+    int T, int AR, int N0, int K0, int N1, int K1, int w_grp,
+    int n_expert, int top_k, int sorted_a,
+    int64_t a_ld, int64_t as_ld, int64_t w0_es, int64_t w0_rs, int64_t ws0_es, int64_t ws0_rs,
+    int64_t w1_es, int64_t w1_rs, int64_t ws1_es, int64_t ws1_rs, int64_t y_ld);
 
 namespace {
 
@@ -225,6 +234,17 @@ int launch_moe_gemm_q(const RadArgs* a, RadStream stream) {
     const auto* stp = reinterpret_cast<const int32_t*>(ST->data);
     const auto* offp = reinterpret_cast<const int32_t*>(OFF->data);
     auto* yp = reinterpret_cast<uint16_t*>(Y->data);
+
+    if (T >= 16 && dev_caps(*q).has_xmx && N0 == N1 && K0 == K1 && (K0 % 16) == 0 && (w_grp % 16) == 0) {
+        const int rc = xpu_launch_moe_gemm_q_xmx(
+            *q, MODE, ap, a_dt, asp, as_dt, (int)a_grp,
+            w0p, ws0p, w1p, ws1p, ws_dt, stp, offp, yp,
+            (int)T, (int)AR, (int)N0, (int)K0, (int)N1, (int)K1, (int)w_grp,
+            (int)n_expert, (int)top_k, sorted_a,
+            a_ld, as_ld, w0_es, w0_rs, ws0_es, ws0_rs,
+            w1_es, w1_rs, ws1_es, ws1_rs, y_ld);
+        if (rc == RAD_OK) return RAD_OK;
+    }
 
     constexpr int kSg = 16;
     constexpr int kOutPerWg = 8;
@@ -2495,4 +2515,417 @@ extern "C" int xpu_rad_router_gemm_topk_scatter(const RadArgs* a, RadStream s) {
     const RadTensor t6[] = { a->t[3], a->t[4], a->t[5], a->t[6], a->t[7], a->t[8] };
     const RadArgs   fa{ t6, 6, a->p, a->n_p, nullptr, 0, nullptr, a->rank, a->world_size };
     return xpu_rad_router_topk_scatter(&fa, s);
+}
+
+/* ================================================================== router_sigmoid_topk / group_topk */
+static int launch_router_sigmoid_xpu(const RadArgs* a, RadStream stream, bool grouped) {
+    auto* q = stream_queue(stream);
+    if (!q || !a || !a->t || a->n_t < 4) return RAD_E_INVAL;
+    const RadTensor *L = opt(a, 0), *B = opt(a, 1), *IDS = opt(a, 2), *W = opt(a, 3);
+    if (!L || !B || !IDS || !W) return RAD_E_INVAL;
+    if ((L->dtype != RAD_BF16 && L->dtype != RAD_F16 && L->dtype != RAD_F32) ||
+        B->dtype != RAD_F32 || IDS->dtype != RAD_I32 ||
+        (W->dtype != RAD_BF16 && W->dtype != RAD_F16 && W->dtype != RAD_F32))
+        return RAD_E_DTYPE;
+
+    const int64_t ne = geti_or(a, "n_expert", L->shape[L->rank - 1]);
+    const int64_t k  = geti_or(a, "top_k", 1);
+    const int64_t ng = grouped ? geti_or(a, "n_group", 0) : 1;
+    const int64_t kg = grouped ? geti_or(a, "topk_group", 0) : 1;
+    const bool norm  = geti_or(a, "norm", 0) != 0;
+    const float rscale = (float)getf_or(a, "route_scale", 1.0);
+    if (ne < 1 || ne > 512 || k < 1 || k > 32 || !std::isfinite(rscale) || !(rscale > 0.0f) ||
+        numel(B) < ne)
+        return RAD_E_SHAPE;
+    if (grouped) {
+        if (ng < 1 || (ne % ng) != 0 || (ne / ng) < 2 || kg < 1 || kg > ng || k > kg * (ne / ng))
+            return RAD_E_SHAPE;
+    } else if (k > ne) {
+        return RAD_E_SHAPE;
+    }
+    int64_t M = 0, Mi = 0, Mw = 0;
+    const int64_t l_ld = rows_pitch(L, ne, &M);
+    const int64_t i_ld = rows_pitch(IDS, k, &Mi);
+    const int64_t w_ld = rows_pitch(W, k, &Mw);
+    if (l_ld < 0 || i_ld < 0 || w_ld < 0 || M <= 0 || Mi < M || Mw < M) return RAD_E_STRIDE;
+
+    const void* lp = L->data;
+    const auto* bp = reinterpret_cast<const float*>(B->data);
+    auto* idsp = reinterpret_cast<int32_t*>(IDS->data);
+    void* wp = W->data;
+    const uint32_t ldt = L->dtype, wdt = W->dtype;
+    const int gsz = grouped ? (int)(ne / ng) : (int)ne;
+    try {
+        q->parallel_for(sycl::range<1>((size_t)M), [=](sycl::id<1> id) {
+            const int64_t m = (int64_t)id[0];
+            float scores[512];
+            float select[512];
+            bool  keep[512];
+            for (int e = 0; e < (int)ne; ++e) {
+                const float sc = act_sigmoid(ld_any(lp, m * l_ld + e, ldt));
+                scores[e] = sc;
+                select[e] = sc + bp[e];
+                keep[e]   = !grouped;
+            }
+            if (grouped) {
+                float gscore[512];
+                for (int gi = 0; gi < (int)ng; ++gi) {
+                    float t0 = -INFINITY, t1 = -INFINITY;
+                    for (int e = gi * gsz; e < (gi + 1) * gsz; ++e) {
+                        const float v = select[e];
+                        if (v > t0) { t1 = t0; t0 = v; }
+                        else if (v > t1) { t1 = v; }
+                    }
+                    gscore[gi] = t0 + t1;
+                }
+                for (int j = 0; j < (int)kg; ++j) {
+                    int best = -1;
+                    for (int gi = 0; gi < (int)ng; ++gi) {
+                        if (gscore[gi] > -INFINITY && (best < 0 || gscore[gi] > gscore[best]))
+                            best = gi;
+                    }
+                    if (best < 0) break;
+                    for (int e = best * gsz; e < (best + 1) * gsz; ++e) keep[e] = true;
+                    gscore[best] = -INFINITY;
+                }
+            }
+            int32_t chosen_i[32];
+            float   chosen_s[32];
+            float sum = 0.0f;
+            for (int j = 0; j < (int)k; ++j) {
+                int best = -1;
+                for (int e = 0; e < (int)ne; ++e) {
+                    if (keep[e] && select[e] > -INFINITY &&
+                        (best < 0 || select[e] > select[best]))
+                        best = e;
+                }
+                if (best < 0) {
+                    chosen_i[j] = 0;
+                    chosen_s[j] = 0.0f;
+                } else {
+                    chosen_i[j] = best;
+                    chosen_s[j] = scores[best];
+                    sum += scores[best];
+                    select[best] = -INFINITY;
+                }
+            }
+            const float mul = norm ? (rscale / (sum + 1e-20f)) : rscale;
+            for (int j = 0; j < (int)k; ++j) {
+                idsp[m * i_ld + j] = chosen_i[j];
+                st_any(wp, m * w_ld + j, chosen_s[j] * mul, wdt);
+            }
+        });
+        return RAD_OK;
+    } catch (...) {
+        return RAD_E_DEVICE;
+    }
+}
+
+extern "C" int xpu_rad_router_sigmoid_topk(const RadArgs* a, RadStream s) {
+    return launch_router_sigmoid_xpu(a, s, false);
+}
+
+extern "C" int xpu_rad_router_sigmoid_group_topk(const RadArgs* a, RadStream s) {
+    return launch_router_sigmoid_xpu(a, s, true);
+}
+
+/* ================================================================== moe_bias_add */
+extern "C" int xpu_rad_moe_bias_add(const RadArgs* a, RadStream stream) {
+    auto* q = stream_queue(stream);
+    if (!q || !a || !a->t || a->n_t < 3) return RAD_E_INVAL;
+    const RadTensor *Y = opt(a, 0), *B = opt(a, 1), *OFF = opt(a, 2);
+    if (!Y || !B || !OFF) return RAD_E_INVAL;
+    if ((Y->dtype != RAD_BF16 && Y->dtype != RAD_F16 && Y->dtype != RAD_F32) ||
+        (B->dtype != RAD_BF16 && B->dtype != RAD_F16 && B->dtype != RAD_F32) ||
+        OFF->dtype != RAD_I32)
+        return RAD_E_DTYPE;
+    const int64_t N  = geti_or(a, "N", Y->shape[Y->rank - 1]);
+    const int64_t ne = geti_or(a, "n_expert", B->rank >= 2 ? B->shape[0] : 0);
+    if (N <= 0 || ne <= 0 || numel(OFF) < ne + 1) return RAD_E_SHAPE;
+    int64_t T = 0, Mb = 0;
+    const int64_t y_ld = rows_pitch(Y, N, &T);
+    const int64_t b_ld = rows_pitch(B, N, &Mb);
+    if (y_ld < 0 || b_ld < 0 || T <= 0 || Mb < ne) return RAD_E_STRIDE;
+
+    void* yp = Y->data;
+    const void* bp = B->data;
+    const auto* offp = reinterpret_cast<const int32_t*>(OFF->data);
+    const uint32_t ydt = Y->dtype, bdt = B->dtype;
+    const int64_t total = T * N;
+    constexpr size_t kWg = 128;
+    const size_t global = (size_t)((total + (int64_t)kWg - 1) / (int64_t)kWg) * kWg;
+    try {
+        sycl_submit_1d(*q, global, kWg, [=](sycl::nd_item<1> it) {
+            const int64_t gid = (int64_t)it.get_global_linear_id();
+            if (gid >= total) return;
+            const int64_t r = gid / N;
+            const int64_t c = gid - r * N;
+            int lo = 0, hi = (int)ne;
+            while (lo + 1 < hi) {
+                const int mid = (lo + hi) >> 1;
+                if (offp[mid] <= r) lo = mid;
+                else hi = mid;
+            }
+            if (r >= offp[lo] && r < offp[lo + 1]) {
+                const int64_t yidx = r * y_ld + c;
+                st_any(yp, yidx, ld_any(yp, yidx, ydt) + ld_any(bp, (int64_t)lo * b_ld + c, bdt), ydt);
+            }
+        });
+        return RAD_OK;
+    } catch (...) {
+        return RAD_E_DEVICE;
+    }
+}
+
+/* ================================================================== gdn_conv_prep */
+extern "C" int xpu_rad_gdn_conv_prep(const RadArgs* a, RadStream stream) {
+    auto* q = stream_queue(stream);
+    if (!q || !a || !a->t || a->n_t < 16) return RAD_E_INVAL;
+    const RadTensor *x = opt(a, 0), *w = opt(a, 1), *bias = opt(a, 2),
+                    *A_log = opt(a, 3), *dt_bias = opt(a, 4), *cs = opt(a, 5),
+                    *cu = opt(a, 6), *ta = opt(a, 7), *tb = opt(a, 8),
+                    *sidx = opt(a, 9), *hini = opt(a, 10),
+                    *qt = opt(a, 11), *kt = opt(a, 12), *vt = opt(a, 13),
+                    *gt = opt(a, 14), *betat = opt(a, 15);
+    if (!x || !w || !cu || !qt || !kt || !vt || !gt || !betat) return RAD_E_INVAL;
+    if ((ta != nullptr) != (tb != nullptr)) return RAD_E_INVAL;
+
+    const int64_t K = geti_or(a, "head_k", 0);
+    const int64_t V = geti_or(a, "head_v", 0);
+    const int64_t chunk = geti_or(a, "chunk", 64);
+    const int64_t width = geti_or(a, "conv_width", 0);
+    const float l2eps = (float)getf_or(a, "l2_eps", 1e-6);
+    const float spthr = (float)getf_or(a, "softplus_thr", 20.0);
+    if (K <= 0 || V <= 0 || chunk <= 0 || width <= 0 || width - 1 > kConvHistMax) return RAD_E_SHAPE;
+
+    const int64_t N = numel(cu) - 1;
+    if (N <= 0) return RAD_E_SHAPE;
+    const int64_t T = qt->rank >= 1 ? qt->shape[0] : 0;
+    const int64_t Hg = qt->rank >= 2 ? qt->shape[1] : 0;
+    const int64_t H  = vt->rank >= 2 ? vt->shape[1] : 0;
+    if (T <= 0 || Hg <= 0 || H <= 0 || (H % Hg) != 0) return RAD_E_SHAPE;
+    const int64_t conv_dim = 2 * Hg * K + H * V;
+    if (numel(w) < conv_dim * width) return RAD_E_SHAPE;
+
+    const int64_t x_rs = x->rank >= 2 ? x->stride[x->rank - 2] : (conv_dim + (ta ? 0 : 2 * H));
+    const int64_t w_rs = w->rank >= 2 ? w->stride[w->rank - 2] : width;
+    const int64_t q_rs = qt->rank >= 3 ? qt->stride[0] : Hg * K;
+    const int64_t q_hs = qt->rank >= 3 ? qt->stride[1] : K;
+    const int64_t k_rs = kt->rank >= 3 ? kt->stride[0] : Hg * K;
+    const int64_t k_hs = kt->rank >= 3 ? kt->stride[1] : K;
+    const int64_t v_rs = vt->rank >= 3 ? vt->stride[0] : H * V;
+    const int64_t v_hs = vt->rank >= 3 ? vt->stride[1] : V;
+    const int64_t g_rs = gt->rank >= 2 ? gt->stride[0] : H;
+    const int64_t b_rs = betat->rank >= 2 ? betat->stride[0] : H;
+    const int64_t ta_rs = (ta && ta->rank >= 2) ? ta->stride[0] : H;
+    const int64_t tb_rs = (tb && tb->rank >= 2) ? tb->stride[0] : H;
+    const int64_t cs_ss = (cs && cs->data && cs->rank >= 3) ? cs->stride[0] : (conv_dim * (width - 1));
+    const int64_t cs_cs = (cs && cs->data && cs->rank >= 3) ? cs->stride[1] : (width - 1);
+
+    const void *xp = x->data, *wp = w->data, *bp = bias ? bias->data : nullptr;
+    const void *ap = A_log ? A_log->data : nullptr, *dtp = dt_bias ? dt_bias->data : nullptr;
+    const void *tap = ta ? ta->data : nullptr, *tbp = tb ? tb->data : nullptr;
+    void *csp = (cs && cs->data) ? cs->data : nullptr;
+    const auto* cup = reinterpret_cast<const int32_t*>(cu->data);
+    const auto* sidxp = sidx ? reinterpret_cast<const int32_t*>(sidx->data) : nullptr;
+    const auto* hinip = hini ? reinterpret_cast<const int32_t*>(hini->data) : nullptr;
+    void *qp = qt->data, *kp = kt->data, *vp = vt->data, *gp = gt->data, *betap = betat->data;
+    const uint32_t xdt = x->dtype, wdt = w->dtype, bdt = bias ? bias->dtype : RAD_F32;
+    const uint32_t adt = A_log ? A_log->dtype : RAD_F32, dtdt = dt_bias ? dt_bias->dtype : RAD_F32;
+    const uint32_t csdt = (cs && cs->data) ? cs->dtype : xdt;
+    const uint32_t tadt = ta ? ta->dtype : xdt, tbdt = tb ? tb->dtype : xdt;
+    const uint32_t qdt = qt->dtype, kdt = kt->dtype, vdt = vt->dtype;
+    const uint32_t gdt = gt->dtype, betadt = betat->dtype;
+
+    try {
+        /* Phase 1 + Phase 4: depthwise causal conv1d + SiLU into q/k/v, then update conv_state. */
+        const int64_t total_nc = N * conv_dim;
+        constexpr size_t kWg1 = 128;
+        const size_t g1 = (size_t)((total_nc + (int64_t)kWg1 - 1) / (int64_t)kWg1) * kWg1;
+        sycl_submit_1d(*q, g1, kWg1, [=](sycl::nd_item<1> it) {
+            const int64_t nc = (int64_t)it.get_global_linear_id();
+            if (nc >= total_nc) return;
+            const int64_t n = nc / conv_dim;
+            const int64_t c = nc - n * conv_dim;
+            const int64_t bos = cup[n];
+            const int64_t slen = cup[n + 1] - bos;
+            if (slen <= 0) return;
+            const int64_t slot = sidxp ? (int64_t)sidxp[n] : n;
+            const bool warm = !hinip || (hinip[n] != 0);
+            const int64_t hist_len = width - 1;
+
+            float hist[kConvHistMax];
+            for (int64_t i = 0; i < hist_len; ++i) {
+                hist[i] = (warm && csp && slot >= 0) ? ld_any(csp, slot * cs_ss + c * cs_cs + i, csdt) : 0.0f;
+            }
+            float wt[kConvHistMax + 1];
+            for (int64_t j = 0; j < width; ++j) wt[j] = ld_any(wp, c * w_rs + j, wdt);
+            const float bv = bp ? ld_any(bp, c, bdt) : 0.0f;
+
+            const int64_t q_end = Hg * K;
+            const int64_t k_end = 2 * Hg * K;
+            for (int64_t t = 0; t < slen; ++t) {
+                float acc = bv;
+                for (int64_t j = 0; j < width; ++j) {
+                    const int64_t src = t - (width - 1 - j);
+                    const float xv = (src < 0) ? hist[src + hist_len]
+                                               : ld_any(xp, (bos + src) * x_rs + c, xdt);
+                    acc += wt[j] * xv;
+                }
+                const float out_v = act_silu(acc);
+                const int64_t tok = bos + t;
+                if (c < q_end) {
+                    const int64_t h = c / K, d = c - h * K;
+                    st_any(qp, tok * q_rs + h * q_hs + d, out_v, qdt);
+                } else if (c < k_end) {
+                    const int64_t cc = c - q_end;
+                    const int64_t h = cc / K, d = cc - h * K;
+                    st_any(kp, tok * k_rs + h * k_hs + d, out_v, kdt);
+                } else {
+                    const int64_t cc = c - k_end;
+                    const int64_t h = cc / V, d = cc - h * V;
+                    st_any(vp, tok * v_rs + h * v_hs + d, out_v, vdt);
+                }
+            }
+            if (csp && slot >= 0) {
+                for (int64_t i = 0; i < hist_len; ++i) {
+                    const int64_t src = slen - hist_len + i;
+                    const float nv = (src < 0) ? hist[src + hist_len]
+                                               : ld_any(xp, (bos + src) * x_rs + c, xdt);
+                    st_any(csp, slot * cs_ss + c * cs_cs + i, nv, csdt);
+                }
+            }
+        });
+
+        /* Phase 2: L2 norm over each Q and K head. */
+        const int64_t total_qh = T * Hg * 2;
+        constexpr size_t kWg2 = 64;
+        sycl_submit_1d(*q, (size_t)total_qh * kWg2, kWg2, [=](sycl::nd_item<1> it) {
+            const int64_t gid = (int64_t)it.get_group_linear_id();
+            const int tid = (int)it.get_local_linear_id();
+            const int64_t which = gid / (T * Hg);
+            const int64_t rem   = gid - which * (T * Hg);
+            const int64_t t = rem / Hg;
+            const int64_t h = rem - t * Hg;
+            if (t < cup[0] || t >= cup[N]) return;
+            void* zp = which ? kp : qp;
+            const uint32_t zdt = which ? kdt : qdt;
+            const int64_t base = t * (which ? k_rs : q_rs) + h * (which ? k_hs : q_hs);
+            float ss = 0.0f;
+            for (int d = tid; d < (int)K; d += (int)kWg2) {
+                const float u = ld_any(zp, base + d, zdt);
+                ss += u * u;
+            }
+            ss = sycl::reduce_over_group(it.get_group(), ss, sycl::plus<float>());
+            const float inv = sycl::rsqrt(ss + l2eps);
+            for (int d = tid; d < (int)K; d += (int)kWg2) {
+                st_any(zp, base + d, ld_any(zp, base + d, zdt) * inv, zdt);
+            }
+        });
+
+        /* Phase 3: per-chunk gate cumsum + sigmoid beta. */
+        const int64_t total_nh = N * H;
+        constexpr size_t kWg3 = 64;
+        const size_t g3 = (size_t)((total_nh + (int64_t)kWg3 - 1) / (int64_t)kWg3) * kWg3;
+        sycl_submit_1d(*q, g3, kWg3, [=](sycl::nd_item<1> it) {
+            const int64_t nh = (int64_t)it.get_global_linear_id();
+            if (nh >= total_nh) return;
+            const int64_t n = nh / H;
+            const int64_t h = nh - n * H;
+            const int64_t bos = cup[n];
+            const int64_t slen = cup[n + 1] - bos;
+            const float neg_exp_a = -sycl::exp(ap ? ld_any(ap, h, adt) : 0.0f);
+            const float dtb = dtp ? ld_any(dtp, h, dtdt) : 0.0f;
+            float run = 0.0f;
+            for (int64_t t = 0; t < slen; ++t) {
+                if ((t % chunk) == 0) run = 0.0f;
+                const float av = tap ? ld_any(tap, (bos + t) * ta_rs + h, tadt)
+                                     : ld_any(xp, (bos + t) * x_rs + conv_dim + h, xdt);
+                const float bv = tbp ? ld_any(tbp, (bos + t) * tb_rs + h, tbdt)
+                                     : ld_any(xp, (bos + t) * x_rs + conv_dim + H + h, xdt);
+                const float sp_in = av + dtb;
+                const float sp = sp_in > spthr ? sp_in : sycl::log1p(sycl::exp(sp_in));
+                run += neg_exp_a * sp;
+                st_any(gp, (bos + t) * g_rs + h, run, gdt);
+                st_any(betap, (bos + t) * b_rs + h, act_sigmoid(bv), betadt);
+            }
+        });
+        return RAD_OK;
+    } catch (...) {
+        return RAD_E_DEVICE;
+    }
+}
+
+/* ================================================================== gdn_conv_recurrent_update
+ * Reusable device staging for q/k/v followed by xpu_rad_gdn_conv_update + xpu_rad_gdn_recurrent_update
+ * on the same in-order SYCL stream (zero host sync). */
+struct GdnStageBuf {
+    std::mutex mu;
+    uint8_t*   buf = nullptr;
+    size_t     cap = 0;
+    uint8_t* ensure(sycl::queue& q, size_t bytes) {
+        std::lock_guard<std::mutex> lk(mu);
+        try {
+            if (bytes > cap) {
+                if (buf) sycl::free(buf, q);
+                buf = sycl::malloc_device<uint8_t>(bytes, q);
+                cap = buf ? bytes : 0;
+            }
+            return buf;
+        } catch (...) {
+            return nullptr;
+        }
+    }
+};
+
+static GdnStageBuf& gdn_stage_buf() {
+    static GdnStageBuf* s = new GdnStageBuf();
+    return *s;
+}
+
+extern "C" int xpu_rad_gdn_conv_recurrent_update(const RadArgs* a, RadStream stream) {
+    auto* q = stream_queue(stream);
+    if (!q || !a || !a->t || a->n_t < 16) return RAD_E_INVAL;
+    const RadTensor *x = opt(a, 0), *o = opt(a, 15);
+    if (!x || !o || o->rank != 3 || x->rank < 2) return RAD_E_SHAPE;
+    const int64_t K = geti_or(a, "head_k", 0), V = geti_or(a, "head_v", 0);
+    const int64_t T = o->shape[0], Hv = o->shape[1];
+    if (K <= 0 || V <= 0 || T <= 0 || Hv <= 0 || o->shape[2] != V) return RAD_E_SHAPE;
+    const int64_t conv_dim = x->shape[x->rank - 1];
+    if (conv_dim <= Hv * V || (conv_dim - Hv * V) % (2 * K)) return RAD_E_SHAPE;
+    const int64_t Hg = (conv_dim - Hv * V) / (2 * K);
+
+    const size_t eb = (x->dtype == RAD_F32) ? 4u : 2u;
+    const size_t q_bytes = (size_t)(T * Hg * K) * eb;
+    const size_t v_bytes = (size_t)(T * Hv * V) * eb;
+    const size_t q_al = (q_bytes + 63u) & ~63u;
+    const size_t total = q_al * 2u + v_bytes;
+    uint8_t* base = gdn_stage_buf().ensure(*q, total);
+    if (!base) return RAD_E_NOMEM;
+
+    auto mk3 = [&](uint8_t* p, int64_t h, int64_t w) {
+        RadTensor t{};
+        t.data = p; t.dtype = x->dtype; t.rank = 3;
+        t.shape[0] = T; t.shape[1] = h; t.shape[2] = w;
+        t.stride[0] = h * w; t.stride[1] = w; t.stride[2] = 1;
+        return t;
+    };
+    const RadTensor tq = mk3(base, Hg, K);
+    const RadTensor tk = mk3(base + q_al, Hg, K);
+    const RadTensor tv = mk3(base + 2u * q_al, Hv, V);
+
+    RadTensor ct[10] = { a->t[0], a->t[1], a->t[2], a->t[3], a->t[4],
+                         a->t[11], a->t[12], tq, tk, tv };
+    RadArgs ca = *a;
+    ca.t = ct; ca.n_t = 10;
+    const int rc = xpu_rad_gdn_conv_update(&ca, stream);
+    if (rc != RAD_OK) return rc;
+
+    RadTensor rt[16] = { tq, tk, tv, a->t[5], a->t[6], a->t[7], a->t[8], a->t[9], a->t[10],
+                         a->t[11], a->t[12], a->t[13], a->t[14], a->t[15],
+                         a->n_t > 16 ? a->t[16] : RadTensor{},
+                         a->n_t > 17 ? a->t[17] : RadTensor{} };
+    RadArgs ra = *a;
+    ra.t = rt; ra.n_t = 16;
+    return xpu_rad_gdn_recurrent_update(&ra, stream);
 }

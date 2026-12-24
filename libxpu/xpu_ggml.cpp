@@ -43,39 +43,116 @@ int dispatch_ggml_type(int ty, Fn&& fn) {
 }
 
 template <bool OUT_F32, int T>
+int launch_ggml_gemm_tiled_t(sycl::queue& q, const uint16_t* A, int64_t lda, const uint8_t* W,
+                             int64_t row_bytes, void* Y, int64_t ldc, int M, int N, int K) {
+    /* 16x16 SLM-tiled prefill: decodes each 32-element GGUF slab once per N column into SLM
+     * and reuses it across 16 batch rows (16x reduction in weight bandwidth & dequant ALU). */
+    constexpr int kTm = 16;
+    constexpr int kTn = 16;
+    constexpr int kTk = 32;
+    const int n_slabs = K / kTk;
+    const size_t gm = (size_t)((M + kTm - 1) / kTm) * kTm;
+    const size_t gn = (size_t)((N + kTn - 1) / kTn) * kTn;
+    try {
+        q.submit([&](sycl::handler& h) {
+            sycl::local_accessor<float, 2> sA(sycl::range<2>(kTm, kTk), h);
+            sycl::local_accessor<float, 2> sW(sycl::range<2>(kTn, kTk), h);
+            h.parallel_for(
+                sycl::nd_range<2>(sycl::range<2>(gm, gn), sycl::range<2>(kTm, kTn)),
+                [=](sycl::nd_item<2> it) {
+                    const int lm = (int)it.get_local_id(0);
+                    const int ln = (int)it.get_local_id(1);
+                    const int tid = lm * kTn + ln;
+                    const int m0 = (int)it.get_group(0) * kTm;
+                    const int n0 = (int)it.get_group(1) * kTn;
+                    const int m  = m0 + lm;
+                    const int n  = n0 + ln;
+                    float acc = 0.0f;
+
+                    for (int s = 0; s < n_slabs; ++s) {
+                        const int k0 = s * kTk;
+                        /* Cooperative load of A[m0..m0+15, k0..k0+31] (512 elems / 256 threads = 2/thread). */
+                        for (int idx = tid; idx < kTm * kTk; idx += kTm * kTn) {
+                            const int rm = idx / kTk;
+                            const int kk = idx - rm * kTk;
+                            const int mm = m0 + rm;
+                            sA[rm][kk] = (mm < M) ? bf2f(A[(int64_t)mm * lda + k0 + kk]) : 0.0f;
+                        }
+                        /* One thread per output column (tid < kTn) decodes its 32-elem GGUF slab once. */
+                        if (tid < kTn) {
+                            const int nn = n0 + tid;
+                            if (nn < N) {
+                                float w32[32];
+                                rad_ggml_decode32<T>(W + (int64_t)nn * row_bytes, s, w32);
+#pragma unroll
+                                for (int kk = 0; kk < kTk; ++kk) sW[tid][kk] = w32[kk];
+                            } else {
+#pragma unroll
+                                for (int kk = 0; kk < kTk; ++kk) sW[tid][kk] = 0.0f;
+                            }
+                        }
+                        sycl::group_barrier(it.get_group());
+#pragma unroll 8
+                        for (int kk = 0; kk < kTk; ++kk) acc += sA[lm][kk] * sW[ln][kk];
+                        sycl::group_barrier(it.get_group());
+                    }
+
+                    if (m < M && n < N) {
+                        if constexpr (OUT_F32)
+                            reinterpret_cast<float*>(Y)[(int64_t)m * ldc + n] = acc;
+                        else
+                            reinterpret_cast<uint16_t*>(Y)[(int64_t)m * ldc + n] = f2bf(acc);
+                    }
+                });
+        });
+        return RAD_OK;
+    } catch (...) {
+        return RAD_E_DEVICE;
+    }
+}
+
+template <bool OUT_F32, int T>
 int launch_ggml_gemm_t(sycl::queue& q, const uint16_t* A, int64_t lda, const uint8_t* W,
                        int64_t row_bytes, void* Y, int64_t ldc, int M, int N, int K) {
+    if (M >= 8) {
+        return launch_ggml_gemm_tiled_t<OUT_F32, T>(q, A, lda, W, row_bytes, Y, ldc, M, N, K);
+    }
+    /* Decode & tiny-batch (M = 1..7): 1 sub-group per output column n; decodes each 32-element
+     * GGUF weight slab ONCE and multiplies across all M batch rows in registers! */
     constexpr int kSg = 16;
     constexpr int kOutPerWg = 8;
     constexpr int kWg = kSg * kOutPerWg;
     const int n_slabs = K / 32;
-    const int64_t total_out = (int64_t)M * N;
-    const size_t nwg = (size_t)((total_out + kOutPerWg - 1) / kOutPerWg);
+    const size_t nwg = (size_t)((N + kOutPerWg - 1) / kOutPerWg);
     try {
         sycl_submit_1d(q, nwg * kWg, kWg, [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(kSg)]] {
             auto sg = it.get_sub_group();
             const int r_in_wg = (int)sg.get_group_linear_id();
             const int lane = (int)sg.get_local_linear_id();
-            const int64_t idx = (int64_t)it.get_group_linear_id() * kOutPerWg + r_in_wg;
-            if (idx >= total_out) return;
-            const int m = (int)(idx / N);
-            const int n = (int)(idx - (int64_t)m * N);
-            const uint16_t* a_row = A + (int64_t)m * lda;
+            const int n = (int)it.get_group_linear_id() * kOutPerWg + r_in_wg;
+            if (n >= N) return;
             const uint8_t* w_row = W + (int64_t)n * row_bytes;
-            float acc = 0.0f;
+            float acc[7] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
             float w32[32];
             for (int s = lane; s < n_slabs; s += kSg) {
                 rad_ggml_decode32<T>(w_row, s, w32);
                 const int k0 = s * 32;
+                for (int m = 0; m < M; ++m) {
+                    const uint16_t* a_row = A + (int64_t)m * lda + k0;
+                    float dot = 0.0f;
 #pragma unroll 8
-                for (int i = 0; i < 32; ++i) acc += bf2f(a_row[k0 + i]) * w32[i];
+                    for (int i = 0; i < 32; ++i) dot += bf2f(a_row[i]) * w32[i];
+                    acc[m] += dot;
+                }
             }
-            const float sum = sycl::reduce_over_group(sg, acc, sycl::plus<float>());
-            if (lane == 0) {
-                if constexpr (OUT_F32)
-                    reinterpret_cast<float*>(Y)[(int64_t)m * ldc + n] = sum;
-                else
-                    reinterpret_cast<uint16_t*>(Y)[(int64_t)m * ldc + n] = f2bf(sum);
+            for (int m = 0; m < M; ++m) {
+                const float sum = sycl::reduce_over_group(sg, acc[m], sycl::plus<float>());
+                if (lane == 0) {
+                    if constexpr (OUT_F32)
+                        reinterpret_cast<float*>(Y)[(int64_t)m * ldc + n] = sum;
+                    else
+                        reinterpret_cast<uint16_t*>(Y)[(int64_t)m * ldc + n] = f2bf(sum);
+                }
             }
         });
         return RAD_OK;

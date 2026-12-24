@@ -842,3 +842,279 @@ extern "C" int xpu_launch_gemm_w4a8_xmx(
     return RAD_E_UNSUPPORTED;
 #endif
 }
+
+/* ================================================================== 5) XMX MXFP4 Dense GEMM (M > 8) */
+extern "C" int xpu_launch_gemm_mxfp4_xmx(
+    sycl::queue& q, const void* A, uint32_t a_dt, const void* AS, uint32_t as_dt, int a_grp,
+    const uint8_t* B, const void* BS, uint32_t bs_dt, int bs_rblk, uint16_t* Y,
+    int M, int N, int K, int G,
+    int64_t a_ld, int64_t as_ld, int64_t b_ld, int64_t bs_ld, int64_t y_ld) {
+#ifdef SYCL_EXT_ONEAPI_MATRIX
+    if (M <= 8 || G != 32 || (K % 32) != 0 || a_grp <= 0 || bs_rblk <= 0) return RAD_E_UNSUPPORTED;
+
+    constexpr int kTileM = 16;
+    constexpr int kTileN = 32;
+    constexpr int kWg    = 4 * kSg;
+    const int nt_m = (M + kTileM - 1) / kTileM;
+    const int nt_n = (N + kTileN - 1) / kTileN;
+    const size_t nwg = (size_t)nt_m * (size_t)nt_n;
+
+    try {
+        q.submit([&](sycl::handler& h) {
+            sycl::local_accessor<bf16_t, 1> sA(sycl::range<1>(kTileM * kTk), h);
+            sycl::local_accessor<bf16_t, 1> sW(sycl::range<1>(kTk * kTileN), h);
+            sycl::local_accessor<float, 1>  sC(sycl::range<1>(kTileM * kTileN), h);
+
+            h.parallel_for(
+                sycl::nd_range<1>(sycl::range<1>(nwg * kWg), sycl::range<1>(kWg)),
+                [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(kSg)]] {
+                    const int bidx = (int)it.get_group_linear_id();
+                    const int tid  = (int)it.get_local_linear_id();
+                    const auto sg  = it.get_sub_group();
+                    const int sg_id = (int)sg.get_group_linear_id();
+                    const int sg_m  = sg_id >> 1;
+                    const int sg_n  = sg_id & 1;
+
+                    const int tm = bidx / nt_n;
+                    const int tn = bidx - tm * nt_n;
+                    const int m0 = tm * kTileM;
+                    const int n0 = tn * kTileN;
+
+                    bf16_t* pA = sA.get_multi_ptr<sycl::access::decorated::no>().get();
+                    bf16_t* pW = sW.get_multi_ptr<sycl::access::decorated::no>().get();
+                    float*  pC = sC.get_multi_ptr<sycl::access::decorated::no>().get();
+
+                    xmx::joint_matrix<sycl::sub_group, float, xmx::use::accumulator,
+                                      kTm, kTn, xmx::layout::dynamic> cTile;
+                    xmx::joint_matrix_fill(sg, cTile, 0.0f);
+
+                    for (int k0 = 0; k0 < K; k0 += kTk) {
+                        const int g  = k0 / 32;
+                        const int ag = k0 / a_grp;
+                        for (int idx = tid; idx < kTileM * kTk; idx += kWg) {
+                            const int r  = idx / kTk;
+                            const int kk = idx - r * kTk;
+                            const int mm = m0 + r;
+                            bf16_t v = f32_to_bf16(0.0f);
+                            if (mm < M) {
+                                float av = (a_dt == RAD_BF16)
+                                               ? bf2f(reinterpret_cast<const uint16_t*>(A)[(int64_t)mm * a_ld + k0 + kk])
+                                               : e4m3_to_f(reinterpret_cast<const uint8_t*>(A)[(int64_t)mm * a_ld + k0 + kk]);
+                                if (AS) av *= ld_scale_any(AS, (int64_t)mm * as_ld + ag, as_dt);
+                                v = f32_to_bf16(av);
+                            }
+                            pA[idx] = v;
+                        }
+                        for (int idx = tid; idx < kTk * kTileN; idx += kWg) {
+                            const int kk = idx / kTileN;
+                            const int nc = idx - kk * kTileN;
+                            const int nn = n0 + nc;
+                            bf16_t wv = f32_to_bf16(0.0f);
+                            if (nn < N) {
+                                const int k = k0 + kk;
+                                const uint8_t pk = B[(int64_t)nn * b_ld + (k >> 1)];
+                                const uint8_t nib = (k & 1) ? (pk >> 4) : (pk & 0xfu);
+                                float wf = fp4_to_f(nib);
+                                if (BS) wf *= ld_scale_any(BS, (int64_t)(nn / bs_rblk) * bs_ld + g, bs_dt);
+                                wv = f32_to_bf16(wf);
+                            }
+                            pW[idx] = wv;
+                        }
+                        sycl::group_barrier(it.get_group());
+
+                        xmx::joint_matrix<sycl::sub_group, bf16_t, xmx::use::a,
+                                          kTm, kTk, xmx::layout::row_major> mA;
+                        xmx::joint_matrix<sycl::sub_group, bf16_t, xmx::use::b,
+                                          kTk, kTn, xmx::layout::row_major> mW;
+                        xmx::joint_matrix_load(sg, mA, local_ptr(pA + (sg_m * kTm) * kTk), (size_t)kTk);
+                        xmx::joint_matrix_load(sg, mW, local_ptr(pW + sg_n * kTn), (size_t)kTileN);
+                        xmx::joint_matrix_mad(sg, cTile, mA, mW, cTile);
+                        sycl::group_barrier(it.get_group());
+                    }
+
+                    xmx::joint_matrix_store(sg, cTile,
+                                            local_ptr(pC + (sg_m * kTm) * kTileN + sg_n * kTn),
+                                            (size_t)kTileN, xmx::layout::row_major);
+                    sycl::group_barrier(it.get_group());
+
+                    for (int idx = tid; idx < kTileM * kTileN; idx += kWg) {
+                        const int r = idx / kTileN;
+                        const int nc = idx - r * kTileN;
+                        const int mm = m0 + r;
+                        const int nn = n0 + nc;
+                        if (mm < M && nn < N) Y[(int64_t)mm * y_ld + nn] = f2bf(pC[idx]);
+                    }
+                });
+        });
+        return RAD_OK;
+    } catch (...) {
+        return RAD_E_UNSUPPORTED;
+    }
+#else
+    (void)q; (void)A; (void)a_dt; (void)AS; (void)as_dt; (void)a_grp;
+    (void)B; (void)BS; (void)bs_dt; (void)bs_rblk; (void)Y;
+    (void)M; (void)N; (void)K; (void)G; (void)a_ld; (void)as_ld; (void)b_ld; (void)bs_ld; (void)y_ld;
+    return RAD_E_UNSUPPORTED;
+#endif
+}
+
+/* ================================================================== 6) XMX Quantized MoE Grouped GEMM
+ * Mode 0 = I8, 1 = FP8, 2 = MXFP4. Tiles [16 x 32] per expert using XMX DPAS when T >= 16. */
+extern "C" int xpu_launch_moe_gemm_q_xmx(
+    sycl::queue& q, int mode, const void* A, uint32_t a_dt,
+    const void* AS, uint32_t as_dt, int a_grp,
+    const void* W0, const void* WS0, const void* W1, const void* WS1, uint32_t ws_dt,
+    const int32_t* stp, const int32_t* offp, uint16_t* Y,
+    int T, int AR, int N0, int K0, int N1, int K1, int w_grp,
+    int n_expert, int top_k, int sorted_a,
+    int64_t a_ld, int64_t as_ld, int64_t w0_es, int64_t w0_rs, int64_t ws0_es, int64_t ws0_rs,
+    int64_t w1_es, int64_t w1_rs, int64_t ws1_es, int64_t ws1_rs, int64_t y_ld) {
+#ifdef SYCL_EXT_ONEAPI_MATRIX
+    if (T < 16 || N0 != N1 || K0 != K1 || (K0 % kTk) != 0 || (w_grp % kTk) != 0 || a_grp <= 0)
+        return RAD_E_UNSUPPORTED;
+    const int N = N0, K = K0;
+    constexpr int kTileM = 16;
+    constexpr int kTileN = 32;
+    constexpr int kWg    = 4 * kSg;
+    const int nt_m = (T + kTileM - 1) / kTileM;
+    const int nt_n = (N + kTileN - 1) / kTileN;
+    const size_t nwg = (size_t)n_expert * (size_t)nt_m * (size_t)nt_n;
+    /* Cap work-group count on huge expert counts to avoid empty-expert launch bloat. */
+    if (nwg > 262144u) return RAD_E_UNSUPPORTED;
+
+    try {
+        q.submit([&](sycl::handler& h) {
+            sycl::local_accessor<bf16_t, 1> sA(sycl::range<1>(kTileM * kTk), h);
+            sycl::local_accessor<bf16_t, 1> sW(sycl::range<1>(kTk * kTileN), h);
+            sycl::local_accessor<float, 1>  sC(sycl::range<1>(kTileM * kTileN), h);
+
+            h.parallel_for(
+                sycl::nd_range<1>(sycl::range<1>(nwg * kWg), sycl::range<1>(kWg)),
+                [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(kSg)]] {
+                    const int bidx = (int)it.get_group_linear_id();
+                    const int tid  = (int)it.get_local_linear_id();
+                    const int e    = bidx / (nt_m * nt_n);
+                    const int rem  = bidx - e * (nt_m * nt_n);
+                    const int tm   = rem / nt_n;
+                    const int tn   = rem - tm * nt_n;
+
+                    const int r0 = offp[e];
+                    const int r1 = offp[e + 1];
+                    const int m_base = r0 + tm * kTileM;
+                    if (m_base >= r1) return;
+
+                    const auto sg = it.get_sub_group();
+                    const int sg_id = (int)sg.get_group_linear_id();
+                    const int sg_m  = sg_id >> 1;
+                    const int sg_n  = sg_id & 1;
+                    const int n0 = tn * kTileN;
+
+                    const int odd = e & 1;
+                    const int e_half = e >> 1;
+                    const void* wp  = odd ? W1  : W0;
+                    const void* wsp = odd ? WS1 : WS0;
+                    const int64_t wes  = odd ? w1_es  : w0_es;
+                    const int64_t wrs  = odd ? w1_rs  : w0_rs;
+                    const int64_t wses = odd ? ws1_es : ws0_es;
+                    const int64_t wsrs = odd ? ws1_rs : ws0_rs;
+
+                    bf16_t* pA = sA.get_multi_ptr<sycl::access::decorated::no>().get();
+                    bf16_t* pW = sW.get_multi_ptr<sycl::access::decorated::no>().get();
+                    float*  pC = sC.get_multi_ptr<sycl::access::decorated::no>().get();
+
+                    xmx::joint_matrix<sycl::sub_group, float, xmx::use::accumulator,
+                                      kTm, kTn, xmx::layout::dynamic> cTile;
+                    xmx::joint_matrix_fill(sg, cTile, 0.0f);
+
+                    for (int k0 = 0; k0 < K; k0 += kTk) {
+                        const int g  = k0 / w_grp;
+                        const int ag = k0 / a_grp;
+                        for (int idx = tid; idx < kTileM * kTk; idx += kWg) {
+                            const int r  = idx / kTk;
+                            const int kk = idx - r * kTk;
+                            const int row = m_base + r;
+                            bf16_t v = f32_to_bf16(0.0f);
+                            if (row < r1 && row < T) {
+                                const int stv = stp[row];
+                                const int a_row = sorted_a ? row : (stv >= 0 ? (stv / top_k) : -1);
+                                if (a_row >= 0 && a_row < AR) {
+                                    float av = 0.0f;
+                                    if (mode == 0) {
+                                        av = (float)reinterpret_cast<const int8_t*>(A)[(int64_t)a_row * a_ld + k0 + kk];
+                                    } else if (a_dt == RAD_BF16) {
+                                        av = bf2f(reinterpret_cast<const uint16_t*>(A)[(int64_t)a_row * a_ld + k0 + kk]);
+                                    } else {
+                                        av = e4m3_to_f(reinterpret_cast<const uint8_t*>(A)[(int64_t)a_row * a_ld + k0 + kk]);
+                                    }
+                                    if (AS) av *= ld_scale_any(AS, (int64_t)a_row * as_ld + ag, as_dt);
+                                    v = f32_to_bf16(av);
+                                }
+                            }
+                            pA[idx] = v;
+                        }
+                        for (int idx = tid; idx < kTk * kTileN; idx += kWg) {
+                            const int kk = idx / kTileN;
+                            const int nc = idx - kk * kTileN;
+                            const int nn = n0 + nc;
+                            bf16_t wv = f32_to_bf16(0.0f);
+                            if (nn < N) {
+                                const int64_t w_off  = (int64_t)e_half * wes  + (int64_t)nn * wrs;
+                                const int64_t ws_off = (int64_t)e_half * wses + (int64_t)nn * wsrs;
+                                float wf = 0.0f;
+                                if (mode == 0) {
+                                    wf = (float)reinterpret_cast<const int8_t*>(wp)[w_off + k0 + kk];
+                                } else if (mode == 1) {
+                                    wf = e4m3_to_f(reinterpret_cast<const uint8_t*>(wp)[w_off + k0 + kk]);
+                                } else {
+                                    const int k = k0 + kk;
+                                    const uint8_t pk = reinterpret_cast<const uint8_t*>(wp)[w_off + (k >> 1)];
+                                    const uint8_t nib = (k & 1) ? (pk >> 4) : (pk & 0xfu);
+                                    wf = fp4_to_f(nib);
+                                }
+                                if (wsp) wf *= ld_scale_any(wsp, ws_off + g, ws_dt);
+                                wv = f32_to_bf16(wf);
+                            }
+                            pW[idx] = wv;
+                        }
+                        sycl::group_barrier(it.get_group());
+
+                        xmx::joint_matrix<sycl::sub_group, bf16_t, xmx::use::a,
+                                          kTm, kTk, xmx::layout::row_major> mA;
+                        xmx::joint_matrix<sycl::sub_group, bf16_t, xmx::use::b,
+                                          kTk, kTn, xmx::layout::row_major> mW;
+                        xmx::joint_matrix_load(sg, mA, local_ptr(pA + (sg_m * kTm) * kTk), (size_t)kTk);
+                        xmx::joint_matrix_load(sg, mW, local_ptr(pW + sg_n * kTn), (size_t)kTileN);
+                        xmx::joint_matrix_mad(sg, cTile, mA, mW, cTile);
+                        sycl::group_barrier(it.get_group());
+                    }
+
+                    xmx::joint_matrix_store(sg, cTile,
+                                            local_ptr(pC + (sg_m * kTm) * kTileN + sg_n * kTn),
+                                            (size_t)kTileN, xmx::layout::row_major);
+                    sycl::group_barrier(it.get_group());
+
+                    for (int idx = tid; idx < kTileM * kTileN; idx += kWg) {
+                        const int r  = idx / kTileN;
+                        const int nc = idx - r * kTileN;
+                        const int row = m_base + r;
+                        const int nn  = n0 + nc;
+                        if (row < r1 && row < T && nn < N) {
+                            Y[(int64_t)row * y_ld + nn] = f2bf(pC[idx]);
+                        }
+                    }
+                });
+        });
+        return RAD_OK;
+    } catch (...) {
+        return RAD_E_UNSUPPORTED;
+    }
+#else
+    (void)q; (void)mode; (void)A; (void)a_dt; (void)AS; (void)as_dt; (void)a_grp;
+    (void)W0; (void)WS0; (void)W1; (void)WS1; (void)ws_dt; (void)stp; (void)offp; (void)Y;
+    (void)T; (void)AR; (void)N0; (void)K0; (void)N1; (void)K1; (void)w_grp;
+    (void)n_expert; (void)top_k; (void)sorted_a;
+    (void)a_ld; (void)as_ld; (void)w0_es; (void)w0_rs; (void)ws0_es; (void)ws0_rs;
+    (void)w1_es; (void)w1_rs; (void)ws1_es; (void)ws1_rs; (void)y_ld;
+    return RAD_E_UNSUPPORTED;
+#endif
+}
