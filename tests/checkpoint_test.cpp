@@ -2757,8 +2757,11 @@ TEST(a_gguf_q8_0_q4_k_or_q6_k_tensor_is_imported_as_its_planes) {
         REQUIRE_EQ(ckpt_resolve(ck, prog, "across", false, &w, &why), RAD_OK);
         CHECK(!w.imported && !w.ggml_blocks && !w.trivial);
         CHECK(has(w.why, "joined along a column"));
+        /* TQ1_0 (BitNet b1.58 ternary) is now imported as RAD_I2 codes + f16 [1x256] scale. */
         REQUIRE_EQ(ckpt_resolve(ck, prog, "t.tq1", false, &w, &why), RAD_OK);
-        CHECK(!w.imported && !w.ggml_blocks && !w.trivial);
+        CHECK(w.imported && w.ggml_blocks && !w.trivial);
+        CHECK_EQ(w.enc.plane[0].dtype, (uint32_t)RAD_I2);
+        CHECK_EQ(w.enc.plane[1].dtype, (uint32_t)RAD_F16);
         CHECK(has(w.why, "GGUF"));
     }
 }
