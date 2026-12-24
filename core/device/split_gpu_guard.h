@@ -15,6 +15,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <string>
 #include <vector>
 
 #if defined(RAD_HAVE_HIP) && RAD_HAVE_HIP
@@ -210,6 +212,52 @@ struct StageTuner {
         return cut;
     }
 };
+
+/* Computes pipeline-parallel stage cut boundaries [0 = cut[0] < cut[1] < ... < cut[pp] = n_layers].
+ * `spec` may be empty/"auto" (even split, or VRAM-weighted via `weights` if provided) or a
+ * comma-separated list of `pp` positive ratios/weights (e.g. "1,1" or "12,20"). */
+inline std::vector<int> compute_pp_cuts(int n_layers, int pp, const std::string& spec = "",
+                                        const std::vector<double>& weights = {}) {
+    std::vector<int> cuts;
+    if (pp <= 1 || n_layers <= 0) {
+        cuts.push_back(0);
+        cuts.push_back(std::max(0, n_layers));
+        return cuts;
+    }
+    const int stages = std::min(pp, std::max(1, n_layers));
+    std::vector<double> w;
+    if (!spec.empty() && spec != "auto") {
+        size_t pos = 0;
+        while (pos < spec.size()) {
+            size_t end = spec.find(',', pos);
+            if (end == std::string::npos) end = spec.size();
+            const double v = std::atof(spec.substr(pos, end - pos).c_str());
+            if (v > 0.0) w.push_back(v);
+            pos = end + 1;
+        }
+    }
+    if ((int)w.size() != stages) {
+        w.assign((size_t)stages, 1.0);
+        if ((int)weights.size() == stages) {
+            bool all_pos = true;
+            for (double v : weights) if (!(v > 0.0)) all_pos = false;
+            if (all_pos) w = weights;
+        }
+    }
+    double sum = 0.0;
+    for (double v : w) sum += v;
+    cuts.resize((size_t)stages + 1, 0);
+    double acc = 0.0;
+    for (int s = 1; s < stages; ++s) {
+        acc += w[(size_t)(s - 1)];
+        int c = (int)std::llround((acc / sum) * (double)n_layers);
+        const int lo = cuts[(size_t)(s - 1)] + 1;
+        const int hi = n_layers - (stages - s);
+        cuts[(size_t)s] = std::clamp(c, lo, hi);
+    }
+    cuts[(size_t)stages] = n_layers;
+    return cuts;
+}
 
 /* ================================================================== 5. RLIMIT_MEMLOCK budget */
 /* Computes safe mlock byte budget = min(rlimit_max - vm_locked, mem_avail - max(4 GiB, 5% total))

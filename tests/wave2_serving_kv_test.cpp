@@ -17,6 +17,7 @@
 #include "mem/spill_policy.h"
 #include "mem/kv_reservoir.h"
 #include "device/split_gpu_guard.h"
+#include "format/ckpt_formats.h"
 #include "sample/thinking_control.h"
 #include "sample/schema_free_text.h"
 
@@ -253,6 +254,90 @@ TEST(wave2_thinking_and_schema_free_text) {
     deep += std::string(101, ')');
     CHECK(rad::gbnf_exceeds_nesting_cap(deep, 100));
     CHECK(!rad::gbnf_exceeds_nesting_cap("root ::= \"((((((((((((((((((\" (a)", 100));
+}
+
+TEST(track5_pp_cuts_and_checkpoint_decoders) {
+    /* compute_pp_cuts: even, weighted, and explicit ratio strings. */
+    {
+        auto c = rad::split_gpu::compute_pp_cuts(64, 4, "auto");
+        REQUIRE_EQ(c.size(), 5u);
+        CHECK_EQ(c[0], 0); CHECK_EQ(c[1], 16); CHECK_EQ(c[2], 32);
+        CHECK_EQ(c[3], 48); CHECK_EQ(c[4], 64);
+
+        auto cw = rad::split_gpu::compute_pp_cuts(60, 2, "2,1");
+        REQUIRE_EQ(cw.size(), 3u);
+        CHECK_EQ(cw[0], 0); CHECK_EQ(cw[1], 40); CHECK_EQ(cw[2], 60);
+    }
+
+    /* decode_gptq_desc_act: 4-bit GPTQ v1 with reversed g_idx permutation. */
+    {
+        const int64_t N = 8, K = 16, G = 2;
+        std::vector<uint32_t> qw((size_t)(K / 8 * N), 0x88888888u); /* q = 8 everywhere */
+        std::vector<float> sc((size_t)(G * N), 1.0f);
+        for (int64_t n = 0; n < N; ++n) { sc[(size_t)n] = 0.5f; sc[(size_t)(N + n)] = 2.0f; }
+        /* v1 qzeros = 6 -> zp = 6+1 = 7 -> (q - zp) = +1.0 */
+        std::vector<uint32_t> qz((size_t)(G * (N / 8)), 0x66666666u);
+        std::vector<int32_t> gi((size_t)K);
+        for (int64_t k = 0; k < K; ++k) gi[(size_t)k] = (k < 8) ? 1 : 0; /* reversed! */
+
+        rad::SrcTensor t_qw{}, t_sc{}, t_qz{}, t_gi{};
+        t_qw.name = "w.qweight"; t_qw.rad_dtype = RAD_I32; t_qw.shape = { K / 8, N }; t_qw.data = qw.data();
+        t_sc.name = "w.scales";  t_sc.rad_dtype = RAD_F32; t_sc.shape = { G, N };     t_sc.data = sc.data();
+        t_qz.name = "w.qzeros";  t_qz.rad_dtype = RAD_I32; t_qz.shape = { G, N / 8 }; t_qz.data = qz.data();
+        t_gi.name = "w.g_idx";   t_gi.rad_dtype = RAD_I32; t_gi.shape = { K };        t_gi.data = gi.data();
+
+        std::unique_ptr<uint8_t[]> out;
+        std::vector<int64_t> sh;
+        std::string err;
+        CHECK_OK(rad::ckpt_fmt::decode_gptq_desc_act(&t_qw, &t_sc, &t_qz, &t_gi, 4, false, &out, &sh, &err));
+        REQUIRE_EQ(sh.size(), 2u);
+        CHECK_EQ(sh[0], N);
+        CHECK_EQ(sh[1], K);
+        const uint16_t* bf = reinterpret_cast<const uint16_t*>(out.get());
+        CHECK(std::fabs(rad_bf16_to_f32(bf[0]) - 2.0f) < 1e-3f);
+        CHECK(std::fabs(rad_bf16_to_f32(bf[8]) - 0.5f) < 1e-3f);
+    }
+
+    /* decode_awq_bf16: symmetric AWQ (no qzeros, zero=8) with group_size=8. */
+    {
+        const int64_t N = 8, K = 16, G = 2;
+        std::vector<uint32_t> qw((size_t)(K * (N / 8)), 0x99999999u); /* q = 9 -> (9 - 8) = +1 */
+        std::vector<float> sc((size_t)(G * N), 1.5f);
+        rad::SrcTensor t_qw{}, t_sc{};
+        t_qw.name = "w.qweight"; t_qw.rad_dtype = RAD_I32; t_qw.shape = { K, N / 8 }; t_qw.data = qw.data();
+        t_sc.name = "w.scales";  t_sc.rad_dtype = RAD_F32; t_sc.shape = { G, N };     t_sc.data = sc.data();
+
+        std::unique_ptr<uint8_t[]> out;
+        std::vector<int64_t> sh;
+        std::string err;
+        CHECK_OK(rad::ckpt_fmt::decode_awq_bf16(&t_qw, &t_sc, nullptr, false, &out, &sh, &err));
+        REQUIRE_EQ(sh.size(), 2u);
+        CHECK_EQ(sh[0], N);
+        CHECK_EQ(sh[1], K);
+        const uint16_t* bf = reinterpret_cast<const uint16_t*>(out.get());
+        CHECK(std::fabs(rad_bf16_to_f32(bf[0]) - 1.5f) < 1e-3f);
+    }
+
+    /* decode_marlin_4bit: 16x64 Marlin tile with uniform q=10 (10-8=2) and scale=0.25 -> 0.5. */
+    {
+        const int64_t K = 16, N = 64, G = 1;
+        std::vector<uint32_t> qw(128, 0xAAAAAAAAu);
+        std::vector<float> sc((size_t)(G * N), 0.25f);
+        rad::SrcTensor t_qw{}, t_sc{};
+        t_qw.name = "w.B"; t_qw.rad_dtype = RAD_I32; t_qw.shape = { 1, 128 }; t_qw.data = qw.data();
+        t_sc.name = "w.s"; t_sc.rad_dtype = RAD_F32; t_sc.shape = { G, N };   t_sc.data = sc.data();
+
+        std::unique_ptr<uint8_t[]> out;
+        std::vector<int64_t> sh;
+        std::string err;
+        CHECK_OK(rad::ckpt_fmt::decode_marlin_4bit(&t_qw, &t_sc, nullptr, nullptr, false, &out, &sh, &err));
+        REQUIRE_EQ(sh.size(), 2u);
+        CHECK_EQ(sh[0], N);
+        CHECK_EQ(sh[1], K);
+        const uint16_t* bf = reinterpret_cast<const uint16_t*>(out.get());
+        CHECK(std::fabs(rad_bf16_to_f32(bf[0]) - 0.5f) < 1e-3f);
+        CHECK(std::fabs(rad_bf16_to_f32(bf[N * K - 1]) - 0.5f) < 1e-3f);
+    }
 }
 
 }  // namespace

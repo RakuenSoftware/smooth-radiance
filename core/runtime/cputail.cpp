@@ -26,7 +26,9 @@
 #include <unistd.h>
 #include <unordered_map>
 
-#if !(defined(RAD_HAVE_HIP) && RAD_HAVE_HIP)
+#if !(defined(RAD_HAVE_HIP) && RAD_HAVE_HIP) && \
+    !(defined(RAD_HAVE_CUDA) && RAD_HAVE_CUDA) && \
+    !(defined(RAD_HAVE_XPU) && RAD_HAVE_XPU)
 extern "C" int rad_ct_wall_clock_khz(int) { return 100000; }
 extern "C" int rad_ct_post_launch(int32_t*, int32_t*, int32_t*, int, int, void* const*,
                                   const int8_t*, const float*, int, int, int, int, int, int,
@@ -1321,7 +1323,9 @@ void ct_worker(CtState& x, int id) {
 
 void Ctx::ct_open(const uint64_t* lo, const uint64_t* hi, int n) {
     if (ct_ || device_is_host()) return;
-#if !(defined(RAD_HAVE_HIP) && RAD_HAVE_HIP)
+#if !(defined(RAD_HAVE_HIP) && RAD_HAVE_HIP) && \
+    !(defined(RAD_HAVE_CUDA) && RAD_HAVE_CUDA) && \
+    !(defined(RAD_HAVE_XPU) && RAD_HAVE_XPU)
     /* The post/merge kernels are HIP-only. */
     (void)lo; (void)hi; (void)n;
 #else

@@ -34,6 +34,7 @@ TARGETS="gfx1100;gfx11-generic;gfx10-3-generic;gfx906"
 WITH_HIP="ON"
 WITH_CUDA="OFF"
 WITH_XPU="OFF"
+WITH_CPU="OFF"
 CUDA_ARCHS="60;61;75;80;86;89;90;120"
 XPU_TARGETS="spir64"
 WITH_FFMPEG="ON"
@@ -70,6 +71,8 @@ while [ $# -gt 0 ]; do
             shift; XPU_TARGETS="$1"; WITH_XPU="ON"; WITH_HIP="OFF"; WITH_CUDA="OFF" ;;
         --oneapi-path)
             shift; ONEAPI_DIR="$1" ;;
+        --cpu)
+            WITH_CPU="ON"; WITH_HIP="OFF"; WITH_CUDA="OFF"; WITH_XPU="OFF" ;;
         --preset)
             shift
             case "$1" in
@@ -80,6 +83,7 @@ while [ $# -gt 0 ]; do
                 smoothllm-cuda)           CUDA_ARCHS="60;61;75;80;86;89;90;120"; WITH_CUDA="ON"; WITH_HIP="OFF"; WITH_XPU="OFF" ;;
                 smoothllm-cuda-blackwell) CUDA_ARCHS="120"; WITH_CUDA="ON"; WITH_HIP="OFF"; WITH_XPU="OFF" ;;
                 smoothllm-xpu)            XPU_TARGETS="spir64"; WITH_XPU="ON"; WITH_HIP="OFF"; WITH_CUDA="OFF" ;;
+                smoothllm-cpu)            WITH_CPU="ON"; WITH_HIP="OFF"; WITH_CUDA="OFF"; WITH_XPU="OFF" ;;
                 *) echo "build-deb.sh: unknown preset '$1'" >&2; exit 2 ;;
             esac ;;
         --no-hip)
@@ -166,6 +170,10 @@ elif [ "$WITH_XPU" = "ON" ]; then
     DPKG_PROFILE_FLAGS="-Pxpu"
     PKG_NAME="smooth-radiance-xpu"
     echo "build-deb.sh: building smooth-radiance-xpu .deb (XPU=ON, targets=$XPU_TARGETS, ffmpeg=$WITH_FFMPEG, jobs=$JOBS)"
+elif [ "$WITH_CPU" = "ON" ]; then
+    DPKG_PROFILE_FLAGS="-Pcpu"
+    PKG_NAME="smooth-radiance-cpu"
+    echo "build-deb.sh: building smooth-radiance-cpu .deb (CPU-only, ffmpeg=$WITH_FFMPEG, jobs=$JOBS)"
 else
     echo "build-deb.sh: building smooth-radiance .deb (HIP=$WITH_HIP, targets=$TARGETS, ffmpeg=$WITH_FFMPEG, jobs=$JOBS)"
 fi

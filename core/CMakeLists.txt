@@ -132,11 +132,13 @@ if(RAD_CUDA_FOUND)
   target_sources(rad_core PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/device/cuda_blit.cu
     ${CMAKE_CURRENT_SOURCE_DIR}/sched/advance.cu
-    ${CMAKE_CURRENT_SOURCE_DIR}/runtime/wtab.cu)
+    ${CMAKE_CURRENT_SOURCE_DIR}/runtime/wtab.cu
+    ${CMAKE_CURRENT_SOURCE_DIR}/runtime/cputail.cu)
   set_source_files_properties(
     ${CMAKE_CURRENT_SOURCE_DIR}/device/cuda_blit.cu
     ${CMAKE_CURRENT_SOURCE_DIR}/sched/advance.cu
     ${CMAKE_CURRENT_SOURCE_DIR}/runtime/wtab.cu
+    ${CMAKE_CURRENT_SOURCE_DIR}/runtime/cputail.cu
     PROPERTIES LANGUAGE CUDA)
   set_target_properties(rad_core PROPERTIES
     CUDA_ARCHITECTURES "${RAD_CUDA_ARCHITECTURES}"
@@ -153,7 +155,9 @@ if(RAD_XPU_FOUND)
     ${CMAKE_CURRENT_SOURCE_DIR}/device/xpu.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/device/xpu_blit.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/sched/advance_xpu.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/runtime/wtab_xpu.cpp)
+    ${CMAKE_CURRENT_SOURCE_DIR}/runtime/wtab_xpu.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/runtime/cputail_xpu.cpp)
+  target_sources(rad_core PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/runtime/cputail_xpu.cpp)
   set_source_files_properties(${_rad_xpu_core_srcs} PROPERTIES
     COMPILE_OPTIONS "-fsycl;-ffp-contract=off;-fsycl-targets=spir64")
   target_link_options(rad_core INTERFACE -fsycl -fsycl-targets=spir64)

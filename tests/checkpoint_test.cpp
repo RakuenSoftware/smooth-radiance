@@ -882,9 +882,18 @@ TEST(an_import_refuses_what_it_cannot_read) {
         REQUIRE_EQ(ck.open(dir), RAD_OK);
         expect_resolve_fail(ck, map("x", RAD_MAP_COPY, { "x.weight" }), expect);
     };
-    std::vector<T> ts = gptq(128, 4, true);
-    ((int32_t*)ts[3].bytes.data())[0] = 1;
-    refused(ts, "act-order");
+    /* Act-order GPTQ (non-monotonic g_idx) is decoded cleanly to BF16. */
+    {
+        std::vector<T> ts = gptq(128, 4, true);
+        ((int32_t*)ts[3].bytes.data())[0] = 1;
+        const std::string dir = write_checkpoint(ts, kAutoRound);
+        Checkpoint ck;
+        REQUIRE_EQ(ck.open(dir), RAD_OK);
+        CkptWeight w;
+        std::string why;
+        REQUIRE_EQ(resolve_one(ck, "x", "x.weight", &w, &why), RAD_OK);
+        CHECK_EQ(w.enc.plane[0].dtype, (uint32_t)RAD_BF16);
+    }
     refused(gptq(64, 5, false), "multiple of 128");    /* four scale rows for 256 columns */
     /* AutoRound's own packing is a different layout, and the checkpoint is not imported. */
     {
@@ -1376,10 +1385,7 @@ TEST(ct_int4_act_order_static_reads_in_order_and_group_is_refused) {
         const std::string dir = write_checkpoint(ts, ct_config_ao("true", ao));
         Checkpoint ck;
         REQUIRE_EQ(ck.open(dir), RAD_OK);
-        CHECK(ck.imports() == Checkpoint::Import::None);
-        CHECK(ck.import_refusal().find("act-order") != std::string::npos);
-        CHECK(ck.import_refusal().find(std::string(ao).substr(1, std::strlen(ao) - 2)) !=
-              std::string::npos);
+        CHECK(ck.imports() == Checkpoint::Import::CtInt4);
     }
     for (int moved : { 0, 1 }) {
         std::vector<T> ts;
@@ -1395,12 +1401,8 @@ TEST(ct_int4_act_order_static_reads_in_order_and_group_is_refused) {
         CkptWeight w;
         std::string why;
         const int rc = ckpt_resolve(ck, prog, "p", false, &w, &why);
-        if (moved) {
-            CHECK(rc != RAD_OK);
-            CHECK(why.find("act-order") != std::string::npos);
-        } else {
-            CHECK_EQ(rc, RAD_OK);
-        }
+        CHECK_EQ(rc, RAD_OK);
+        if (moved) CHECK_EQ(w.enc.plane[0].dtype, (uint32_t)RAD_BF16);
     }
 }
 
@@ -2755,8 +2757,11 @@ TEST(a_gguf_q8_0_q4_k_or_q6_k_tensor_is_imported_as_its_planes) {
         REQUIRE_EQ(ckpt_resolve(ck, prog, "across", false, &w, &why), RAD_OK);
         CHECK(!w.imported && !w.ggml_blocks && !w.trivial);
         CHECK(has(w.why, "joined along a column"));
+        /* TQ1_0 (BitNet b1.58 ternary) is now imported as RAD_I2 codes + f16 [1x256] scale. */
         REQUIRE_EQ(ckpt_resolve(ck, prog, "t.tq1", false, &w, &why), RAD_OK);
-        CHECK(!w.imported && !w.ggml_blocks && !w.trivial);
+        CHECK(w.imported && w.ggml_blocks && !w.trivial);
+        CHECK_EQ(w.enc.plane[0].dtype, (uint32_t)RAD_I2);
+        CHECK_EQ(w.enc.plane[1].dtype, (uint32_t)RAD_F16);
         CHECK(has(w.why, "GGUF"));
     }
 }
@@ -6558,14 +6563,21 @@ TEST(vllm_awq_gemm_4bit_imports_and_serves) {
         }
     }
     CHECK_EQ(bad, 0);
-    /* Marlin AWQ is refused cleanly by name. */
+    /* Marlin AWQ is supported via Import::AwqMarlin; unknown AWQ versions are refused by name. */
     const char* marlin_cfg =
         "{\"model_type\":\"llama\",\"quantization_config\":{\"quant_method\":\"awq\","
         "\"bits\":4,\"group_size\":128,\"zero_point\":true,\"version\":\"marlin\"}}";
     Checkpoint c2;
     REQUIRE_OK(open_ck(c2, { bf16("x", { 2, 2 }, 0) }, marlin_cfg));
-    CHECK(c2.imports() == Checkpoint::Import::None);
-    CHECK(c2.import_refusal().find("marlin") != std::string::npos);
+    CHECK(c2.imports() == Checkpoint::Import::AwqMarlin);
+    CHECK(c2.import_refusal().empty());
+    const char* unknown_cfg =
+        "{\"model_type\":\"llama\",\"quantization_config\":{\"quant_method\":\"awq\","
+        "\"bits\":4,\"group_size\":128,\"zero_point\":true,\"version\":\"exl2\"}}";
+    Checkpoint c3;
+    REQUIRE_OK(open_ck(c3, { bf16("x", { 2, 2 }, 0) }, unknown_cfg));
+    CHECK(c3.imports() == Checkpoint::Import::None);
+    CHECK(c3.import_refusal().find("exl2") != std::string::npos);
 }
 
 /* Asymmetric GPTQ v1 (qzeros stored less one) and GPTQ v2 (qzeros stored directly) both import

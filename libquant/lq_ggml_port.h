@@ -89,6 +89,8 @@ enum ggml_type {
     GGML_TYPE_IQ2_S   = 22,
     GGML_TYPE_IQ4_XS  = 23,
     GGML_TYPE_IQ1_M   = 29,
+    GGML_TYPE_TQ1_0   = 34,
+    GGML_TYPE_TQ2_0   = 35,
 };
 
 /* ================================================================== ggml-common.h's blocks */
@@ -102,6 +104,19 @@ struct block_q4_0 {
     uint8_t qs[QK4_0 / 2]; // nibbles / quants
 };
 static_assert(sizeof(block_q4_0) == sizeof(ggml_half) + QK4_0 / 2, "wrong q4_0 block size/padding");
+
+struct block_tq1_0 {
+    uint8_t qs[(QK_K - 4 * QK_K / 64) / 5]; // 48 bytes: 5 trits per byte (240 values)
+    uint8_t qh[QK_K / 64];                  // 4 bytes:  4 trits per byte (16 values)
+    ggml_half d;                            // 2 bytes:  f16 scale
+};
+static_assert(sizeof(block_tq1_0) == 54, "wrong tq1_0 block size/padding");
+
+struct block_tq2_0 {
+    uint8_t qs[QK_K / 4]; // 64 bytes: 4 2-bit trits per byte (256 values)
+    ggml_half d;          // 2 bytes:  f16 scale
+};
+static_assert(sizeof(block_tq2_0) == 66, "wrong tq2_0 block size/padding");
 
 constexpr int QK4_1 = 32;
 struct block_q4_1 {

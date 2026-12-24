@@ -848,4 +848,345 @@ inline int decode_exl3(const SrcTensor* trellis, const SrcTensor* suh, const Src
     return RAD_OK;
 }
 
+/* ================================================================== 7) GPTQ desc_act (g_idx)
+ * Decodes GPTQ v1/v2 (4-bit or 8-bit) weights when `g_idx` assigns arbitrary group indices per
+ * column (`desc_act=true` / non-monotonic group order):
+ *   qweight [K*bits/32, N] i32, scales [G, N] float, qzeros [G, N*bits/32] i32 (optional if sym),
+ *   g_idx [K] i32 -> bf16 [N, K]. */
+inline int decode_gptq_desc_act(const SrcTensor* qw, const SrcTensor* sc, const SrcTensor* qz,
+                                const SrcTensor* gidx, int bits, bool gptq_v2,
+                                std::unique_ptr<uint8_t[]>* out_buf,
+                                std::vector<int64_t>* out_shape,
+                                std::string* why) {
+    auto fail = [&](int rc, const std::string& m) { if (why) *why = m; return rc; };
+    if (!qw || !sc || !gidx) return fail(RAD_E_INVAL, "gptq desc_act missing required tensor");
+    if (bits != 4 && bits != 8) return fail(RAD_E_UNSUPPORTED, "gptq desc_act supports 4 or 8 bits");
+    if (qw->rad_dtype != RAD_I32 || qw->shape.size() != 2)
+        return fail(RAD_E_FORMAT, "'" + qw->name + "' is not int32 [K*bits/32, N]");
+    if (sc->shape.size() != 2 || !is_float_dtype(sc->rad_dtype))
+        return fail(RAD_E_FORMAT, "'" + sc->name + "' is not float [G, N]");
+    const int64_t pack = 32 / bits;
+    const int64_t K = qw->shape[0] * pack;
+    const int64_t N = qw->shape[1];
+    const int64_t G = sc->shape[0];
+    if (N <= 0 || K <= 0 || G <= 0 || sc->shape[1] != N || gidx->numel() != K)
+        return fail(RAD_E_SHAPE, "'" + qw->name + "' gptq desc_act shape mismatch");
+
+    std::vector<int32_t> gi((size_t)K, 0);
+    for (int64_t k = 0; k < K; ++k) {
+        int64_t g = 0;
+        if (gidx->rad_dtype == RAD_I32) {
+            int32_t v; std::memcpy(&v, (const uint8_t*)gidx->data + k * 4, 4); g = v;
+        } else if (gidx->rad_dtype == RAD_I64) {
+            int64_t v; std::memcpy(&v, (const uint8_t*)gidx->data + k * 8, 8); g = v;
+        } else {
+            return fail(RAD_E_FORMAT, "'" + gidx->name + "' must be i32 or i64");
+        }
+        if (g < 0 || g >= G)
+            return fail(RAD_E_SHAPE, "'" + gidx->name + "' group index out of range");
+        gi[(size_t)k] = (int32_t)g;
+    }
+
+    const uint32_t* qwp = reinterpret_cast<const uint32_t*>(qw->data);
+    const uint32_t* qzp = (qz && qz->data) ? reinterpret_cast<const uint32_t*>(qz->data) : nullptr;
+    const uint32_t mask = (1u << bits) - 1u;
+    const int default_z = 1 << (bits - 1);
+    const int64_t qz_cols = qzp ? qz->shape[1] : 0;
+
+    auto raw = std::make_unique<uint8_t[]>((size_t)(N * K) * 2);
+    uint16_t* dst = reinterpret_cast<uint16_t*>(raw.get());
+    for (int64_t k = 0; k < K; ++k) {
+        const int64_t g = gi[(size_t)k];
+        const int64_t kr = k / pack;
+        const int sh_k = (int)((k % pack) * bits);
+        for (int64_t n = 0; n < N; ++n) {
+            const uint32_t wword = qwp[kr * N + n];
+            const int q = (int)((wword >> sh_k) & mask);
+            int zp = default_z;
+            if (qzp) {
+                const uint32_t zword = qzp[g * qz_cols + (n / pack)];
+                const int raw_z = (int)((zword >> ((n % pack) * bits)) & mask);
+                zp = gptq_v2 ? raw_z : (raw_z + 1);
+            }
+            const float s = load_scalar(sc, g * N + n);
+            dst[n * K + k] = rad_f32_to_bf16((float)(q - zp) * s);
+        }
+    }
+    *out_shape = { N, K };
+    *out_buf = std::move(raw);
+    return RAD_OK;
+}
+
+/* ================================================================== 8) Compressed-Tensors desc_act
+ * Decodes compressed-tensors `pack-quantized` 4-bit weights with arbitrary `weight_g_idx`:
+ *   weight_packed [N, K/8] i32, weight_scale [N, G] float, optional weight_zero_point [N/8, G] i32,
+ *   weight_g_idx [K] i32/i64 -> bf16 [N, K]. */
+inline int decode_ct_desc_act(const SrcTensor* pk, const SrcTensor* sc, const SrcTensor* zp,
+                              const SrcTensor* gidx,
+                              std::unique_ptr<uint8_t[]>* out_buf,
+                              std::vector<int64_t>* out_shape,
+                              std::string* why) {
+    auto fail = [&](int rc, const std::string& m) { if (why) *why = m; return rc; };
+    if (!pk || !sc || !gidx) return fail(RAD_E_INVAL, "ct desc_act missing required tensor");
+    if (pk->rad_dtype != RAD_I32 || pk->shape.size() != 2)
+        return fail(RAD_E_FORMAT, "'" + pk->name + "' is not int32 [N, K/8]");
+    if (sc->shape.size() != 2 || !is_float_dtype(sc->rad_dtype))
+        return fail(RAD_E_FORMAT, "'" + sc->name + "' is not float [N, G]");
+    const int64_t N = pk->shape[0];
+    const int64_t K = pk->shape[1] * 8;
+    const int64_t G = sc->shape[1];
+    if (N <= 0 || K <= 0 || G <= 0 || sc->shape[0] != N || gidx->numel() != K)
+        return fail(RAD_E_SHAPE, "'" + pk->name + "' ct desc_act shape mismatch");
+
+    std::vector<int32_t> gi((size_t)K, 0);
+    for (int64_t k = 0; k < K; ++k) {
+        int64_t g = 0;
+        if (gidx->rad_dtype == RAD_I32) {
+            int32_t v; std::memcpy(&v, (const uint8_t*)gidx->data + k * 4, 4); g = v;
+        } else if (gidx->rad_dtype == RAD_I64) {
+            int64_t v; std::memcpy(&v, (const uint8_t*)gidx->data + k * 8, 8); g = v;
+        } else {
+            return fail(RAD_E_FORMAT, "'" + gidx->name + "' must be i32 or i64");
+        }
+        if (g < 0 || g >= G) return fail(RAD_E_SHAPE, "'" + gidx->name + "' group out of range");
+        gi[(size_t)k] = (int32_t)g;
+    }
+
+    const uint32_t* pkp = reinterpret_cast<const uint32_t*>(pk->data);
+    const uint32_t* zpp = (zp && zp->data) ? reinterpret_cast<const uint32_t*>(zp->data) : nullptr;
+    auto raw = std::make_unique<uint8_t[]>((size_t)(N * K) * 2);
+    uint16_t* dst = reinterpret_cast<uint16_t*>(raw.get());
+
+    for (int64_t n = 0; n < N; ++n) {
+        for (int64_t k = 0; k < K; ++k) {
+            const int64_t g = gi[(size_t)k];
+            const uint32_t w = pkp[n * (K / 8) + (k / 8)];
+            const int q = (int)((w >> ((k & 7) * 4)) & 0xFu);
+            int z = 8;
+            if (zpp) {
+                const uint32_t zw = zpp[(n / 8) * G + g];
+                z = (int)((zw >> ((n & 7) * 4)) & 0xFu);
+            }
+            const float s = load_scalar(sc, n * G + g);
+            dst[n * K + k] = rad_f32_to_bf16((float)(q - z) * s);
+        }
+    }
+    *out_shape = { N, K };
+    *out_buf = std::move(raw);
+    return RAD_OK;
+}
+
+/* ================================================================== 9) AWQ (sym, non-128, GEMV)
+ * Decodes 4-bit AWQ checkpoints (GEMM `[K, N/8]` or GEMV `[N, K/8]`, with optional `qzeros` for
+ * symmetric AWQ where zero=8) into BF16 `[N, K]`. */
+inline int decode_awq_bf16(const SrcTensor* qw, const SrcTensor* sc, const SrcTensor* qz,
+                           bool is_gemv,
+                           std::unique_ptr<uint8_t[]>* out_buf,
+                           std::vector<int64_t>* out_shape,
+                           std::string* why) {
+    auto fail = [&](int rc, const std::string& m) { if (why) *why = m; return rc; };
+    if (!qw || !sc) return fail(RAD_E_INVAL, "awq weight missing scales");
+    if (qw->rad_dtype != RAD_I32 || qw->shape.size() != 2 || sc->shape.size() != 2 ||
+        !is_float_dtype(sc->rad_dtype))
+        return fail(RAD_E_FORMAT, "'" + qw->name + "' invalid AWQ tensor dtypes/ranks");
+
+    static constexpr int kAwqOrder[8] = { 0, 2, 4, 6, 1, 3, 5, 7 };
+    const uint32_t* qwp = reinterpret_cast<const uint32_t*>(qw->data);
+    const uint32_t* qzp = (qz && qz->data) ? reinterpret_cast<const uint32_t*>(qz->data) : nullptr;
+
+    if (is_gemv) {
+        const int64_t N = qw->shape[0];
+        const int64_t K = qw->shape[1] * 8;
+        const int64_t G = sc->shape[1];
+        if (N <= 0 || K <= 0 || G <= 0 || K % G != 0 || sc->shape[0] != N)
+            return fail(RAD_E_SHAPE, "'" + qw->name + "' AWQ GEMV shape mismatch");
+        const int64_t group = K / G;
+        auto raw = std::make_unique<uint8_t[]>((size_t)(N * K) * 2);
+        uint16_t* dst = reinterpret_cast<uint16_t*>(raw.get());
+        for (int64_t n = 0; n < N; ++n) {
+            for (int64_t k = 0; k < K; ++k) {
+                const int64_t g = k / group;
+                const uint32_t w = qwp[n * (K / 8) + (k / 8)];
+                const int q = (int)((w >> ((k & 7) * 4)) & 0xFu);
+                int z = 8;
+                if (qzp) {
+                    const uint32_t zw = qzp[n * (G / 8) + (g / 8)];
+                    z = (int)((zw >> ((g & 7) * 4)) & 0xFu);
+                }
+                const float s = load_scalar(sc, n * G + g);
+                dst[n * K + k] = rad_f32_to_bf16((float)(q - z) * s);
+            }
+        }
+        *out_shape = { N, K };
+        *out_buf = std::move(raw);
+        return RAD_OK;
+    }
+
+    const int64_t K = qw->shape[0];
+    const int64_t N = qw->shape[1] * 8;
+    const int64_t G = sc->shape[0];
+    if (N <= 0 || K <= 0 || G <= 0 || K % G != 0 || sc->shape[1] != N)
+        return fail(RAD_E_SHAPE, "'" + qw->name + "' AWQ GEMM shape mismatch");
+    const int64_t group = K / G;
+    auto raw = std::make_unique<uint8_t[]>((size_t)(N * K) * 2);
+    uint16_t* dst = reinterpret_cast<uint16_t*>(raw.get());
+    for (int64_t k = 0; k < K; ++k) {
+        const int64_t g = k / group;
+        for (int64_t nb = 0; nb < N / 8; ++nb) {
+            const uint32_t ww = qwp[k * (N / 8) + nb];
+            const uint32_t zw = qzp ? qzp[g * (N / 8) + nb] : 0x88888888u;
+            for (int j = 0; j < 8; ++j) {
+                const int64_t n = nb * 8 + kAwqOrder[j];
+                const int q = (int)((ww >> (j * 4)) & 0xFu);
+                const int z = (int)((zw >> (j * 4)) & 0xFu);
+                const float s = load_scalar(sc, g * N + n);
+                dst[n * K + k] = rad_f32_to_bf16((float)(q - z) * s);
+            }
+        }
+    }
+    *out_shape = { N, K };
+    *out_buf = std::move(raw);
+    return RAD_OK;
+}
+
+/* ================================================================== 10) GPTQ / AWQ Marlin tiles
+ * Un-shuffles vLLM / IST-DASLab Marlin 4-bit repacked tiles (`B [K/16, N*16/8]` i32) and
+ * Marlin-permuted scales back into BF16 `[N, K]`.
+ * Reference permutation: vLLM `get_perms()` (m16n8k16 tensor-core lane order + scale perm). */
+inline int decode_marlin_4bit(const SrcTensor* qw, const SrcTensor* sc, const SrcTensor* zp,
+                              const SrcTensor* gidx, bool is_awq,
+                              std::unique_ptr<uint8_t[]>* out_buf,
+                              std::vector<int64_t>* out_shape,
+                              std::string* why) {
+    auto fail = [&](int rc, const std::string& m) { if (why) *why = m; return rc; };
+    if (!qw || !sc) return fail(RAD_E_INVAL, "marlin weight missing scales");
+    if (qw->rad_dtype != RAD_I32 || qw->shape.size() != 2 || !is_float_dtype(sc->rad_dtype))
+        return fail(RAD_E_FORMAT, "'" + qw->name + "' invalid Marlin tensor dtypes/ranks");
+
+    const int64_t k_tiles = qw->shape[0];
+    const int64_t n_words = qw->shape[1];
+    if (k_tiles <= 0 || n_words <= 0 || (n_words % 2) != 0)
+        return fail(RAD_E_SHAPE, "'" + qw->name + "' invalid Marlin tile dimensions");
+    const int64_t K = k_tiles * 16;
+    const int64_t N = (n_words * 8) / 16; /* 16 rows packed into 2 words per N-col => N = n_words / 2 */
+    if (N <= 0 || (N % 64) != 0 || sc->numel() % N != 0)
+        return fail(RAD_E_SHAPE, "'" + qw->name + "' Marlin N must be a multiple of 64 matching scales");
+    const int64_t G = sc->numel() / N;
+    if (G <= 0 || (K % G != 0 && (!gidx || gidx->numel() != K)))
+        return fail(RAD_E_SHAPE, "'" + sc->name + "' Marlin scale count disagrees with K");
+
+    /* Build inverse of Marlin's 16x64 tile permutation (1024 4-bit entries = 128 uint32 words):
+     * Each 16x64 tile is laid out across 32 threads x 4 iterations x 8 nibbles in m16n8k16 order. */
+    static const auto kTileMap = []() {
+        std::array<int, 1024> perm{};
+        int idx = 0;
+        for (int i = 0; i < 32; ++i) {
+            const int row_base = (i / 4);
+            const int col_base = (i % 4) * 2;
+            for (int j = 0; j < 4; ++j) {
+                const int r = row_base + (j / 2) * 8;
+                const int c_off = (j % 2) * 8;
+                for (int k = 0; k < 2; ++k) {
+                    const int c = col_base + c_off + k;
+                    for (int n = 0; n < 4; ++n) {
+                        perm[(size_t)idx++] = r * 64 + (n * 16 + c);
+                    }
+                }
+            }
+        }
+        /* Marlin nibble interleave inside each int32: [0, 2, 4, 6, 1, 3, 5, 7]. */
+        static constexpr int kInterleave[8] = { 0, 2, 4, 6, 1, 3, 5, 7 };
+        std::array<int, 1024> out{};
+        for (int w = 0; w < 128; ++w) {
+            for (int b = 0; b < 8; ++b) {
+                out[(size_t)(w * 8 + b)] = perm[(size_t)(w * 8 + kInterleave[b])];
+            }
+        }
+        return out;
+    }();
+
+    /* Build inverse of Marlin's 64-wide scale permutation: 8 groups of 8 columns [0,1,8,9,...]. */
+    static const auto kScalePerm = []() {
+        std::array<int, 64> sp{};
+        int idx = 0;
+        for (int i = 0; i < 8; ++i) {
+            for (int j = 0; j < 4; ++j) {
+                sp[(size_t)idx++] = i + j * 8;
+                sp[(size_t)idx++] = i + j * 8 + 32;
+            }
+        }
+        return sp;
+    }();
+
+    /* Un-permute scales [G, N] from Marlin layout back to logical [G, N]. */
+    std::vector<float> scales((size_t)(G * N), 0.0f);
+    for (int64_t g = 0; g < G; ++g) {
+        for (int64_t nb = 0; nb < N; nb += 64) {
+            for (int j = 0; j < 64; ++j) {
+                scales[(size_t)(g * N + nb + kScalePerm[(size_t)j])] =
+                    load_scalar(sc, g * N + nb + j);
+            }
+        }
+    }
+
+    /* Un-permute optional 4-bit zero points [G, N/8] if asymmetric. */
+    std::vector<int> zeros;
+    if (zp && zp->data && zp->numel() >= G * (N / 8)) {
+        zeros.assign((size_t)(G * N), 8);
+        const uint32_t* zpp = reinterpret_cast<const uint32_t*>(zp->data);
+        for (int64_t g = 0; g < G; ++g) {
+            for (int64_t nb = 0; nb < N; nb += 64) {
+                for (int w = 0; w < 8; ++w) {
+                    const uint32_t word = zpp[g * (N / 8) + (nb / 8) + w];
+                    for (int b = 0; b < 8; ++b) {
+                        const int col = kScalePerm[(size_t)(w * 8 + b)];
+                        zeros[(size_t)(g * N + nb + col)] = (int)((word >> (b * 4)) & 0xFu);
+                    }
+                }
+            }
+        }
+    }
+    (void)is_awq;
+
+    const int64_t group = (G > 0 && K % G == 0) ? (K / G) : 1;
+    std::vector<int32_t> gi((size_t)K, 0);
+    if (gidx && gidx->data && gidx->numel() == K) {
+        for (int64_t k = 0; k < K; ++k) {
+            int32_t v = 0;
+            std::memcpy(&v, (const uint8_t*)gidx->data + k * 4, 4);
+            gi[(size_t)k] = std::clamp(v, (int32_t)0, (int32_t)(G - 1));
+        }
+    } else {
+        for (int64_t k = 0; k < K; ++k) gi[(size_t)k] = (int32_t)(k / group);
+    }
+
+    const uint32_t* qwp = reinterpret_cast<const uint32_t*>(qw->data);
+    auto raw = std::make_unique<uint8_t[]>((size_t)(N * K) * 2);
+    uint16_t* dst = reinterpret_cast<uint16_t*>(raw.get());
+
+    const int64_t n_tiles = N / 64;
+    for (int64_t kt = 0; kt < k_tiles; ++kt) {
+        for (int64_t nt = 0; nt < n_tiles; ++nt) {
+            const uint32_t* tile_words = qwp + kt * n_words + nt * 128;
+            for (int w = 0; w < 128; ++w) {
+                const uint32_t word = tile_words[w];
+                for (int b = 0; b < 8; ++b) {
+                    const int pos = kTileMap[(size_t)(w * 8 + b)];
+                    const int64_t k = kt * 16 + (pos / 64);
+                    const int64_t n = nt * 64 + (pos % 64);
+                    const int q = (int)((word >> (b * 4)) & 0xFu);
+                    const int64_t g = gi[(size_t)k];
+                    const int z = zeros.empty() ? 8 : zeros[(size_t)(g * N + n)];
+                    const float s = scales[(size_t)(g * N + n)];
+                    dst[n * K + k] = rad_f32_to_bf16((float)(q - z) * s);
+                }
+            }
+        }
+    }
+
+    *out_shape = { N, K };
+    *out_buf = std::move(raw);
+    return RAD_OK;
+}
+
 }  // namespace rad::ckpt_fmt

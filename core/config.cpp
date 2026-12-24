@@ -654,6 +654,10 @@ const std::vector<ConfigOpt>& config_opts() {
                 [](const Config& c) { return joined_vec(c.kernel_hierarchy, "every library found"); }),
 
         opt_int("--tp", "N", "tensor-parallel ranks", &Config::tp, 1, INT32_MAX),
+        opt_int("--pp", "N", "pipeline-parallel stages (layer split across GPUs)", &Config::pp, 1, 64),
+        opt_str("--pp-split", "SPEC",
+                "pipeline stage layer split: auto (default, balanced/StageTuner) or comma-separated weights (e.g. 12,20)",
+                &Config::pp_split),
         opt_bin("--tp-wire", "MODE",
                 "cross-rank all-reduce payload: exact (default) or wht6, a\n"
                 "lossy wire: rotated 6-bit at 2 ranks, tiered int8 at 3\n"
