@@ -753,6 +753,7 @@ private:
     int      record_pass(const RadBatch* b, uint64_t key, PassTape* out);
     int      play_pass(PassTape& t);
     void     tape_cut();                        /* while recording: close the current play step */
+    void     tape_pause(bool on);               /* joins lane 1 before pausing a recorded pass */
     /* While recording: `st` becomes a host step that re-runs at every play. Closes the current
      * play step, appends `st` on this lane, and runs `run` with the device tape paused. */
     template <class F> int tape_host(TapeStep st, F&& run) {

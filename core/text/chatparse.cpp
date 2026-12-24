@@ -1055,8 +1055,19 @@ static bool loose_argument(std::string_view s, size_t at, size_t end, std::strin
         const size_t gt_c = sub.find('>', cand);
         if (gt_c != std::string_view::npos && gt_c + 1 < sub.size() &&
             sub.compare(cand, gt_c - cand + 1, "</parameter>") == 0) {
-            const int cls = classify_qwen_param_close(sub.substr(gt_c + 1));
-            if (cls == -1) {
+            std::string_view rem = sub.substr(gt_c + 1);
+            while (!rem.empty() && (rem[0] == ' ' || rem[0] == '\t' || rem[0] == '\r' || rem[0] == '\n'))
+                rem.remove_prefix(1);
+            const std::string dsml_param = "<" + std::string(kDsml) + " parameter";
+            const std::string dsml_inv   = "</" + std::string(kDsml) + " invoke";
+            const bool dsml_next =
+                rem.empty() ||
+                rem.starts_with("<parameter ") || rem.starts_with("<parameter\t") ||
+                rem.starts_with(dsml_param) ||
+                rem.starts_with("</invoke") || rem.starts_with(dsml_inv) ||
+                rem.starts_with("</calls") ||
+                classify_qwen_param_close(sub.substr(gt_c + 1)) != -1;
+            if (!dsml_next) {
                 /* Literal "</parameter>" inside code/HTML content, not an actual XML close tag. */
                 scan = gt_c + 1;
                 continue;

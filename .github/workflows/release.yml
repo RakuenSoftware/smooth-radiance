@@ -97,11 +97,7 @@ jobs:
             -DRAD_WITH_CUDA=OFF \
             -DRAD_WITH_XPU=OFF \
             -DRAD_BUILD_TESTS=ON
-          cmake --build build-host --parallel "$(nproc)" --target \
-            libref libavx libquant spechub glm rad-schemas \
-            kernel_table_selftest gpu_kernel_parity_device_test \
-            rad_suite_core rad_suite_format rad_suite_sched rad_suite_standalone \
-            ref_test runtime_test
+          cmake --build build-host --parallel "$(nproc)"
           ccache -s || true
 
       - name: Run fast-tier CTest guardrails
@@ -110,8 +106,7 @@ jobs:
           RAD_TEST_CPU_BUDGET_SCALE: "4"
         run: |
           set -euo pipefail
-          ctest --test-dir build-host --output-on-failure --parallel "$(nproc)" -R \
-            '^(gpu_kernel_audit|plugin_symbols|kernel_table_selftest|kernel_schema_sync|ops_doc|dashboard_page|artifact_sums|page_rules|isa_tools|abi_layout_test|build_test|config_test|kernel_contract_test|plugin_test|plugin_options_test|issue_div_test|kv_window_test|kv_prefix_state_test|kv_i4r_test|engine_memory_guard_test|gpu_family_test|gguf_pair_test|encoding_test|format_test|checkpoint_test|hf_model_test|recipe_test|quant_test|quant_algo_test|quant_m2xfp_test|quant_ggml_test|strata_opt_test|wave2_ggml_pool_test|wave2_kernels_test|wave2_serving_kv_test|wave2_spec_diag_test|wave3_ninfer_test|wave4_wiring_residual_test|ref_test|runtime_test|gpu_kernel_parity_device_test)$'
+          ctest --test-dir build-host --output-on-failure -L '^fast$' --parallel "$(nproc)"
 
   build-deb:
     name: Build bare-metal smooth-radiance .deb (Debian Trixie amd64)

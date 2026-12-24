@@ -1174,6 +1174,17 @@ void Ctx::tape_cut() {
     rec_mark_ = m;
 }
 
+void Ctx::tape_pause(bool on) {
+    if (on && rec_ && (lane1_pending_ || lane1_used_)) {
+        const int prev = lane_;
+        lane_ = 0;
+        const int lj = lane_join(1, 0);
+        if (lj < 0 && step_status_ >= 0) step_status_ = lj;
+        lane_ = prev;
+    }
+    rad::tape_pause(on);
+}
+
 void Ctx::tape_drop(PassTape& t) {
     if (t.dev) tape_destroy(t.dev);
     t.dev = nullptr;

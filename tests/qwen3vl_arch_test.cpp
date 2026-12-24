@@ -129,7 +129,19 @@ TEST(plain_norm_cannot_drop_a_folded_residual_or_collective) {
     ActQ act{}; act.x = decl_b(&b, "output", RAD_BF16, {g.max_tok, g.n_embd});
     NormQuant norm;
     CHECK_EQ(norm.declare(&b, g, gain, input, act, g.n_embd, input), (int)RAD_OK);
-    CHECK(norm.op_add != 0);
+    CHECK(norm.add_norm_fused || norm.op_add != 0);
+    {
+        RadBuilder b_unfused;
+        b_unfused.undeclared.insert("add_rmsnorm");
+        const auto in_u = decl_b(&b_unfused, "input", RAD_BF16, {g.max_tok, g.n_embd});
+        const auto g_u  = decl_w(&b_unfused, "norm.weight", RAD_F32, {g.n_embd},
+                                 RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_model());
+        ActQ act_u{}; act_u.x = decl_b(&b_unfused, "output", RAD_BF16, {g.max_tok, g.n_embd});
+        NormQuant norm_u;
+        CHECK_EQ(norm_u.declare(&b_unfused, g, g_u, in_u, act_u, g.n_embd, in_u), (int)RAD_OK);
+        CHECK(!norm_u.add_norm_fused);
+        CHECK(norm_u.op_add != 0);
+    }
     CHECK_EQ(norm.declare(&b, g, gain, input, act, g.n_embd, 0, 0, kArExact), (int)RAD_E_INVAL);
     CHECK_EQ(norm.declare(&b, g, gain, input, act, g.n_embd), (int)RAD_OK);
 }

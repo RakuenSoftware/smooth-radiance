@@ -273,7 +273,9 @@ int c_props(int device, RadDeviceProps* out) {
     out->n_cu            = p.multiProcessorCount;
     out->warp_size       = p.warpSize > 0 ? p.warpSize : 32;
     out->vram_bytes      = (int64_t)p.totalGlobalMem;
-    out->lds_bytes       = (int64_t)p.sharedMemPerBlock;
+    out->lds_bytes       = (int64_t)(p.sharedMemPerBlockOptin > p.sharedMemPerBlock
+                                         ? p.sharedMemPerBlockOptin
+                                         : p.sharedMemPerBlock);
     out->is_host_backend = 0;
     out->unified         = c_integrated(device);
 
@@ -819,7 +821,18 @@ int c_event_wait(RadStream s, RadEvent e) {
     if (!e) return RAD_E_INVAL;
     RAD_TRY(check_stream(s, "rad_event_wait"));
     auto* wrap = reinterpret_cast<CudaEvent*>(e);
-    CUDA_TRY(cudaStreamWaitEvent(reinterpret_cast<cudaStream_t>(s), wrap->ev, 0));
+    cudaStream_t cs = reinterpret_cast<cudaStream_t>(s);
+    unsigned int flags = 0;
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 11010
+    if (wrap->flags & RAD_EVENT_HOST_WAIT) {
+        cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(cs, &cap_st) == cudaSuccess &&
+            cap_st != cudaStreamCaptureStatusNone) {
+            flags = cudaEventWaitExternal;
+        }
+    }
+#endif
+    CUDA_TRY(cudaStreamWaitEvent(cs, wrap->ev, flags));
     return RAD_OK;
 }
 
@@ -1007,7 +1020,10 @@ int c_link_hold(RadStream s, int on) {
     cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
     if (cudaStreamIsCapturing(reinterpret_cast<cudaStream_t>(s), &cap_st) == cudaSuccess &&
         cap_st != cudaStreamCaptureStatusNone) {
-        return RAD_OK;
+        /* Do not touch the host-observed parity word inside a CUDA Graph, and return > 0 on
+         * acquire (`on == 1`) so the caller omits `link_gate` from collectives rather than
+         * capturing an unbalanced decrement that stalls DMA on every odd replay. */
+        return on == 1 ? 1 : RAD_OK;
     }
     const int dev = stream_device(s);
     if (dev < 0 || dev >= kMaxCudaDevices) return RAD_E_INVAL;
@@ -1407,7 +1423,12 @@ static int c_vmem_map_one(void* addr, int64_t bytes, int dev) {
 int c_vmem_protect(void* addr, int64_t bytes) {
     const VmmFns& v = vmm_fns();
     if (!v.ok || !addr || bytes <= 0) return RAD_E_INVAL;
-    const int dev = current_cuda_device();
+    int dev = current_cuda_device();
+    {
+        std::lock_guard<std::mutex> lk(g_vmm_mu);
+        auto it = g_vmm_maps.find(reinterpret_cast<uintptr_t>(addr));
+        if (it != g_vmm_maps.end() && it->second.device >= 0) dev = it->second.device;
+    }
     CUmemAccessDesc access[kMaxCudaDevices]{};
     size_t n_acc = 0;
     access[n_acc].location.type = CU_MEM_LOCATION_TYPE_DEVICE;
@@ -1452,12 +1473,28 @@ int c_vmem_swap(void* a, void* b, int64_t bytes) {
         ma = ita->second;
         mb = itb->second;
     }
-    if (v.unmap(static_cast<CUdeviceptr>(ua), (size_t)bytes) != CUDA_SUCCESS ||
-        v.unmap(static_cast<CUdeviceptr>(ub), (size_t)bytes) != CUDA_SUCCESS)
+    if (v.unmap(static_cast<CUdeviceptr>(ua), (size_t)bytes) != CUDA_SUCCESS)
         return RAD_E_DEVICE;
-    if (v.map(static_cast<CUdeviceptr>(ua), (size_t)bytes, 0, mb.handle, 0) != CUDA_SUCCESS ||
-        v.map(static_cast<CUdeviceptr>(ub), (size_t)bytes, 0, ma.handle, 0) != CUDA_SUCCESS)
+    if (v.unmap(static_cast<CUdeviceptr>(ub), (size_t)bytes) != CUDA_SUCCESS) {
+        (void)v.map(static_cast<CUdeviceptr>(ua), (size_t)bytes, 0, ma.handle, 0);
+        (void)c_vmem_protect(a, bytes);
         return RAD_E_DEVICE;
+    }
+    if (v.map(static_cast<CUdeviceptr>(ua), (size_t)bytes, 0, mb.handle, 0) != CUDA_SUCCESS) {
+        (void)v.map(static_cast<CUdeviceptr>(ua), (size_t)bytes, 0, ma.handle, 0);
+        (void)v.map(static_cast<CUdeviceptr>(ub), (size_t)bytes, 0, mb.handle, 0);
+        (void)c_vmem_protect(a, bytes);
+        (void)c_vmem_protect(b, bytes);
+        return RAD_E_DEVICE;
+    }
+    if (v.map(static_cast<CUdeviceptr>(ub), (size_t)bytes, 0, ma.handle, 0) != CUDA_SUCCESS) {
+        (void)v.unmap(static_cast<CUdeviceptr>(ua), (size_t)bytes);
+        (void)v.map(static_cast<CUdeviceptr>(ua), (size_t)bytes, 0, ma.handle, 0);
+        (void)v.map(static_cast<CUdeviceptr>(ub), (size_t)bytes, 0, mb.handle, 0);
+        (void)c_vmem_protect(a, bytes);
+        (void)c_vmem_protect(b, bytes);
+        return RAD_E_DEVICE;
+    }
     {
         std::lock_guard<std::mutex> lk(g_vmm_mu);
         g_vmm_maps[ua] = mb;
