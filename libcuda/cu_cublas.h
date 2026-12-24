@@ -34,10 +34,14 @@ void rad_cu_cublas_shutdown(void);
  * Returns 0 on success, negative RAD_E_* on failure. */
 int rad_cu_cublas_gemm_bf16(const void* A, int lda, const void* B, int ldb, void* Y, int ldy,
                             int M, int N, int K, cudaStream_t stream);
+int rad_cu_cublas_gemm_bf16_beta(const void* A, int lda, const void* B, int ldb, void* Y, int ldy,
+                                 int M, int N, int K, float beta, cudaStream_t stream);
 int rad_cu_cublas_gemm_f16(const void* A, int lda, const void* B, int ldb, void* Y, int ldy,
                            int M, int N, int K, cudaStream_t stream);
 int rad_cu_cublas_gemm_bf16_f32(const void* A, int lda, const void* B, int ldb, float* Y, int ldy,
                                 int M, int N, int K, cudaStream_t stream);
+int rad_cu_cublas_gemm_f32(const void* A, int lda, const void* B, int ldb, float* Y, int ldy,
+                           int M, int N, int K, cudaStream_t stream);
 
 #ifdef __cplusplus
 }

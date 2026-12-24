@@ -30,6 +30,7 @@ set(CU_HOST_SOURCES
 set(CU_DEVICE_SOURCES
   cu_elem.cu
   cu_gemm_bf16.cu
+  cu_lora.cu
   cu_logits.cu
   cu_gemm_q.cu
   cu_quant_had.cu

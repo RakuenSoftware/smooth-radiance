@@ -27,7 +27,7 @@ int cu_ada_launch_gemm_fp8a8(
  *   - M <= 16: 1-warp-per-row 16B streaming decode GEMV with HW cvt.rn.f16x2.e4m3x2 & PDL2 */
 int cu_ada_launch_gemm_mxfp8a8(
     cudaStream_t cs,
-    const uint8_t* A, const float* AS, int a_grp,
+    const uint8_t* A, const void* AS, uint32_t as_dt, int a_grp,
     const uint8_t* B, const uint8_t* BS, uint16_t* Y,
     int M, int N, int K, int a_ld, int b_ld, int y_ld, int as_ld, int bs_ld);
 

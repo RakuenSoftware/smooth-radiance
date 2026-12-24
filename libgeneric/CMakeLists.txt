@@ -71,6 +71,7 @@ set(GEN_SRC
   ${CMAKE_CURRENT_SOURCE_DIR}/gen_gemm_bf16_nt_bias.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/gen_gdn_conv_w4_h128_bf16.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/gen_attn_cross.hip
+  ${CMAKE_CURRENT_SOURCE_DIR}/gen_lora_shrink.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/gen_lora_expand.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/gen_hc.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/gen_moe_scatter.hip

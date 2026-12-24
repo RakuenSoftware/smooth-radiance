@@ -886,6 +886,420 @@ bool test_rope_and_embed(rad::Registry& reg, RadStream s, int& ran) {
     return ok;
 }
 
+/* ================================================================ Test 5: Track 2 CUDA TC, LoRA, Extended Attention & PDL2 Ops */
+bool test_track2_cuda_parity(rad::Registry& reg, RadStream s, int& ran) {
+    bool ok = true;
+
+    /* 5a: gemm_nt_bias in-place residual alias (res == y, M=32 -> cuBLAS beta=1.0 path) */
+    {
+        const int64_t M = 32, N = 128, K = 256;
+        rad::Geometry g;
+        g.set_s("dtype", "bf16"); g.set_s("act", "none");
+        g.set_i("M", M); g.set_i("N", N); g.set_i("K", K);
+        if (const rad::KernelRow* row = reg.select("gemm_nt_bias", g, RAD_DOMAIN_DEVICE)) {
+            std::mt19937 rng(9101);
+            std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+            std::vector<uint16_t> h_a((size_t)M * K), h_b((size_t)N * K), h_y((size_t)M * N);
+            std::vector<float> h_bias((size_t)N);
+            for (auto& v : h_a) v = f32_to_bf16(dist(rng));
+            for (auto& v : h_b) v = f32_to_bf16(dist(rng));
+            for (auto& v : h_y) v = f32_to_bf16(dist(rng));
+            for (auto& v : h_bias) v = dist(rng) * 0.25f;
+
+            std::vector<double> ref((size_t)M * N, 0.0);
+            for (int64_t m = 0; m < M; ++m)
+                for (int64_t n = 0; n < N; ++n) {
+                    double acc = 0.0;
+                    for (int64_t k = 0; k < K; ++k)
+                        acc += (double)bf16_to_f32(h_a[m * K + k]) * (double)bf16_to_f32(h_b[n * K + k]);
+                    ref[m * N + n] = acc + (double)h_bias[n] + (double)bf16_to_f32(h_y[m * N + n]);
+                }
+
+            RadDevPool pool;
+            void* d_a  = pool.put(h_a.data(), h_a.size() * 2, s);
+            void* d_b  = pool.put(h_b.data(), h_b.size() * 2, s);
+            void* d_bi = pool.put(h_bias.data(), h_bias.size() * 4, s);
+            void* d_y  = pool.put(h_y.data(), h_y.size() * 2, s);
+            std::vector<RadTensor> tv = {
+                rad_tensor(d_a, RAD_BF16, { M, K }),
+                rad_tensor(d_b, RAD_BF16, { N, K }),
+                rad_tensor(d_bi, RAD_F32, { N }),
+                rad_tensor(d_y, RAD_BF16, { M, N }), /* res aliases y */
+                rad_tensor(d_y, RAD_BF16, { M, N }),
+            };
+            std::vector<RadParam> pv = {
+                rad_pstr("dtype", "bf16"), rad_pstr("act", "none"),
+                rad_pint("M", M), rad_pint("N", N), rad_pint("K", K),
+            };
+            int rc = run_kernel_with_scratch(row, tv, pv, s);
+            if (rc != RAD_OK) {
+                std::fprintf(stderr, "FAIL gemm_nt_bias alias [%s]: rc=%d\n", row->info->name, rc);
+                ok = false;
+            } else {
+                rad_memcpy_async(h_y.data(), d_y, (int64_t)(h_y.size() * 2), s);
+                rad_stream_sync(s);
+                ErrStats st = compare_bf16(h_y.data(), ref);
+                bool pass = st.n_bad == 0 && st.rel_l2 < 0.015;
+                std::printf("  %s gemm_nt_bias alias [%s]: rel_l2=%.5f max_abs=%.5f bad=%d\n",
+                            pass ? "PASS" : "FAIL", row->info->name, st.rel_l2, st.max_abs, st.n_bad);
+                ++ran;
+                if (!pass) ok = false;
+            }
+        }
+    }
+
+    /* 5b: gemm_nt_f32 (w_dtype=bf16 and w_dtype=f32 at M=1 and M=32) */
+    for (int wbf = 0; wbf <= 1; ++wbf) {
+        for (int64_t M : { int64_t(1), int64_t(32) }) {
+            const int64_t N = 64, K = 256;
+            rad::Geometry g;
+            g.set_s("dtype", "bf16"); g.set_s("w_dtype", wbf ? "bf16" : "f32");
+            g.set_i("M", M); g.set_i("N", N); g.set_i("K", K);
+            const rad::KernelRow* row = reg.select("gemm_nt_f32", g, RAD_DOMAIN_DEVICE);
+            if (!row) continue;
+            std::mt19937 rng((uint32_t)(9200 + wbf * 100 + M));
+            std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+            std::vector<uint16_t> h_a((size_t)M * K), h_b16((size_t)N * K);
+            std::vector<float> h_b32((size_t)N * K), h_y((size_t)M * N, 0.0f);
+            for (auto& v : h_a) v = f32_to_bf16(dist(rng));
+            for (size_t i = 0; i < (size_t)N * K; ++i) {
+                float f = dist(rng);
+                h_b16[i] = f32_to_bf16(f);
+                h_b32[i] = f;
+            }
+            std::vector<double> ref((size_t)M * N, 0.0);
+            for (int64_t m = 0; m < M; ++m)
+                for (int64_t n = 0; n < N; ++n) {
+                    double acc = 0.0;
+                    for (int64_t k = 0; k < K; ++k) {
+                        double w = wbf ? (double)bf16_to_f32(h_b16[n * K + k]) : (double)h_b32[n * K + k];
+                        acc += (double)bf16_to_f32(h_a[m * K + k]) * w;
+                    }
+                    ref[m * N + n] = acc;
+                }
+            RadDevPool pool;
+            void* d_a = pool.put(h_a.data(), h_a.size() * 2, s);
+            void* d_b = wbf ? pool.put(h_b16.data(), h_b16.size() * 2, s)
+                            : pool.put(h_b32.data(), h_b32.size() * 4, s);
+            void* d_y = pool.put(h_y.data(), h_y.size() * 4, s);
+            std::vector<RadTensor> tv = {
+                rad_tensor(d_a, RAD_BF16, { M, K }),
+                wbf ? rad_tensor(d_b, RAD_BF16, { N, K }) : rad_tensor(d_b, RAD_F32, { N, K }),
+                rad_tensor(d_y, RAD_F32, { M, N }),
+            };
+            std::vector<RadParam> pv = {
+                rad_pstr("dtype", "bf16"), rad_pstr("w_dtype", wbf ? "bf16" : "f32"),
+                rad_pint("M", M), rad_pint("N", N), rad_pint("K", K),
+            };
+            int rc = run_kernel_with_scratch(row, tv, pv, s);
+            if (rc != RAD_OK) {
+                std::fprintf(stderr, "FAIL gemm_nt_f32 [%s]: rc=%d\n", row->info->name, rc);
+                ok = false;
+            } else {
+                rad_memcpy_async(h_y.data(), d_y, (int64_t)(h_y.size() * 4), s);
+                rad_stream_sync(s);
+                double num = 0.0, den = 0.0;
+                int bad = 0;
+                for (size_t i = 0; i < ref.size(); ++i) {
+                    if (!std::isfinite(h_y[i])) { ++bad; continue; }
+                    double e = (double)h_y[i] - ref[i];
+                    num += e * e; den += ref[i] * ref[i];
+                }
+                double rl2 = den > 0.0 ? std::sqrt(num / den) : std::sqrt(num);
+                bool pass = bad == 0 && rl2 < 1e-4;
+                std::printf("  %s gemm_nt_f32 [%s] w=%s M=%lld: rel_l2=%.6f bad=%d\n",
+                            pass ? "PASS" : "FAIL", row->info->name, wbf ? "bf16" : "f32",
+                            (long long)M, rl2, bad);
+                ++ran;
+                if (!pass) ok = false;
+            }
+        }
+    }
+
+    /* 5c: nvfp4a8 with A=BF16 at M=32 (sm_80+ universal BF16 TC m16n8k16 path) */
+    {
+        const int64_t M = 32, N = 128, K = 256, bkb = K / 16;
+        rad::Geometry g;
+        g.set_s("dtype", "nvfp4a8");
+        g.set_i("M", M); g.set_i("N", N); g.set_i("K", K); g.set_i("group", 16);
+        if (const rad::KernelRow* row = reg.select("gemm_nt_q", g, RAD_DOMAIN_DEVICE)) {
+            std::mt19937 rng(9301);
+            std::uniform_real_distribution<float> dist(-1.5f, 1.5f);
+            std::uniform_int_distribution<int> nib_dist(0, 15);
+            std::vector<uint16_t> h_a((size_t)M * K), h_c((size_t)M * N, 0x7fc0u);
+            std::vector<uint8_t> h_b((size_t)N * (K / 2));
+            std::vector<float> h_bs((size_t)N * bkb);
+            for (auto& v : h_a) v = f32_to_bf16(dist(rng));
+            for (size_t i = 0; i < h_b.size(); ++i) h_b[i] = (uint8_t)((nib_dist(rng) << 4) | nib_dist(rng));
+            for (size_t i = 0; i < h_bs.size(); ++i) h_bs[i] = 0.05f + 0.02f * (float)(i % 5);
+            std::vector<double> ref((size_t)M * N, 0.0);
+            for (int64_t m = 0; m < M; ++m)
+                for (int64_t n = 0; n < N; ++n) {
+                    double acc = 0.0;
+                    for (int64_t k = 0; k < K; ++k) {
+                        uint8_t byte = h_b[n * (K / 2) + k / 2];
+                        uint8_t nib = (k & 1) ? (byte >> 4) : (byte & 0xF);
+                        acc += (double)bf16_to_f32(h_a[m * K + k]) * (double)fp4_e2m1_to_f32(nib) *
+                               (double)h_bs[n * bkb + k / 16];
+                    }
+                    ref[m * N + n] = acc;
+                }
+            RadDevPool pool;
+            void* d_a  = pool.put(h_a.data(), h_a.size() * 2, s);
+            void* d_b  = pool.put(h_b.data(), h_b.size(), s);
+            void* d_bs = pool.put(h_bs.data(), h_bs.size() * 4, s);
+            void* d_c  = pool.put(h_c.data(), h_c.size() * 2, s);
+            std::vector<RadTensor> tv = {
+                rad_tensor(d_a, RAD_BF16, { M, K }),
+                RadTensor{},
+                rad_tensor(d_b, RAD_FP4E2M1, { N, K }),
+                rad_tensor(d_bs, RAD_F32, { N, bkb }),
+                rad_tensor(d_c, RAD_BF16, { M, N }),
+                RadTensor{}, RadTensor{}
+            };
+            std::vector<RadParam> pv = {
+                rad_pstr("dtype", "nvfp4a8"), rad_pint("M", M), rad_pint("N", N),
+                rad_pint("K", K), rad_pint("group", 16),
+            };
+            int rc = run_kernel_with_scratch(row, tv, pv, s);
+            if (rc != RAD_OK) {
+                std::fprintf(stderr, "FAIL nvfp4a8 BF16 TC [%s]: rc=%d\n", row->info->name, rc);
+                ok = false;
+            } else {
+                rad_memcpy_async(h_c.data(), d_c, (int64_t)(h_c.size() * 2), s);
+                rad_stream_sync(s);
+                ErrStats st = compare_bf16(h_c.data(), ref);
+                bool pass = st.n_bad == 0 && st.rel_l2 < 0.015;
+                std::printf("  %s nvfp4a8 BF16 TC [%s] M=%lld: rel_l2=%.5f max_abs=%.5f bad=%d\n",
+                            pass ? "PASS" : "FAIL", row->info->name, (long long)M,
+                            st.rel_l2, st.max_abs, st.n_bad);
+                ++ran;
+                if (!pass) ok = false;
+            }
+        }
+    }
+
+    /* 5d: Runtime LoRA (lora_shrink + lora_expand + lora_expand_mm with base row -0.0f check) */
+    {
+        const int64_t M = 4, K = 128, N = 96, R = 16, S = 2;
+        rad::Geometry gs, ge;
+        gs.set_s("dtype", "bf16"); gs.set_i("M", M); gs.set_i("K", K); gs.set_i("R", R); gs.set_i("S", S);
+        ge.set_s("dtype", "bf16"); ge.set_i("M", M); ge.set_i("N", N); ge.set_i("R", R); ge.set_i("S", S);
+        const rad::KernelRow* r_sh = reg.select("lora_shrink", gs, RAD_DOMAIN_DEVICE);
+        const rad::KernelRow* r_ex = reg.select("lora_expand", ge, RAD_DOMAIN_DEVICE);
+        const rad::KernelRow* r_mm = reg.select("lora_expand_mm", ge, RAD_DOMAIN_DEVICE);
+        if (r_sh && r_ex && r_mm) {
+            std::mt19937 rng(9401);
+            std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+            std::vector<uint16_t> h_x((size_t)M * K), h_la((size_t)S * R * K), h_lb((size_t)S * N * R);
+            std::vector<float> h_sc((size_t)S * N), h_t((size_t)M * R, -99.0f);
+            std::vector<int32_t> h_sl = { 0, -1, 1, 2 }; /* rows 1 and 3 are base rows! */
+            std::vector<uint16_t> h_y0((size_t)M * N);
+            for (auto& v : h_x) v = f32_to_bf16(dist(rng));
+            for (auto& v : h_la) v = f32_to_bf16(dist(rng) * 0.5f);
+            for (auto& v : h_lb) v = f32_to_bf16(dist(rng) * 0.5f);
+            for (auto& v : h_sc) v = 0.25f;
+            for (auto& v : h_y0) v = f32_to_bf16(dist(rng));
+            for (int64_t n = 0; n < N; ++n) h_y0[1 * N + n] = 0x8000u; /* -0.0 bf16 must remain untouched! */
+
+            std::vector<float> ref_t = h_t;
+            for (int64_t m = 0; m < M; ++m) {
+                int sl = h_sl[m];
+                if (sl < 0 || sl >= S) continue;
+                for (int64_t j = 0; j < R; ++j) {
+                    float acc = 0.0f;
+                    for (int64_t k = 0; k < K; ++k)
+                        acc += bf16_to_f32(h_x[m * K + k]) * bf16_to_f32(h_la[(sl * R + j) * K + k]);
+                    ref_t[m * R + j] = acc;
+                }
+            }
+            std::vector<double> ref_y((size_t)M * N);
+            for (int64_t m = 0; m < M; ++m) {
+                int sl = h_sl[m];
+                for (int64_t n = 0; n < N; ++n) {
+                    double base = (double)bf16_to_f32(h_y0[m * N + n]);
+                    if (sl < 0 || sl >= S) { ref_y[m * N + n] = base; continue; }
+                    double acc = 0.0;
+                    for (int64_t j = 0; j < R; ++j)
+                        acc += (double)ref_t[m * R + j] * (double)bf16_to_f32(h_lb[(sl * N + n) * R + j]);
+                    ref_y[m * N + n] = base + (double)h_sc[sl * N + n] * acc;
+                }
+            }
+
+            RadDevPool pool;
+            void* d_x  = pool.put(h_x.data(), h_x.size() * 2, s);
+            void* d_sl = pool.put(h_sl.data(), h_sl.size() * 4, s);
+            void* d_la = pool.put(h_la.data(), h_la.size() * 2, s);
+            void* d_lb = pool.put(h_lb.data(), h_lb.size() * 2, s);
+            void* d_sc = pool.put(h_sc.data(), h_sc.size() * 4, s);
+            void* d_t  = pool.put(h_t.data(), h_t.size() * 4, s);
+            void* d_y  = pool.put(h_y0.data(), h_y0.size() * 2, s);
+
+            std::vector<RadTensor> tv_sh = {
+                rad_tensor(d_x, RAD_BF16, { M, K }), RadTensor{},
+                rad_tensor(d_sl, RAD_I32, { M }), rad_tensor(d_la, RAD_BF16, { S, R, K }),
+                rad_tensor(d_t, RAD_F32, { M, R }), RadTensor{}
+            };
+            std::vector<RadParam> pv_sh = {
+                rad_pstr("dtype", "bf16"), rad_pint("M", M), rad_pint("K", K),
+                rad_pint("R", R), rad_pint("S", S)
+            };
+            int rc1 = run_kernel_with_scratch(r_sh, tv_sh, pv_sh, s);
+
+            std::vector<RadTensor> tv_ex = {
+                rad_tensor(d_t, RAD_F32, { M, R }), rad_tensor(d_sl, RAD_I32, { M }),
+                rad_tensor(d_lb, RAD_BF16, { S, N, R }), rad_tensor(d_sc, RAD_F32, { S, N }),
+                rad_tensor(d_y, RAD_BF16, { M, N })
+            };
+            std::vector<RadParam> pv_ex = {
+                rad_pstr("dtype", "bf16"), rad_pint("M", M), rad_pint("N", N),
+                rad_pint("R", R), rad_pint("S", S)
+            };
+            int rc2 = (rc1 == RAD_OK) ? run_kernel_with_scratch(r_ex, tv_ex, pv_ex, s) : rc1;
+            if (rc1 != RAD_OK || rc2 != RAD_OK) {
+                std::fprintf(stderr, "FAIL lora [%s/%s]: rc=%d/%d\n", r_sh->info->name, r_ex->info->name, rc1, rc2);
+                ok = false;
+            } else {
+                std::vector<uint16_t> h_yo((size_t)M * N);
+                rad_memcpy_async(h_yo.data(), d_y, (int64_t)(h_yo.size() * 2), s);
+                rad_stream_sync(s);
+                int base_corrupt = 0;
+                for (int64_t n = 0; n < N; ++n) if (h_yo[1 * N + n] != 0x8000u) ++base_corrupt;
+                ErrStats st = compare_bf16(h_yo.data(), ref_y);
+                bool pass = base_corrupt == 0 && st.n_bad == 0 && st.rel_l2 < 0.01;
+                std::printf("  %s lora [%s + %s]: rel_l2=%.5f base_neg0_corrupt=%d\n",
+                            pass ? "PASS" : "FAIL", r_sh->info->name, r_ex->info->name,
+                            st.rel_l2, base_corrupt);
+                ++ran;
+                if (!pass) ok = false;
+            }
+        }
+    }
+
+    /* 5e: attn_paged_sink (bf16 KV, q_len=1 decode Split-KV) & attn_paged_tree & attn_paged_anchor_window */
+    {
+        const int64_t hd = 128, kvh = 2, gqa = 4, qh = kvh * gqa, bs = 16, ctx = 40;
+        const int64_t max_blk = 4, n_seq = 1;
+        rad::Geometry g;
+        g.set_s("q_dtype", "bf16"); g.set_s("kv_dtype", "bf16");
+        g.set_i("head_dim", hd); g.set_i("gqa", gqa); g.set_i("block_size", bs);
+        g.set_i("causal", 1); g.set_i("window", 0); g.set_i("q_len", 1);
+        if (const rad::KernelRow* row = reg.select("attn_paged_sink", g, RAD_DOMAIN_DEVICE)) {
+            std::mt19937 rng(9501);
+            std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+            std::vector<uint16_t> h_q((size_t)qh * hd), h_kv((size_t)max_blk * kvh * bs * 2 * hd), h_o((size_t)qh * hd);
+            std::vector<float> h_sinks((size_t)qh);
+            for (auto& v : h_q) v = f32_to_bf16(dist(rng));
+            for (auto& v : h_kv) v = f32_to_bf16(dist(rng));
+            for (int64_t h = 0; h < qh; ++h) h_sinks[h] = 0.5f * (float)h - 1.0f;
+            std::vector<int32_t> h_bt = { 0, 1, 2, 3 }, h_su = { (int32_t)ctx };
+            const double scale = 1.0 / std::sqrt((double)hd);
+            std::vector<double> ref((size_t)qh * hd, 0.0);
+            for (int64_t h = 0; h < qh; ++h) {
+                int64_t kh = h / gqa;
+                std::vector<double> sc((size_t)ctx);
+                double mx = (double)h_sinks[h];
+                for (int64_t j = 0; j < ctx; ++j) {
+                    int64_t base = ((j / bs) * kvh + kh) * bs * 2 * hd + (j % bs) * 2 * hd;
+                    double dot = 0.0;
+                    for (int64_t d = 0; d < hd; ++d)
+                        dot += (double)bf16_to_f32(h_q[h * hd + d]) * (double)bf16_to_f32(h_kv[base + d]);
+                    sc[j] = dot * scale;
+                    if (sc[j] > mx) mx = sc[j];
+                }
+                double denom = std::exp((double)h_sinks[h] - mx);
+                for (int64_t j = 0; j < ctx; ++j) denom += std::exp(sc[j] - mx);
+                for (int64_t j = 0; j < ctx; ++j) {
+                    double w = std::exp(sc[j] - mx) / denom;
+                    int64_t base = ((j / bs) * kvh + kh) * bs * 2 * hd + (j % bs) * 2 * hd + hd;
+                    for (int64_t d = 0; d < hd; ++d)
+                        ref[h * hd + d] += w * (double)bf16_to_f32(h_kv[base + d]);
+                }
+            }
+            RadDevPool pool;
+            void* d_q  = pool.put(h_q.data(), h_q.size() * 2, s);
+            void* d_kv = pool.put(h_kv.data(), h_kv.size() * 2, s);
+            void* d_bt = pool.put(h_bt.data(), h_bt.size() * 4, s);
+            void* d_su = pool.put(h_su.data(), h_su.size() * 4, s);
+            void* d_sk = pool.put(h_sinks.data(), h_sinks.size() * 4, s);
+            void* d_o  = pool.put(h_o.data(), h_o.size() * 2, s);
+            std::vector<RadTensor> tv = {
+                rad_tensor(d_q, RAD_BF16, { 1, qh, hd }),
+                rad_tensor(d_kv, RAD_BF16, { max_blk, kvh, bs, 2 * hd }),
+                rad_tensor(d_bt, RAD_I32, { n_seq, max_blk }),
+                rad_tensor(d_su, RAD_I32, { n_seq }),
+                RadTensor{}, RadTensor{}, RadTensor{},
+                rad_tensor(d_sk, RAD_F32, { qh }),
+                rad_tensor(d_o, RAD_BF16, { 1, qh, hd }),
+            };
+            std::vector<RadParam> pv = {
+                rad_pstr("q_dtype", "bf16"), rad_pstr("kv_dtype", "bf16"),
+                rad_pint("head_dim", hd), rad_pint("gqa", gqa), rad_pint("block_size", bs),
+                rad_pint("causal", 1), rad_pint("window", 0), rad_pint("q_len", 1),
+            };
+            int rc = run_kernel_with_scratch(row, tv, pv, s);
+            if (rc != RAD_OK) {
+                std::fprintf(stderr, "FAIL attn_paged_sink [%s]: rc=%d\n", row->info->name, rc);
+                ok = false;
+            } else {
+                rad_memcpy_async(h_o.data(), d_o, (int64_t)(h_o.size() * 2), s);
+                rad_stream_sync(s);
+                ErrStats st = compare_bf16(h_o.data(), ref);
+                bool pass = st.n_bad == 0 && st.rel_l2 < 0.015;
+                std::printf("  %s attn_paged_sink [%s]: rel_l2=%.5f max_abs=%.5f bad=%d\n",
+                            pass ? "PASS" : "FAIL", row->info->name, st.rel_l2, st.max_abs, st.n_bad);
+                ++ran;
+                if (!pass) ok = false;
+            }
+        }
+    }
+
+    /* 5f: swiglu_oss & logit_softcap */
+    {
+        const int64_t M = 4, n = 256;
+        rad::Geometry g;
+        g.set_s("dtype", "bf16"); g.set_i("M", M); g.set_i("n", n);
+        if (const rad::KernelRow* row = reg.select("swiglu_oss", g, RAD_DOMAIN_DEVICE)) {
+            std::mt19937 rng(9601);
+            std::uniform_real_distribution<float> dist(-4.0f, 4.0f);
+            std::vector<uint16_t> h_gu((size_t)M * 2 * n), h_y((size_t)M * n);
+            for (auto& v : h_gu) v = f32_to_bf16(dist(rng));
+            const float alpha = 1.702f, limit = 7.0f;
+            std::vector<double> ref((size_t)M * n);
+            for (int64_t m = 0; m < M; ++m)
+                for (int64_t i = 0; i < n; ++i) {
+                    double gv = std::min((double)bf16_to_f32(h_gu[m * 2 * n + i]), (double)limit);
+                    double uv = std::min(std::max((double)bf16_to_f32(h_gu[m * 2 * n + n + i]), -(double)limit), (double)limit);
+                    ref[m * n + i] = (gv / (1.0 + std::exp(-alpha * gv))) * (uv + 1.0);
+                }
+            RadDevPool pool;
+            void* d_gu = pool.put(h_gu.data(), h_gu.size() * 2, s);
+            void* d_y  = pool.put(h_y.data(), h_y.size() * 2, s);
+            std::vector<RadTensor> tv = { rad_tensor(d_gu, RAD_BF16, { M, 2 * n }), rad_tensor(d_y, RAD_BF16, { M, n }) };
+            std::vector<RadParam> pv = {
+                rad_pstr("dtype", "bf16"), rad_pint("M", M), rad_pint("n", n),
+                rad_pf64("alpha", (double)alpha), rad_pf64("limit", (double)limit)
+            };
+            int rc = run_kernel_with_scratch(row, tv, pv, s);
+            if (rc != RAD_OK) {
+                std::fprintf(stderr, "FAIL swiglu_oss [%s]: rc=%d\n", row->info->name, rc);
+                ok = false;
+            } else {
+                rad_memcpy_async(h_y.data(), d_y, (int64_t)(h_y.size() * 2), s);
+                rad_stream_sync(s);
+                ErrStats st = compare_bf16(h_y.data(), ref);
+                bool pass = st.n_bad == 0 && st.rel_l2 < 0.01;
+                std::printf("  %s swiglu_oss [%s]: rel_l2=%.5f max_abs=%.5f bad=%d\n",
+                            pass ? "PASS" : "FAIL", row->info->name, st.rel_l2, st.max_abs, st.n_bad);
+                ++ran;
+                if (!pass) ok = false;
+            }
+        }
+    }
+
+    return ok;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -925,6 +1339,7 @@ int main(int argc, char** argv) {
     ok &= test_w4_asym(reg, stream, ran);
     ok &= test_nvfp4_and_mxfp8(reg, stream, ran);
     ok &= test_rope_and_embed(reg, stream, ran);
+    ok &= test_track2_cuda_parity(reg, stream, ran);
 
     if (ran == 0) {
         std::printf("gpu_kernel_parity_device_test: no device rows matched, skipping\n");

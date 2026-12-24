@@ -267,7 +267,9 @@ int gen_rad_chan_split(const RadArgs* a, RadStream s);
 int gen_rad_interleave2(const RadArgs* a, RadStream s);
 int gen_rad_attn_dense_small_h256(const RadArgs* a, RadStream s);
 int gen_rad_attn_cross(const RadArgs* a, RadStream s);
+int gen_rad_lora_shrink(const RadArgs* a, RadStream s);
 int gen_rad_lora_expand(const RadArgs* a, RadStream s);
+int gen_rad_lora_expand_mm(const RadArgs* a, RadStream s);
 /* Qwen4-Exp on any AMD GPU (gen_hc.hip, gen_hc_layout.cpp, gen_moe_scatter.hip,
  * gen_moe_gather.hip, gen_qsa_score.hip, gen_moe_iqr.hip, gen_iqr_layout.cpp). */
 int gen_rad_attn_dense(const RadArgs* a, RadStream s);

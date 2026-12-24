@@ -794,3 +794,246 @@ extern "C" int cu_rad_rmsnorm_quant_fp8(const RadArgs* a, RadStream stream) {
 #undef CU_NFP8
     return cudaGetLastError() == cudaSuccess ? RAD_OK : RAD_E_DEVICE;
 }
+
+/* ================================================================== gelu_mul_quant_i8g & rmsnorm_quant_i8g (PDL2) */
+namespace {
+
+template <bool WOUT>
+__global__ __launch_bounds__(kThr) void gelu_mul_quant_i8g_kernel(
+    const uint16_t* __restrict__ gu, uint16_t* __restrict__ ob, int8_t* __restrict__ q,
+    float* __restrict__ s, int n, int nkb, int gp, int yp, int qp, int sp, int64_t work) {
+    const int lane = (int)threadIdx.x & 31;
+    const int wave = (int)threadIdx.x >> 5;
+    const int64_t idx = (int64_t)blockIdx.x * 4 + wave;
+    pdl_wait();
+    if (idx < work) {
+        const int64_t row = idx / nkb;
+        const int g = (int)(idx % nkb);
+        const int col = g * kHad + lane * 4;
+        float ga[4], up[4], v[1][4];
+        ld_bf4(gu + row * gp + col, ga);
+        ld_bf4(gu + row * gp + n + col, up);
+        uint16_t h[4];
+        constexpr float k0 = 0.7978845608028654f;
+        constexpr float k1 = 0.044715f;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float x = ga[j];
+            const float gelu = 0.5f * x * (1.0f + tanhf(k0 * (x + k1 * x * x * x)));
+            h[j] = f32_to_bf16(gelu * up[j]);
+            v[0][j] = bf16_to_f32(h[j]);
+        }
+        if constexpr (WOUT) st_bf4(ob + row * yp + col, h);
+        int64_t c0[1] = { row * qp + col };
+        quant_group_i8<1>(v, q, s + row * sp + g, c0, lane);
+    }
+    pdl_launch_dependents();
+}
+
+template <bool WF32, bool RES, bool POST, bool SCL, bool WOUT>
+__global__ __launch_bounds__(kNormThr) void rmsnorm_quant_i8g_kernel(
+    const uint16_t* __restrict__ x, uint16_t* __restrict__ res, const void* __restrict__ w,
+    const void* __restrict__ wp, const void* __restrict__ sc, int sc_f32,
+    uint16_t* __restrict__ ob, int8_t* __restrict__ q, float* __restrict__ s,
+    int n, int nkb, float eps, float wadd, int xp, int rp, int yp, int qp, int sp) {
+    constexpr int kNW = kNormThr / 32;
+    __shared__ float red[kNW];
+    const int tid = (int)threadIdx.x;
+    const int lane = tid & 31;
+    const int wave = tid >> 5;
+    const int row = (int)blockIdx.x;
+
+    pdl_wait();
+    const uint16_t* xr = x + (int64_t)row * xp;
+    uint16_t* rr = RES ? (res + (int64_t)row * rp) : nullptr;
+    const int n4 = n >> 2;
+
+    float s1 = 0.0f;
+    if constexpr (POST) {
+        float ss1 = 0.0f;
+        for (int i4 = tid; i4 < n4; i4 += kNormThr) {
+            float v[4];
+            ld_bf4(xr + i4 * 4, v);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) ss1 += v[j] * v[j];
+        }
+        ss1 = wave_sum(ss1);
+        if (lane == 0) red[wave] = ss1;
+        __syncthreads();
+        if (wave == 0) {
+            float t = lane < kNW ? red[lane] : 0.0f;
+            t = wave_sum(t);
+            if (lane == 0) red[0] = rsqrtf(t / (float)n + eps);
+        }
+        __syncthreads();
+        s1 = red[0];
+    }
+
+    const float sv = SCL ? (sc_f32 ? reinterpret_cast<const float*>(sc)[0]
+                                   : bf16_to_f32(reinterpret_cast<const uint16_t*>(sc)[0]))
+                         : 1.0f;
+
+    float ss = 0.0f;
+    for (int i4 = tid; i4 < n4; i4 += kNormThr) {
+        const int col = i4 * 4;
+        float v[4];
+        ld_bf4(xr + col, v);
+        if constexpr (RES) {
+            if constexpr (POST) {
+                float gp[4];
+                if constexpr (WF32) {
+                    const float* wf = reinterpret_cast<const float*>(wp) + col;
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) gp[j] = wf[j] + wadd;
+                } else {
+                    ld_bf4_unaligned(reinterpret_cast<const uint16_t*>(wp) + col, gp);
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) gp[j] += wadd;
+                }
+#pragma unroll
+                for (int j = 0; j < 4; ++j) v[j] = bf16_to_f32(f32_to_bf16((v[j] * s1) * gp[j]));
+            }
+            float rv[4];
+            ld_bf4(rr + col, rv);
+            uint16_t h[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float sum = bf16_to_f32(f32_to_bf16(rv[j] + v[j]));
+                if constexpr (SCL) sum = bf16_to_f32(f32_to_bf16(sum * sv));
+                h[j] = f32_to_bf16(sum);
+                v[j] = bf16_to_f32(h[j]);
+            }
+            st_bf4(rr + col, h);
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) ss += v[j] * v[j];
+    }
+    ss = wave_sum(ss);
+    if (lane == 0) red[wave] = ss;
+    __syncthreads();
+    if (wave == 0) {
+        float t = lane < kNW ? red[lane] : 0.0f;
+        t = wave_sum(t);
+        if (lane == 0) red[0] = rsqrtf(t / (float)n + eps);
+    }
+    __syncthreads();
+    const float inv_rms = red[0];
+
+    const uint16_t* nr = RES ? rr : xr;
+    uint16_t* yr = WOUT ? (ob + (int64_t)row * yp) : nullptr;
+    for (int g = wave; g < nkb; g += kNW) {
+        const int col = g * kHad + lane * 4;
+        float v[1][4], gw[4];
+        ld_bf4(nr + col, v[0]);
+        if constexpr (WF32) {
+            const float* wf = reinterpret_cast<const float*>(w) + col;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) gw[j] = wf[j] + wadd;
+        } else {
+            ld_bf4_unaligned(reinterpret_cast<const uint16_t*>(w) + col, gw);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) gw[j] += wadd;
+        }
+        uint16_t h[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            h[j] = f32_to_bf16((v[0][j] * inv_rms) * gw[j]);
+            v[0][j] = bf16_to_f32(h[j]);
+        }
+        if constexpr (WOUT) st_bf4(yr + col, h);
+        int64_t c0[1] = { (int64_t)row * qp + col };
+        quant_group_i8<1>(v, q, s + (int64_t)row * sp + g, c0, lane);
+    }
+    pdl_launch_dependents();
+}
+
+}  // namespace
+
+extern "C" int cu_rad_gelu_mul_quant_i8g(const RadArgs* a, RadStream stream) {
+    if (!a) return RAD_E_INVAL;
+    const RadTensor* GU = cu_opt(a, 0);
+    const RadTensor* Q  = cu_opt(a, 1);
+    const RadTensor* S  = cu_opt(a, 2);
+    const RadTensor* OB = cu_opt(a, 3);
+    if (!GU || !Q || !S || !q_dtype_bf16(a)) return RAD_E_INVAL;
+    if (Q->dtype != RAD_I8 || S->dtype != RAD_F32) return RAD_E_DTYPE;
+    const int64_t n = cu_geti_or(a, "n", Q->rank >= 2 ? Q->shape[Q->rank - 1] : 0);
+    if (n <= 0 || (n % 128) != 0 || cu_numel(GU) % (2 * n)) return RAD_E_SHAPE;
+    const int64_t rows = cu_numel(GU) / (2 * n);
+    const int64_t nkb = n / 128;
+    int64_t gp = 0, yp = 0, qp = 0, sp = 0;
+    int rc = q_bf16_plane(GU, 2 * n, rows, &gp);
+    if (rc != RAD_OK) return rc;
+    if (OB && (rc = q_bf16_plane(OB, n, rows, &yp)) != RAD_OK) return rc;
+    if (!cu_row_pitch(Q, n, rows, &qp) || !cu_row_pitch(S, nkb, rows, &sp)) return RAD_E_STRIDE;
+    if (((uintptr_t)Q->data & 3u) != 0 || (qp & 3) != 0) return RAD_E_STRIDE;
+    const int64_t work = rows * nkb;
+    const unsigned grid = (unsigned)((work + 3) / 4);
+    cudaStream_t cs = (cudaStream_t)stream;
+    if (OB)
+        launch_pdl(gelu_mul_quant_i8g_kernel<true>, dim3(grid), dim3(kThr), 0, cs,
+                   (const uint16_t*)GU->data, (uint16_t*)OB->data, (int8_t*)Q->data,
+                   (float*)S->data, (int)n, (int)nkb, (int)gp, (int)yp, (int)qp, (int)sp, work);
+    else
+        launch_pdl(gelu_mul_quant_i8g_kernel<false>, dim3(grid), dim3(kThr), 0, cs,
+                   (const uint16_t*)GU->data, nullptr, (int8_t*)Q->data,
+                   (float*)S->data, (int)n, (int)nkb, (int)gp, 0, (int)qp, (int)sp, work);
+    return cudaGetLastError() == cudaSuccess ? RAD_OK : RAD_E_DEVICE;
+}
+
+extern "C" int cu_rad_rmsnorm_quant_i8g(const RadArgs* a, RadStream stream) {
+    if (!a) return RAD_E_INVAL;
+    const RadTensor* X  = cu_opt(a, 0);
+    const RadTensor* R  = cu_opt(a, 1);
+    const RadTensor* W  = cu_opt(a, 2);
+    const RadTensor* Q  = cu_opt(a, 3);
+    const RadTensor* S  = cu_opt(a, 4);
+    const RadTensor* OB = cu_opt(a, 5);
+    const RadTensor* WP = cu_opt(a, 6);
+    const RadTensor* SC = cu_opt(a, 7);
+    if (!X || !W || !Q || !S || !q_dtype_bf16(a)) return RAD_E_INVAL;
+    if ((WP || SC) && !R) return RAD_E_INVAL;
+    if (Q->dtype != RAD_I8 || S->dtype != RAD_F32) return RAD_E_DTYPE;
+    const int64_t n = cu_geti_or(a, "n", X->rank >= 2 ? X->shape[X->rank - 1] : 0);
+    if (n <= 0 || (n % 128) != 0 || cu_numel(X) % n) return RAD_E_SHAPE;
+    const int64_t rows = cu_numel(X) / n;
+    const int64_t nkb = n / 128;
+    int64_t xp = 0, rp = 0, yp = 0, qp = 0, sp = 0;
+    int rc = q_bf16_plane(X, n, rows, &xp);
+    if (rc != RAD_OK) return rc;
+    if (R && (rc = q_bf16_plane(R, n, rows, &rp)) != RAD_OK) return rc;
+    if (OB && (rc = q_bf16_plane(OB, n, rows, &yp)) != RAD_OK) return rc;
+    if (!cu_row_pitch(Q, n, rows, &qp) || !cu_row_pitch(S, nkb, rows, &sp)) return RAD_E_STRIDE;
+    if (((uintptr_t)Q->data & 3u) != 0 || (qp & 3) != 0) return RAD_E_STRIDE;
+    if (W->dtype != RAD_F32 && W->dtype != RAD_BF16) return RAD_E_DTYPE;
+    if (cu_numel(W) < n || W->rank < 1 || W->stride[W->rank - 1] != 1) return RAD_E_STRIDE;
+    if (WP && (WP->dtype != W->dtype || cu_numel(WP) < n || WP->rank < 1 || WP->stride[WP->rank - 1] != 1))
+        return RAD_E_SHAPE;
+    if (SC && ((SC->dtype != RAD_F32 && SC->dtype != RAD_BF16) || cu_numel(SC) < 1))
+        return RAD_E_SHAPE;
+
+    const float eps = (float)rad_args_getf_or(a, "eps", 1e-6);
+    const float wadd = (float)rad_args_getf_or(a, "wadd", 0.0);
+    const bool wf32 = W->dtype == RAD_F32;
+    const int sc_f32 = (SC && SC->dtype == RAD_F32) ? 1 : 0;
+    const cudaStream_t cs = (cudaStream_t)stream;
+
+#define CU_RQ8G(WF, RS, PO, SC_, WO)                                                                \
+    launch_pdl(rmsnorm_quant_i8g_kernel<WF, RS, PO, SC_, WO>, dim3((unsigned)rows), dim3(kNormThr), \
+               0, cs, (const uint16_t*)X->data, R ? (uint16_t*)R->data : nullptr, W->data,          \
+               WP ? WP->data : nullptr, SC ? SC->data : nullptr, sc_f32,                            \
+               OB ? (uint16_t*)OB->data : nullptr, (int8_t*)Q->data, (float*)S->data,               \
+               (int)n, (int)nkb, eps, wadd, (int)xp, (int)rp, (int)yp, (int)qp, (int)sp)
+#define CU_RQ8G_WO(WF, RS, PO, SC_) do { if (OB) CU_RQ8G(WF, RS, PO, SC_, true); else CU_RQ8G(WF, RS, PO, SC_, false); } while (0)
+#define CU_RQ8G_SC(WF, RS, PO) do { if (SC) CU_RQ8G_WO(WF, RS, PO, true); else CU_RQ8G_WO(WF, RS, PO, false); } while (0)
+#define CU_RQ8G_PO(WF, RS) do { if (WP) CU_RQ8G_SC(WF, RS, true); else CU_RQ8G_SC(WF, RS, false); } while (0)
+#define CU_RQ8G_RS(WF) do { if (R) CU_RQ8G_PO(WF, true); else CU_RQ8G_WO(WF, false, false, false); } while (0)
+    if (wf32) CU_RQ8G_RS(true);
+    else      CU_RQ8G_RS(false);
+#undef CU_RQ8G_RS
+#undef CU_RQ8G_PO
+#undef CU_RQ8G_SC
+#undef CU_RQ8G_WO
+#undef CU_RQ8G
+    return cudaGetLastError() == cudaSuccess ? RAD_OK : RAD_E_DEVICE;
+}

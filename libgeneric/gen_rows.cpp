@@ -226,6 +226,10 @@ static const RadConstraint cAttnCrossBf16[] = {
     C_IN("dtype", "bf16"), C_GE("head_dim", 32), C_LE("head_dim", 256), C_DIV("head_dim", 32),
     C_GE("gqa", 1), C_GE("causal", 0), C_LE("causal", 1),
 };
+static const RadConstraint cLoraShrink[] = {
+    C_GE("R", 1), C_LE("R", 65536), C_GE("S", 1), C_LE("S", 1048576),
+    C_IN("dtype", "bf16 f16 f32 fp8_e4m3 fp8_e5m2 i8"),
+};
 static const RadConstraint cLoraExpand[] = {
     C_GE("R", 1), C_LE("R", 65536), C_GE("S", 1), C_LE("S", 1048576), C_IN("dtype", "bf16 f16 f32"),
 };
@@ -1829,11 +1833,23 @@ ROW_DEV_NOTUNE("gen_attn_cross_bf16", "attn_cross", "attn",
     "bf16 q, k, v and out, i32 cu_seqlens and cu_k, f32 scores, softmax and accumulate",
     GEN_PRIO_ONLY, cAttnCrossBf16, gen_rad_attn_cross),
 
+ROW_DEV_NOTUNE("gen_lora_shrink_scalar", "lora_shrink", "gemm",
+    "t = x A[slot]^T per row, base rows untouched: one warp an output, fixed butterfly reduction",
+    "any M and K, 1 <= R <= 65536, 1 <= S <= 2^20; bf16/f16/f32/fp8_e4m3/fp8_e5m2/i8 a, optional a_scale and r_scale",
+    "bf16 / f16 / f32 / fp8 / i8 a, bf16 lora_a, i32 slot -> f32 t",
+    GEN_PRIO_FALLBACK, cLoraShrink, gen_rad_lora_shrink),
+
 ROW_DEV_NOTUNE("gen_lora_expand_scalar", "lora_expand", "gemm",
     "y += scale * (t B[slot]^T) per row, base rows neither read nor written: one thread an output, j in order (libref's bytes)",
     "any M and N, 1 <= R <= 65536, 1 <= S <= 2^20; row and column strides of t and y honoured",
     "f32 t and scale; bf16 lora_b; i32 slot; bf16 / f16 / f32 y",
     GEN_PRIO_ONLY, cLoraExpand, gen_rad_lora_expand),
+
+ROW_DEV_NOTUNE("gen_lora_expand_mm_scalar", "lora_expand_mm", "gemm",
+    "y += scale * (bf16(t) B[slot]^T) per row, base rows neither read nor written: one thread an output, j in order",
+    "any M and N, 1 <= R <= 65536, 1 <= S <= 2^20; row and column strides of t and y honoured",
+    "f32 t (rounded to bf16) and scale; bf16 lora_b; i32 slot; bf16 / f16 / f32 y",
+    GEN_PRIO_FALLBACK, cLoraExpand, gen_rad_lora_expand_mm),
 
 /* ------------------------------------------------ Qwen4-Exp on any AMD GPU (gen_hc.hip, ...) */
 ROW_DEV_NOTUNE("gen_attn_dense_bf16", "attn_dense", "attn",

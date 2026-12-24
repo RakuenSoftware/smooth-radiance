@@ -360,15 +360,18 @@ extern "C" int cu_rad_gemm_nt_bias(const RadArgs* a, RadStream stream) {
         }
         return cudaGetLastError() == cudaSuccess ? RAD_OK : RAD_E_DEVICE;
     }
-    if (M > 8 && !alias && rad_cu_cublas_available()) {
-        if (rad_cu_cublas_gemm_bf16(A->data, (int)lda, B->data, (int)ldb, Y->data, (int)ldy,
-                                    (int)M, (int)N, (int)K, st) == RAD_OK) {
-            if (need_epi) {
+    if (M > 8 && rad_cu_cublas_available() && (!alias || (act == ACT_NONE && res_ld == ldy))) {
+        const float beta = alias ? 1.0f : 0.0f;
+        if (rad_cu_cublas_gemm_bf16_beta(A->data, (int)lda, B->data, (int)ldb, Y->data, (int)ldy,
+                                         (int)M, (int)N, (int)K, beta, st) == RAD_OK) {
+            const bool post_epi = alias ? (Bias && Bias->data) : need_epi;
+            if (post_epi) {
                 const unsigned gy = (unsigned)(M < 65535 ? M : 65535);
                 const dim3 eg((unsigned)((N + 255) / 256), gy);
                 gemm_bias_epilogue_kernel<<<eg, 256, 0, st>>>(
                     (uint16_t*)Y->data, (Bias && Bias->data) ? Bias->data : nullptr, bias_f32,
-                    res_p, (int)res_ld, act, (int)M, (int)N, (int)ldy);
+                    alias ? nullptr : res_p, (int)res_ld, alias ? ACT_NONE : act,
+                    (int)M, (int)N, (int)ldy);
                 return cudaGetLastError() == cudaSuccess ? RAD_OK : RAD_E_DEVICE;
             }
             return RAD_OK;
@@ -381,5 +384,135 @@ extern "C" int cu_rad_gemm_nt_bias(const RadArgs* a, RadStream stream) {
         (const uint16_t*)A->data, (const uint16_t*)B->data, (uint16_t*)Y->data,
         (Bias && Bias->data) ? Bias->data : nullptr, bias_f32, res_p, (int)res_ld, act,
         (int)M, (int)N, (int)K, (int)lda, (int)ldb, (int)ldy);
+    return cudaGetLastError() == cudaSuccess ? RAD_OK : RAD_E_DEVICE;
+}
+
+/* ================================================================== gemm_nt_f32
+ * Y[M, N] (f32) = A[M, K] (bf16) * B[N, K]^T (f32 or bf16). Used by MoE routers & gating heads.
+ * Uses cuBLAS BF16->F32 TC for prefill when w_dtype=bf16, and PDL2 warp-per-row GEMV otherwise. */
+namespace {
+
+using namespace cu;
+
+template <bool W_BF16, int MT>
+__global__ __launch_bounds__(256) void gemm_nt_f32_wpr_kernel(
+    const uint16_t* __restrict__ A, const void* __restrict__ B, float* __restrict__ Y,
+    int M, int N, int K, int lda, int ldb, int ldy) {
+    const int tid  = (int)threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int n    = (int)blockIdx.x * 8 + warp;
+    const int m0   = (int)blockIdx.y * MT;
+    if (n >= N || m0 >= M) return;
+
+    pdl_wait();
+
+    float acc[MT];
+#pragma unroll
+    for (int m = 0; m < MT; ++m) acc[m] = 0.0f;
+
+    const int m_lim = (M - m0 < MT) ? (M - m0) : MT;
+    if constexpr (W_BF16) {
+        const uint16_t* brow = reinterpret_cast<const uint16_t*>(B) + (size_t)n * ldb;
+        for (int k = lane; k < K; k += 32) {
+            const float bv = bf16_to_f32(brow[k]);
+#pragma unroll
+            for (int m = 0; m < MT; ++m)
+                if (m < m_lim)
+                    acc[m] = fmaf(bf16_to_f32(A[(size_t)(m0 + m) * lda + k]), bv, acc[m]);
+        }
+    } else {
+        const float* brow = reinterpret_cast<const float*>(B) + (size_t)n * ldb;
+        for (int k = lane; k < K; k += 32) {
+            const float bv = brow[k];
+#pragma unroll
+            for (int m = 0; m < MT; ++m)
+                if (m < m_lim)
+                    acc[m] = fmaf(bf16_to_f32(A[(size_t)(m0 + m) * lda + k]), bv, acc[m]);
+        }
+    }
+
+#pragma unroll
+    for (int m = 0; m < MT; ++m) acc[m] = wave_sum(acc[m]);
+
+    pdl_launch_dependents();
+    if (lane == 0) {
+#pragma unroll
+        for (int m = 0; m < MT; ++m)
+            if (m < m_lim) Y[(size_t)(m0 + m) * ldy + n] = acc[m];
+    }
+}
+
+}  // namespace
+
+extern "C" int cu_rad_gemm_nt_f32(const RadArgs* a, RadStream stream) {
+    if (!a || a->n_t < 3) return RAD_E_INVAL;
+    const RadTensor *A = &a->t[0], *B = &a->t[1], *Y = &a->t[2];
+    if (!A->data || !B->data || !Y->data) return RAD_E_INVAL;
+    const char* wd = cu_gets(a, "w_dtype");
+    bool w_bf16 = (B->dtype == RAD_BF16);
+    if (wd) {
+        if (std::strcmp(wd, "bf16") == 0) w_bf16 = true;
+        else if (std::strcmp(wd, "f32") == 0) w_bf16 = false;
+        else return RAD_E_DTYPE;
+    }
+    if (A->dtype != RAD_BF16 || Y->dtype != RAD_F32 ||
+        B->dtype != (w_bf16 ? RAD_BF16 : RAD_F32))
+        return RAD_E_DTYPE;
+
+    const long long N = cu_geti_or(a, "N", cu_dim(B, 0));
+    const long long K = cu_geti_or(a, "K", cu_dim(B, (int)B->rank - 1));
+    if (N <= 0 || K <= 0) return RAD_OK;
+
+    long long arows = 0, brows = 0, yrows = 0;
+    const long long lda = cu_rows_pitch(A, K, &arows);
+    const long long ldb = cu_rows_pitch(B, K, &brows);
+    const long long ldy = cu_rows_pitch(Y, N, &yrows);
+    if (lda < K || ldb < K || ldy < N) return RAD_E_STRIDE;
+    const long long param_M = cu_geti_or(a, "M", arows);
+    const long long M = (param_M > 0 && param_M <= arows && param_M <= yrows) ? param_M : arows;
+    if (M <= 0) return RAD_OK;
+    if (arows < M || brows < N || yrows < M) return RAD_E_SHAPE;
+
+    const cudaStream_t st = reinterpret_cast<cudaStream_t>(stream);
+    if (w_bf16 && M > 8 && rad_cu_cublas_available()) {
+        if (rad_cu_cublas_gemm_bf16_f32(A->data, (int)lda, B->data, (int)ldb,
+                                        (float*)Y->data, (int)ldy,
+                                        (int)M, (int)N, (int)K, st) == RAD_OK)
+            return RAD_OK;
+        (void)cudaGetLastError();
+    }
+
+    const unsigned gx = (unsigned)((N + 7) / 8);
+    if (M == 1) {
+        if (w_bf16)
+            cu::launch_pdl(gemm_nt_f32_wpr_kernel<true, 1>, dim3(gx, 1), dim3(256), 0, st,
+                           (const uint16_t*)A->data, B->data, (float*)Y->data,
+                           (int)M, (int)N, (int)K, (int)lda, (int)ldb, (int)ldy);
+        else
+            cu::launch_pdl(gemm_nt_f32_wpr_kernel<false, 1>, dim3(gx, 1), dim3(256), 0, st,
+                           (const uint16_t*)A->data, B->data, (float*)Y->data,
+                           (int)M, (int)N, (int)K, (int)lda, (int)ldb, (int)ldy);
+    } else if (M <= 4) {
+        const unsigned gy = (unsigned)((M + 3) / 4);
+        if (w_bf16)
+            cu::launch_pdl(gemm_nt_f32_wpr_kernel<true, 4>, dim3(gx, gy), dim3(256), 0, st,
+                           (const uint16_t*)A->data, B->data, (float*)Y->data,
+                           (int)M, (int)N, (int)K, (int)lda, (int)ldb, (int)ldy);
+        else
+            cu::launch_pdl(gemm_nt_f32_wpr_kernel<false, 4>, dim3(gx, gy), dim3(256), 0, st,
+                           (const uint16_t*)A->data, B->data, (float*)Y->data,
+                           (int)M, (int)N, (int)K, (int)lda, (int)ldb, (int)ldy);
+    } else {
+        const unsigned gy = (unsigned)((M + 7) / 8);
+        if (w_bf16)
+            cu::launch_pdl(gemm_nt_f32_wpr_kernel<true, 8>, dim3(gx, gy), dim3(256), 0, st,
+                           (const uint16_t*)A->data, B->data, (float*)Y->data,
+                           (int)M, (int)N, (int)K, (int)lda, (int)ldb, (int)ldy);
+        else
+            cu::launch_pdl(gemm_nt_f32_wpr_kernel<false, 8>, dim3(gx, gy), dim3(256), 0, st,
+                           (const uint16_t*)A->data, B->data, (float*)Y->data,
+                           (int)M, (int)N, (int)K, (int)lda, (int)ldb, (int)ldy);
+    }
     return cudaGetLastError() == cudaSuccess ? RAD_OK : RAD_E_DEVICE;
 }
