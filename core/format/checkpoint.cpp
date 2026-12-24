@@ -1013,7 +1013,7 @@ int Checkpoint::open_gguf(const std::string& path) {
     RAD_TRY(open_gguf_parts(path));
     for (const SrcTensor& t : tensors_) {
         if (t.rad_dtype == RAD_DT_INVALID &&
-            (t.ggml == 39u ||
+            (t.ggml == 34u || t.ggml == 35u || t.ggml == 39u ||
              (lq::ggml::plane_kind(t.ggml) != nullptr &&
               lq::ggml::pack_of(t.ggml) != nullptr))) {
             import_ = Import::Gguf;
@@ -3671,11 +3671,27 @@ void Checkpoint::detect_import() {
          * `X.weight_scale` [N, 1]. Read by the stock FP8 path via CtFp8. */
         import_ = Import::CtFp8;
     } else if (qm == "auto-round") {
-        /* AutoRound's GPTQ-compatible export; its own `auto_round` packing is not read. */
+        /* AutoRound exports: GPTQ (default/auto_gptq), AWQ (auto_awq), FP8, and MXFP4. */
         const std::string pf = qc("packing_format");
-        if (pf == "auto_round:auto_gptq") import_ = Import::Gptq;
-        else import_why_ = "AutoRound's packing_format '" + pf + "' is not one this reads; its "
-                           "auto_round:auto_gptq export is";
+        const std::string dt = qc("data_type");
+        if (pf.empty() || pf == "auto_round" || pf == "auto_round:auto_gptq" ||
+            pf == "auto_gptq" || pf == "auto_round:gptqmodel") {
+            import_ = Import::Gptq;
+            gptq_v2_ = false;
+        } else if (pf == "auto_round:auto_awq" || pf == "auto_awq" || pf == "awq") {
+            import_ = Import::Awq;
+            const std::string gs_s = qc("group_size");
+            awq_group_ = gs_s.empty() ? 128 : std::atoll(gs_s.c_str());
+            const std::string sym = qc("sym");
+            awq_sym_ = (sym == "1" || sym == "true");
+            awq_gemv_ = false;
+        } else if (pf == "auto_round:fp8" || pf == "fp8" || dt == "fp8") {
+            import_ = Import::CtFp8;
+        } else if (pf == "auto_round:mxfp4" || pf == "mxfp4" || dt == "mx_fp4") {
+            import_ = Import::QuarkMx;
+        } else {
+            import_why_ = "AutoRound's packing_format '" + pf + "' is not recognized";
+        }
     } else if (qm == "gptq") {
         /* v1 (auto_gptq's) stores the zero point less one; gptq_v2 stores it directly. */
         const std::string cf = qc("checkpoint_format");
@@ -3685,32 +3701,35 @@ void Checkpoint::detect_import() {
         } else if (cf == "gptq_v2") {
             import_ = Import::Gptq;
             gptq_v2_ = true;
+        } else if (cf == "marlin") {
+            import_ = Import::GptqMarlin;
         } else {
-            import_why_ = "GPTQ's checkpoint_format '" + cf + "' is not one this reads; 'gptq' "
-                          "and 'gptq_v2' are";
+            import_why_ = "GPTQ's checkpoint_format '" + cf + "' is not one this reads; 'gptq', "
+                          "'gptq_v2' and 'marlin' are";
         }
     } else if (qm == "gptq_marlin") {
-        import_why_ = "gptq_marlin stores repacked Marlin tiles, which are not read; use a "
-                      "standard 'gptq' or 'gptq_v2' checkpoint";
+        import_ = Import::GptqMarlin;
     } else if (qm == "awq") {
-        /* AutoAWQ / vLLM GEMM 4-bit AWQ: qweight [K, N/8], qzeros [K/G, N/8], scales [K/G, N]. */
+        /* AutoAWQ / vLLM 4-bit AWQ: GEMM, GEMV, Marlin, asymmetric or symmetric, any group_size. */
         const std::string ver  = qc("version");
         const std::string bits = qc("bits");
         const std::string gs_s = qc("group_size");
         const std::string zp   = qc("zero_point");
         const long long gs = gs_s.empty() ? 128 : std::atoll(gs_s.c_str());
-        if ((ver.empty() || ver == "gemm") && (bits.empty() || bits == "4") &&
-            (zp.empty() || zp == "1" || zp == "true") && gs > 0 && gs % 128 == 0) {
+        if (ver == "marlin") {
+            import_ = Import::AwqMarlin;
+        } else if ((ver.empty() || ver == "gemm" || ver == "gemv") &&
+                   (bits.empty() || bits == "4") && gs > 0) {
             import_ = Import::Awq;
             awq_group_ = gs;
+            awq_sym_   = (zp == "0" || zp == "false");
+            awq_gemv_  = (ver == "gemv");
         } else {
             import_why_ = "AWQ here (version='" + ver + "', bits='" + bits + "', group_size='" +
-                          gs_s + "') is not one this reads; 4-bit GEMM AWQ with zero_point and "
-                          "group_size a multiple of 128 is";
+                          gs_s + "') is not one this reads; 4-bit GEMM/GEMV/Marlin AWQ is";
         }
     } else if (qm == "awq_marlin") {
-        import_why_ = "awq_marlin stores repacked Marlin tiles, which are not read; use a "
-                      "standard GEMM 'awq' checkpoint";
+        import_ = Import::AwqMarlin;
     } else if (qm == "quark") {
         const std::string w = "global_quant_config.weight.";
         /* Quark can retain block-FP8 attention/MTP weights alongside MXFP4 experts.
@@ -3816,15 +3835,11 @@ void Checkpoint::detect_import() {
                 if (!tf.empty() && tf != "pack-quantized" && tf != "mixed-precision")
                     why = "its format is '" + tf + "', and an int4 group is read only "
                           "in a pack-quantized config";
-                else if (ao == "group" || ao == "dynamic")
-                    why = "config group '" + g + "' has act-order '" + ao + "', which reorders "
-                          "the columns' groups through weight_g_idx; the int4 GEMMs read groups "
-                          "in column order, so only act-order 'static' or 'weight' (groups kept "
-                          "contiguous) or none is read";
                 else if (qc(w + "num_bits") != "4" || qc(w + "type") != "int" ||
                          (qc(w + "symmetric") != "1" && qc(w + "symmetric") != "0") ||
                          qc(w + "strategy") != "group" || (!dyn.empty() && dyn != "0") || gn <= 0 ||
-                         (!ao.empty() && ao != "static" && ao != "weight") ||
+                         (!ao.empty() && ao != "static" && ao != "weight" && ao != "group" &&
+                          ao != "dynamic") ||
                          any_under("config_groups." + g + ".input_activations."))
                     why = "config group '" + g + "' is not 4-bit int weights in groups, packed, "
                           "with unquantised activations, which is the one this reads";
@@ -4024,7 +4039,9 @@ void Checkpoint::detect_import() {
      * encoding. It stays in the container as provenance. Formats that decode on demand to plain
      * BF16 also clear meta_.quant so every architecture's BF16 plugin serves them directly. */
     if (import_ == Import::Mlx || import_ == Import::Bnb || import_ == Import::Hqq ||
-        import_ == Import::TorchAo || import_ == Import::Exl2 || import_ == Import::Exl3) {
+        import_ == Import::TorchAo || import_ == Import::Exl2 || import_ == Import::Exl3 ||
+        import_ == Import::GptqMarlin || import_ == Import::AwqMarlin ||
+        (import_ == Import::Awq && (awq_sym_ || awq_gemv_ || awq_group_ % 128 != 0))) {
         meta_.quant.clear();
     }
     if (import_ != Import::None)
@@ -4104,7 +4121,8 @@ int Checkpoint::import_piece(const std::string& name, const SrcTensor** codes,
         return dt == RAD_F16 || dt == RAD_BF16 || dt == RAD_F32;
     };
     auto check_in_order_gidx = [&](const SrcTensor* gi, int64_t K, int64_t group,
-                                   bool allow_i64) -> int {
+                                   bool allow_i64, bool* out_desc_act = nullptr) -> int {
+        if (out_desc_act) *out_desc_act = false;
         if (!gi) return RAD_OK;
         if ((gi->rad_dtype != RAD_I32 && (!allow_i64 || gi->rad_dtype != RAD_I64)) ||
             gi->numel() != K)
@@ -4117,11 +4135,15 @@ int Checkpoint::import_piece(const std::string& name, const SrcTensor** codes,
                 std::memcpy(&v32, (const uint8_t*)gi->data + k * 4, 4);
                 v = v32;
             } else {
-                v = (int64_t)rad_load_f32(gi->data, gi->rad_dtype, k);
+                int64_t v64;
+                std::memcpy(&v64, (const uint8_t*)gi->data + k * 8, 8);
+                v = v64;
             }
-            if (v != k / group)
+            if (v != k / group) {
+                if (out_desc_act) { *out_desc_act = true; return RAD_OK; }
                 return refuse(RAD_E_UNSUPPORTED, "'" + gi->name + "' reorders the columns' groups "
                                                  "(act-order); only an in-order index is read");
+            }
         }
         return RAD_OK;
     };
@@ -4704,8 +4726,27 @@ int Checkpoint::import_piece(const std::string& name, const SrcTensor** codes,
             return refuse(RAD_E_FORMAT, "'" + zp->name + "' is not the int32 [" +
                                         std::to_string((N + 7) / 8) + ", " + std::to_string(G) +
                                         "] zero points of " + what + ", packed along its rows");
-        RAD_TRY(check_in_order_gidx(find(name + "_g_idx"), K, ct_group_, /*allow_i64=*/true));
+        const SrcTensor* gidx = find(name + "_g_idx");
+        bool desc_act = false;
+        RAD_TRY(check_in_order_gidx(gidx, K, ct_group_, /*allow_i64=*/true, &desc_act));
         if (!verify_weight_shape_2d(find(name + "_shape"), N, K, why)) return RAD_E_SHAPE;
+        if (desc_act) {
+            std::unique_ptr<uint8_t[]> raw;
+            std::vector<int64_t> sh;
+            std::string err;
+            const int rc = ckpt_fmt::decode_ct_desc_act(pk, sc, zp, gidx, &raw, &sh, &err);
+            if (rc != RAD_OK) return refuse(rc, err);
+            const int64_t nel = sh[0] * sh[1];
+            owned_bytes_ += (size_t)nel * 2;
+            owned_.push_back(std::move(raw));
+            SrcTensor bv = *pk;
+            bv.name = name;
+            bv.rad_dtype = RAD_BF16;
+            bv.shape = std::move(sh);
+            bv.data = owned_.back().get();
+            bv.bytes = nel * 2;
+            return commit(push_view(std::move(bv)), nullptr);
+        }
         SrcTensor c = *pk;
         c.rad_dtype = zp ? RAD_U4 : RAD_I4;
         c.shape = { N, K };
@@ -4896,9 +4937,39 @@ int Checkpoint::import_piece(const std::string& name, const SrcTensor** codes,
         return commit(w, sc);
     }
 
+    if (im == Import::GptqMarlin || im == Import::AwqMarlin) {
+        std::string base;
+        if (!weight_base(name, &base)) return RAD_E_NOTFOUND;
+        const SrcTensor* qw = find(base + ".B");
+        if (!qw) qw = find(base + ".qweight");
+        if (!qw) return RAD_E_NOTFOUND;
+        const SrcTensor* sc = find(base + ".s");
+        if (!sc) sc = find(base + ".scales");
+        if (!sc) return refuse(RAD_E_FORMAT, "'" + qw->name + "' Marlin weight missing scales");
+        const SrcTensor* zp = find(base + ".zp");
+        if (!zp) zp = find(base + ".qzeros");
+        const SrcTensor* gi = find(base + ".g_idx");
+        std::unique_ptr<uint8_t[]> raw;
+        std::vector<int64_t> sh;
+        std::string err;
+        const int rc = ckpt_fmt::decode_marlin_4bit(qw, sc, zp, gi, im == Import::AwqMarlin,
+                                                    &raw, &sh, &err);
+        if (rc != RAD_OK) return refuse(rc, err);
+        const int64_t nel = sh[0] * sh[1];
+        owned_bytes_ += (size_t)nel * 2;
+        owned_.push_back(std::move(raw));
+        SrcTensor bv = *qw;
+        bv.name = name;
+        bv.rad_dtype = RAD_BF16;
+        bv.shape = std::move(sh);
+        bv.data = owned_.back().get();
+        bv.bytes = nel * 2;
+        return commit(push_view(std::move(bv)), nullptr);
+    }
+
     if (im == Import::Awq) {
-        /* AutoAWQ / vLLM GEMM 4-bit AWQ: `base.qweight` I32 [K, N/8], `base.qzeros` I32 [G, N/8],
-         * `base.scales` float [G, N] (AWQ nibble order along N). */
+        /* AutoAWQ / vLLM 4-bit AWQ: native path for GEMM asym with group%128==0, BF16 decode
+         * fallback for symmetric AWQ, GEMV layout, or non-128 group sizes. */
         std::string base;
         if (!weight_base(name, &base)) return RAD_E_NOTFOUND;
         const SrcTensor* qw = find(base + ".qweight");
@@ -4907,29 +4978,44 @@ int Checkpoint::import_piece(const std::string& name, const SrcTensor** codes,
         const SrcTensor* qz = find(base + ".qzeros");
         const std::string what = "'" + qw->name + "'";
         if (qw->rad_dtype != RAD_I32 || qw->shape.size() != 2)
-            return refuse(RAD_E_FORMAT, what + " is not an int32 [K, N/8] AWQ matrix");
+            return refuse(RAD_E_FORMAT, what + " is not an int32 AWQ matrix");
         if (!sc || sc->shape.size() != 2 || !is_float_dt(sc->rad_dtype))
-            return refuse(RAD_E_FORMAT, what + " has no float [groups, N] '" + base +
-                                        ".scales' beside it");
-        if (!qz || qz->rad_dtype != RAD_I32 || qz->shape.size() != 2)
-            return refuse(RAD_E_FORMAT, what + " has no int32 '" + base + ".qzeros' beside it");
-        const int64_t K = qw->shape[0], N = qw->shape[1] * 8, G = sc->shape[0];
-        if (N <= 0 || K <= 0 || G <= 0 || K % G || sc->shape[1] != N ||
-            qz->shape[0] != G || qz->shape[1] != N / 8)
-            return refuse(RAD_E_SHAPE, what + " planes do not fit a [" + std::to_string(N) + ", " +
-                                       std::to_string(K) + "] AWQ weight");
-        const int64_t group = K / G;
-        if (K % 128 || group % 128)
-            return refuse(RAD_E_UNSUPPORTED, what + " has groups of " + std::to_string(group) +
-                                             " columns; the imported form scales a 128 of K, so "
-                                             "the group must be a multiple of 128");
-        SrcTensor c = *qw;
-        c.name = name;
-        c.rad_dtype = RAD_U4;
-        c.shape = { N, K };
-        c.awq_group = group;
-        c.awq_zero = qz;
-        return commit(push_view(std::move(c)), sc);
+            return refuse(RAD_E_FORMAT, what + " has no float '" + base + ".scales' beside it");
+        const bool need_decode = awq_sym_ || awq_gemv_ || !qz || (awq_group_ % 128 != 0);
+        if (!need_decode) {
+            if (qz->rad_dtype != RAD_I32 || qz->shape.size() != 2)
+                return refuse(RAD_E_FORMAT, what + " has no int32 '" + base + ".qzeros' beside it");
+            const int64_t K = qw->shape[0], N = qw->shape[1] * 8, G = sc->shape[0];
+            if (N <= 0 || K <= 0 || G <= 0 || K % G || sc->shape[1] != N ||
+                qz->shape[0] != G || qz->shape[1] != N / 8)
+                return refuse(RAD_E_SHAPE, what + " planes do not fit a [" + std::to_string(N) + ", " +
+                                           std::to_string(K) + "] AWQ weight");
+            const int64_t group = K / G;
+            if (K % 128 == 0 && group % 128 == 0) {
+                SrcTensor c = *qw;
+                c.name = name;
+                c.rad_dtype = RAD_U4;
+                c.shape = { N, K };
+                c.awq_group = group;
+                c.awq_zero = qz;
+                return commit(push_view(std::move(c)), sc);
+            }
+        }
+        std::unique_ptr<uint8_t[]> raw;
+        std::vector<int64_t> sh;
+        std::string err;
+        const int rc = ckpt_fmt::decode_awq_bf16(qw, sc, qz, awq_gemv_, &raw, &sh, &err);
+        if (rc != RAD_OK) return refuse(rc, err);
+        const int64_t nel = sh[0] * sh[1];
+        owned_bytes_ += (size_t)nel * 2;
+        owned_.push_back(std::move(raw));
+        SrcTensor bv = *qw;
+        bv.name = name;
+        bv.rad_dtype = RAD_BF16;
+        bv.shape = std::move(sh);
+        bv.data = owned_.back().get();
+        bv.bytes = nel * 2;
+        return commit(push_view(std::move(bv)), nullptr);
     }
 
     /* GPTQ-packed: `X.weight` ships as X.qweight, X.scales, X.qzeros and optionally X.g_idx. */
@@ -4972,7 +5058,27 @@ int Checkpoint::import_piece(const std::string& name, const SrcTensor** codes,
         std::memcpy(&v, (const uint8_t*)qz->data + i * 4, 4);
         if (v != sym_zero) { all_sym = false; break; }
     }
-    RAD_TRY(check_in_order_gidx(find(base + ".g_idx"), K, group, /*allow_i64=*/false));
+    const SrcTensor* gidx = find(base + ".g_idx");
+    bool desc_act = false;
+    RAD_TRY(check_in_order_gidx(gidx, K, group, /*allow_i64=*/false, &desc_act));
+    if (desc_act) {
+        std::unique_ptr<uint8_t[]> raw;
+        std::vector<int64_t> sh;
+        std::string err;
+        const int rc = ckpt_fmt::decode_gptq_desc_act(qw, sc, qz, gidx, (int)bits, gptq_v2_,
+                                                      &raw, &sh, &err);
+        if (rc != RAD_OK) return refuse(rc, err);
+        const int64_t nel = sh[0] * sh[1];
+        owned_bytes_ += (size_t)nel * 2;
+        owned_.push_back(std::move(raw));
+        SrcTensor bv = *qw;
+        bv.name = name;
+        bv.rad_dtype = RAD_BF16;
+        bv.shape = std::move(sh);
+        bv.data = owned_.back().get();
+        bv.bytes = nel * 2;
+        return commit(push_view(std::move(bv)), nullptr);
+    }
     SrcTensor c = *qw;
     c.rad_dtype = all_sym ? (bits == 4 ? RAD_I4 : RAD_I8)
                           : (bits == 4 ? RAD_U4 : RAD_U8);
@@ -6221,9 +6327,18 @@ static int resolve_derived(Checkpoint& ck, const std::vector<const RadNameMap*>&
     return RAD_OK;
 }
 
+static constexpr uint32_t kGgufTypeTq1_0 = 34u;
+static constexpr uint32_t kGgufTypeTq2_0 = 35u;
 static constexpr uint32_t kGgufTypeMxfp4 = 39u;
 
 static bool ggml_plane_encoding(uint32_t ggml_type, RadEncoding* e) {
+    if (ggml_type == kGgufTypeTq1_0 || ggml_type == kGgufTypeTq2_0) {
+        rad_enc_clear(e);
+        rad_enc_copy_str(e->scheme, "affine");
+        rad_enc_add_plane(e, "codes", RAD_I2, 1, 1);
+        rad_enc_add_plane(e, "scale", RAD_F16, 1, 256);
+        return true;
+    }
     if (ggml_type == kGgufTypeMxfp4) {
         rad_enc_clear(e);
         rad_enc_copy_str(e->scheme, "affine");
@@ -6239,6 +6354,54 @@ static bool ggml_plane_encoding(uint32_t ggml_type, RadEncoding* e) {
 
 static void ggml_plane_row(uint32_t ggml_type, const RadEncoding& enc,
                            const uint8_t* blocks, int64_t cols, uint8_t* const* row) {
+    if (ggml_type == kGgufTypeTq1_0 || ggml_type == kGgufTypeTq2_0) {
+        /* Unpack BitNet ternary blocks (256 trits in {-1, 0, +1} + f16 scale d) into 2-bit two's
+         * complement RAD_I2 codes ({-1->3, 0->0, +1->1}, 4 per byte LSB-first) + f16 [1x256] scale. */
+        static constexpr uint8_t pow3[6] = { 1, 3, 9, 27, 81, 243 };
+        const int64_t nb = cols / 256;
+        for (int64_t i = 0; i < nb; ++i) {
+            int8_t trits[256];
+            uint16_t d_bits = 0;
+            if (ggml_type == kGgufTypeTq1_0) {
+                const uint8_t* b = blocks + 54 * i;
+                int out_idx = 0;
+                for (int j = 0; j < 32; j += 32)
+                    for (int n = 0; n < 5; ++n)
+                        for (int m = 0; m < 32; ++m) {
+                            const uint8_t q = (uint8_t)(b[j + m] * pow3[n]);
+                            trits[out_idx++] = (int8_t)(((uint16_t)q * 3u) >> 8) - 1;
+                        }
+                for (int n = 0; n < 5; ++n)
+                    for (int m = 0; m < 16; ++m) {
+                        const uint8_t q = (uint8_t)(b[32 + m] * pow3[n]);
+                        trits[out_idx++] = (int8_t)(((uint16_t)q * 3u) >> 8) - 1;
+                    }
+                for (int n = 0; n < 4; ++n)
+                    for (int j = 0; j < 4; ++j) {
+                        const uint8_t q = (uint8_t)(b[48 + j] * pow3[n]);
+                        trits[out_idx++] = (int8_t)(((uint16_t)q * 3u) >> 8) - 1;
+                    }
+                std::memcpy(&d_bits, b + 52, 2);
+            } else {
+                const uint8_t* b = blocks + 66 * i;
+                int out_idx = 0;
+                for (int j = 0; j < 64; j += 32)
+                    for (int l = 0; l < 4; ++l)
+                        for (int m = 0; m < 32; ++m)
+                            trits[out_idx++] = (int8_t)((b[j + m] >> (l * 2)) & 3) - 1;
+                std::memcpy(&d_bits, b + 64, 2);
+            }
+            for (int k = 0; k < 64; ++k) {
+                const uint8_t c0 = (uint8_t)trits[4 * k + 0] & 3u;
+                const uint8_t c1 = (uint8_t)trits[4 * k + 1] & 3u;
+                const uint8_t c2 = (uint8_t)trits[4 * k + 2] & 3u;
+                const uint8_t c3 = (uint8_t)trits[4 * k + 3] & 3u;
+                row[0][64 * i + k] = (uint8_t)(c0 | (c1 << 2) | (c2 << 4) | (c3 << 6));
+            }
+            std::memcpy(row[1] + 2 * i, &d_bits, 2);
+        }
+        return;
+    }
     if (ggml_type == kGgufTypeMxfp4) {
         /* GGUF MXFP4 block (17 B / 32 vals): byte 0 = E8M0 scale, bytes 1..16 = 32 FP4_E2M1 nibbles
          * (low nibble = val j, high nibble = val j+16). Unpack into Radiance sequential nibbles. */

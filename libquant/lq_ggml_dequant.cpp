@@ -461,6 +461,58 @@ void dq_iq1_m(const void* v, float* y, int64_t k) {
     }
 }
 
+void dq_tq1_0(const void* v, float* y, int64_t k) {
+    static constexpr uint8_t pow3[6] = { 1, 3, 9, 27, 81, 243 };
+    const block_tq1_0* x = (const block_tq1_0*)v;
+    const int64_t nb = k / QK_K;
+    for (int64_t i = 0; i < nb; ++i) {
+        const float d = f16_to_f32(x[i].d);
+        const size_t qs_len = sizeof(x[i].qs);
+        const size_t n_32 = qs_len - (qs_len % 32);
+        for (size_t j = 0; j < n_32; j += 32) {
+            for (int n = 0; n < 5; ++n) {
+                for (int m = 0; m < 32; ++m) {
+                    const uint8_t q = (uint8_t)(x[i].qs[j + m] * pow3[n]);
+                    const int16_t xi = (int16_t)(((uint16_t)q * 3u) >> 8) - 1;
+                    *y++ = (float)xi * d;
+                }
+            }
+        }
+        for (size_t j = n_32; j < qs_len; j += 16) {
+            for (int n = 0; n < 5; ++n) {
+                for (int m = 0; m < 16; ++m) {
+                    const uint8_t q = (uint8_t)(x[i].qs[j + m] * pow3[n]);
+                    const int16_t xi = (int16_t)(((uint16_t)q * 3u) >> 8) - 1;
+                    *y++ = (float)xi * d;
+                }
+            }
+        }
+        for (int n = 0; n < 4; ++n) {
+            for (size_t j = 0; j < sizeof(x[i].qh); ++j) {
+                const uint8_t q = (uint8_t)(x[i].qh[j] * pow3[n]);
+                const int16_t xi = (int16_t)(((uint16_t)q * 3u) >> 8) - 1;
+                *y++ = (float)xi * d;
+            }
+        }
+    }
+}
+
+void dq_tq2_0(const void* v, float* y, int64_t k) {
+    const block_tq2_0* x = (const block_tq2_0*)v;
+    const int64_t nb = k / QK_K;
+    for (int64_t i = 0; i < nb; ++i) {
+        const float d = f16_to_f32(x[i].d);
+        for (size_t j = 0; j < sizeof(x[i].qs); j += 32) {
+            for (int l = 0; l < 4; ++l) {
+                for (int m = 0; m < 32; ++m) {
+                    const int8_t q = (int8_t)((x[i].qs[j + m] >> (l * 2)) & 3) - 1;
+                    *y++ = (float)q * d;
+                }
+            }
+        }
+    }
+}
+
 struct Entry { ggml_type type; DequantFn fn; };
 const Entry kDequant[] = {
     { GGML_TYPE_Q4_0,    dq_q4_0 },
@@ -482,6 +534,8 @@ const Entry kDequant[] = {
     { GGML_TYPE_IQ3_S,   dq_iq3_s },
     { GGML_TYPE_IQ1_S,   dq_iq1_s },
     { GGML_TYPE_IQ1_M,   dq_iq1_m },
+    { GGML_TYPE_TQ1_0,   dq_tq1_0 },
+    { GGML_TYPE_TQ2_0,   dq_tq2_0 },
 };
 
 }  /* namespace */

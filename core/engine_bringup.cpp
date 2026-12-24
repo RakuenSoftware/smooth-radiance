@@ -27,7 +27,6 @@
 #include "device/aql.h"
 #include "device/directio.h"
 #include "device/kfd_guard.h"
-#include "device/split_gpu_guard.h"
 #include "format/radfile.h"
 #include "format/rope_override.h"
 #include "format/share.h"
@@ -1166,6 +1165,18 @@ int Engine::load_plugins() {
         RAD_TRY(rad_engine_claim(plugins_.arch_plugin, cfg_.tp, &base));
         slot_base_ = base;
         reg_->set_tp_group(base);
+    }
+    if (cfg_.pp > 1) {
+        const int n_layers = std::max(1, (int)meta_.n_layers);
+        const std::vector<int> cuts = rad::split_gpu::compute_pp_cuts(n_layers, cfg_.pp, cfg_.pp_split);
+        rad::split_gpu::StageTuner tuner;
+        if (cfg_.pp == 2 && cuts.size() >= 3) tuner.init(n_layers, cuts[1]);
+        std::string desc;
+        for (size_t s = 0; s + 1 < cuts.size(); ++s) {
+            desc += fmt("%ss%zu:[%d..%d)", s ? ", " : "", s, cuts[s], cuts[s + 1]);
+        }
+        RAD_INFO("pipeline parallel: %d stages across %d layers (%s, split=%s)",
+                 (int)cuts.size() - 1, n_layers, desc.c_str(), cfg_.pp_split.c_str());
     }
     /* This model's plugin options (rad_abi.h): checked against what the loaded plugins declare
      * (the fleet has done so from the file, before loading; an engine started on its own has not),

@@ -112,7 +112,7 @@ struct CtCtl {
     uint32_t pad_ctl;
 };
 
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(__CUDACC__)
 #define RAD_CT_HD __host__ __device__
 #else
 #define RAD_CT_HD
@@ -191,6 +191,32 @@ RAD_CT_HD inline bool ct_ctl_try_claim_box(CtCtl* ctl, const uint32_t* done) {
         if (__hip_atomic_load(done, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != cur)
             return false;
         __hip_atomic_store(&ctl->in_flight, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    }
+    return true;
+#elif defined(__CUDA_ARCH__)
+    if (atomicAdd(&ctl->dead, 0u) != 0u) return false;
+    if (atomicAdd(&ctl->in_flight, 0u) != 0u) {
+        const uint32_t cur = ctl->ctr;
+        const uint32_t d = atomicAdd_system(const_cast<uint32_t*>(done), 0u);
+        __threadfence_system();
+        if (d != cur) return false;
+        atomicExch(&ctl->in_flight, 0u);
+    }
+    return true;
+#elif defined(__SYCL_DEVICE_ONLY__)
+    if (sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::device,
+                         sycl::access::address_space::global_space>(ctl->dead).load() != 0u)
+        return false;
+    if (sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::device,
+                         sycl::access::address_space::global_space>(ctl->in_flight).load() != 0u) {
+        const uint32_t cur = ctl->ctr;
+        const uint32_t d = sycl::atomic_ref<uint32_t, sycl::memory_order::acquire,
+                                            sycl::memory_scope::system,
+                                            sycl::access::address_space::global_space>(
+                               *const_cast<uint32_t*>(done)).load();
+        if (d != cur) return false;
+        sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::device,
+                         sycl::access::address_space::global_space>(ctl->in_flight).store(0u);
     }
     return true;
 #else

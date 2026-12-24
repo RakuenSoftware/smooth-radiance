@@ -2,6 +2,7 @@
 /* cu_nccl.cpp -- Runtime dlopen("libnccl.so.2") bridge with per-tp_group rendezvous. */
 #include "cu_nccl.h"
 
+#include <arpa/inet.h>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
@@ -10,6 +11,9 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <netdb.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 namespace {
 
@@ -149,11 +153,97 @@ CuNcclComm* cu_nccl_comm_acquire(long long tp_group, int rank, int world, int de
         }
     }
 
-    /* Exchange ncclUniqueId across ranks of this tp_group (only when all ranks have distinct
-     * physical devices — NCCL rejects duplicate device ordinals in one communicator). */
-    NcclGroupRv& rv = group_rv(tp_group, world);
+    /* Multi-node TP bootstrap:
+     *   1) RADIANCE_NCCL_UNIQUE_ID=<256 hex chars>: pre-shared ncclUniqueId across nodes.
+     *   2) RADIANCE_MASTER_ADDR + RADIANCE_MASTER_PORT: rank 0 generates ncclUniqueId and
+     *      distributes it over TCP to ranks 1..world-1.
+     *   3) Default: single-node in-process thread rendezvous via NcclGroupRv. */
     ncclUniqueId uid{};
-    {
+    bool got_uid = false;
+    if (const char* hex = std::getenv("RADIANCE_NCCL_UNIQUE_ID"); hex && std::strlen(hex) == 256) {
+        auto hex_nibble = [](char c) -> int {
+            if (c >= '0' && c <= '9') return c - '0';
+            if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+            if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+            return -1;
+        };
+        bool ok_hex = true;
+        for (int i = 0; i < 128; ++i) {
+            const int hi = hex_nibble(hex[2 * i]);
+            const int lo = hex_nibble(hex[2 * i + 1]);
+            if (hi < 0 || lo < 0) { ok_hex = false; break; }
+            uid.internal[i] = (char)((hi << 4) | lo);
+        }
+        if (ok_hex) got_uid = true;
+    }
+    if (!got_uid) {
+        const char* maddr = std::getenv("RADIANCE_MASTER_ADDR");
+        const char* mport = std::getenv("RADIANCE_MASTER_PORT");
+        if (maddr && *maddr && mport && *mport) {
+            const int port = std::atoi(mport);
+            if (port > 0 && port < 65536) {
+                if (rank == 0) {
+                    if (lib.get_uid(&uid) != ncclSuccess) return nullptr;
+                    const int lfd = ::socket(AF_INET, SOCK_STREAM, 0);
+                    if (lfd >= 0) {
+                        int one = 1;
+                        ::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+                        sockaddr_in sa{};
+                        sa.sin_family = AF_INET;
+                        sa.sin_port = htons((uint16_t)port);
+                        sa.sin_addr.s_addr = INADDR_ANY;
+                        if (::bind(lfd, (sockaddr*)&sa, sizeof(sa)) == 0 && ::listen(lfd, world) == 0) {
+                            bool all_sent = true;
+                            for (int peer = 1; peer < world; ++peer) {
+                                const int cfd = ::accept(lfd, nullptr, nullptr);
+                                if (cfd < 0) { all_sent = false; break; }
+                                size_t off = 0;
+                                while (off < sizeof(uid.internal)) {
+                                    const ssize_t n = ::send(cfd, uid.internal + off, sizeof(uid.internal) - off, MSG_NOSIGNAL);
+                                    if (n <= 0) { all_sent = false; break; }
+                                    off += (size_t)n;
+                                }
+                                ::close(cfd);
+                                if (!all_sent) break;
+                            }
+                            got_uid = all_sent;
+                        }
+                        ::close(lfd);
+                    }
+                    if (!got_uid) return nullptr;
+                } else {
+                    addrinfo hints{};
+                    hints.ai_family = AF_INET;
+                    hints.ai_socktype = SOCK_STREAM;
+                    addrinfo* res = nullptr;
+                    if (::getaddrinfo(maddr, mport, &hints, &res) == 0 && res) {
+                        for (int attempt = 0; attempt < 150 && !got_uid; ++attempt) {
+                            const int cfd = ::socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+                            if (cfd >= 0) {
+                                if (::connect(cfd, res->ai_addr, res->ai_addrlen) == 0) {
+                                    size_t off = 0;
+                                    while (off < sizeof(uid.internal)) {
+                                        const ssize_t n = ::recv(cfd, uid.internal + off, sizeof(uid.internal) - off, 0);
+                                        if (n <= 0) break;
+                                        off += (size_t)n;
+                                    }
+                                    if (off == sizeof(uid.internal)) got_uid = true;
+                                }
+                                ::close(cfd);
+                            }
+                            if (!got_uid) ::usleep(100000);
+                        }
+                        ::freeaddrinfo(res);
+                    }
+                    if (!got_uid) return nullptr;
+                }
+            }
+        }
+    }
+    if (!got_uid) {
+        /* Exchange ncclUniqueId across ranks of this tp_group (only when all ranks have distinct
+         * physical devices — NCCL rejects duplicate device ordinals in one communicator). */
+        NcclGroupRv& rv = group_rv(tp_group, world);
         std::unique_lock<std::mutex> lk(rv.mu);
         const int ep = rv.epoch;
         if (rank == 0) {

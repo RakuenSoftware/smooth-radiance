@@ -5,6 +5,7 @@ export DEB_BUILD_MAINT_OPTIONS = hardening=-format
 # SmoothLLM bare-metal build defaults (overridable via environment).
 CUDA_PROFILE             := $(filter cuda,$(DEB_BUILD_PROFILES))
 XPU_PROFILE              := $(filter xpu,$(DEB_BUILD_PROFILES))
+CPU_PROFILE              := $(filter cpu,$(DEB_BUILD_PROFILES))
 ifneq ($(XPU_PROFILE),)
 # XPU builds skip dh_strip to preserve SYCL SPIR-V offload sections; disable DWARF -g so the
 # resulting .deb stays compact without stripping offload ELF sections.
@@ -14,7 +15,7 @@ endif
 ROCM_PATH                ?= $(if $(wildcard /opt/smoothllm/therock/bin/hipcc),/opt/smoothllm/therock,$(if $(wildcard /opt/rocm/core-10.2/bin/hipcc),/opt/rocm/core-10.2,/opt/rocm))
 CUDA_PATH                ?= /usr/local/cuda
 ONEAPI_PATH              ?= /opt/intel/oneapi
-RAD_WITH_HIP             ?= $(if $(or $(CUDA_PROFILE),$(XPU_PROFILE)),OFF,ON)
+RAD_WITH_HIP             ?= $(if $(or $(CUDA_PROFILE),$(XPU_PROFILE),$(CPU_PROFILE)),OFF,ON)
 RAD_WITH_CUDA            ?= $(if $(CUDA_PROFILE),ON,OFF)
 RAD_WITH_XPU             ?= $(if $(XPU_PROFILE),ON,OFF)
 RAD_GPU_TARGETS          ?= gfx1100;gfx11-generic;gfx10-3-generic;gfx906
@@ -25,7 +26,7 @@ RAD_BUILD_TESTS          ?= OFF
 RAD_HIP_VOPD_REPEATABLE  ?= OFF
 RAD_PDFIUM_DIR           ?=
 RAD_USE_CCACHE           ?= $(if $(XPU_PROFILE),OFF,$(if $(shell command -v ccache 2>/dev/null),ON,OFF))
-RAD_PKG_NAME             := $(if $(CUDA_PROFILE),smooth-radiance-cuda,$(if $(XPU_PROFILE),smooth-radiance-xpu,smooth-radiance))
+RAD_PKG_NAME             := $(if $(CUDA_PROFILE),smooth-radiance-cuda,$(if $(XPU_PROFILE),smooth-radiance-xpu,$(if $(CPU_PROFILE),smooth-radiance-cpu,smooth-radiance)))
 
 export ROCM_PATH
 export HIP_PATH := $(ROCM_PATH)

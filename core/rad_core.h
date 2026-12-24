@@ -1061,6 +1061,10 @@ struct Config {
     std::vector<std::string> kernel_hierarchy;   /* ordered; first wins */
 
     int   tp = 1;
+    /* Pipeline-parallel stage count (`--pp N`, default 1 = disabled) and optional comma-separated
+     * layer split ratios (`--pp-split SPEC`, default "auto" / balanced via StageTuner). */
+    int         pp = 1;
+    std::string pp_split = "auto";
     /* The tensor-parallel wire, a deployment choice. 1 is the exact bf16 all-reduce. 0 accepts a
      * lossy wire: at two ranks libr4d sends a Walsh-Hadamard-rotated 6-bit payload (6 bits per
      * element plus a bf16 scale per 64) instead of 16 bits per element, 2.4x fewer bytes over
